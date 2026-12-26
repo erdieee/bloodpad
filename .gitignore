@@ -1,0 +1,16 @@
+# Built or downloaded on each Mac
+.toolchain
+.blood/
+build/
+__pycache__/
+
+# Personal: notes, logs, secrets and settings of tools
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.env
+.env.*
+.vscode/
+.idea/
+*.log
+.DS_Store

@@ -1,0 +1,4 @@
+Workspace {
+    members: ["core", "platform", "config", "docs/samples", "pad", "pad/helper", "actions", "system", "session", "check", "app"]
+    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
+}
