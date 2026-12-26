@@ -1,0 +1,114 @@
+/// Files and child processes.
+namespace bloodpad.system
+
+/// How often a running program is looked at.
+priv const LOOK_NS: u64 = 20_000_000
+/// Most that goes into a pipe at once.
+priv const PART: u64 = 16_384
+
+/// What macOS knows about a file beyond its name.
+pub shareable extern service FileFacts {
+    fn url(allocator: u64, path: [u8], is_folder: bool) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    fn get(url: u64, key: u64, mut value: u64, error: u64) -> bool = "CFURLCopyResourcePropertyForKey"
+    /// The size of a note that is stored with a file, or -1.
+    fn note(path: std.ffi.CStr, name: std.ffi.CStr, value: u64, size: u64, position: u32, options: i32) -> i64 = "getxattr"
+}
+
+/// Finder stores "always open this file with" in it.
+priv const OPEN_WITH: std.ffi.CStr = c"com.apple.LaunchServices.OpenWith"
+
+/// Whether `key`, such as NSURLIsPackageKey, is true. Also true when macOS can't say, because then the file isn't safe.
+priv fn may_be(path: str, is_folder: bool, key: str) -> bool needs { Cf, FileFacts } {
+    let url = FileFacts.url(0, path, is_folder)
+    if url == 0 { return true }
+    defer Cf.release(url)
+    let name = Cf.string(0, key, UTF8, false)
+    if name == 0 { return true }
+    defer Cf.release(name)
+    let value: u64 = 0
+    if !FileFacts.get(url, name, mut value, 0) || value == 0 { return true }
+    let yes = Cf.type_of(value) != Cf.boolean_type() || Cf.is_true(value)
+    Cf.release(value)
+    yes
+}
+
+priv fn has_note(path: str, name: std.ffi.CStr) -> bool needs { FileFacts } {
+    provide { std.mem.Arena } {
+        let real: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(path)
+        real is .None || (real is .Some(p) && FileFacts.note(p, name, 0, 0, 0, 0) >= 0)
+    }
+}
+
+/// Follows links, so everything is about the file they lead to.
+priv fn look_up(path: str) -> bloodpad.actions.File needs { Cf, FileFacts, std.sys.Fs } fails { bloodpad.actions.Trouble } {
+    let (real, s) = try {
+        let real = std.sys.Fs.resolve(path)?
+        let s = std.sys.Fs.stat(real)?
+        (real, s)
+    } catch {
+        std.sys.IoError { kind, .. } => fail bloodpad.actions.Trouble.failed(if kind is .NotFound { "there is no such file" } else { "this file can't be read" })
+    }
+    let is_folder = s.kind is std.sys.FileKind.Dir
+    if !is_folder && !(s.kind is std.sys.FileKind.File) { fail bloodpad.actions.Trouble.refused("this is neither a file nor a folder") }
+    bloodpad.actions.File {
+        is_folder,
+        is_package: is_folder && may_be(real, true, "NSURLIsPackageKey"),
+        redirects: has_note(real, OPEN_WITH) || may_be(real, is_folder, "NSURLIsAliasFileKey"),
+        can_run: s.mode & 0o111 != 0,
+        path: real,
+    }
+}
+
+/// The program leads a process group of its own, so that everything it starts can be killed with it. What it leaves
+/// running when it ends by itself goes on, like "&" in a shell.
+priv fn run_program(p: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended needs { std.sys.Process } fails { bloodpad.actions.Trouble } {
+    let command = std.sys.Command { program: p.path.clone(), args: p.args.clone(), cwd: p.folder.clone(), stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let options = std.sys.SpawnOptions {
+        stdin: if p.input.is_empty() { .Null } else { .Pipe }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    let name = p.path.clone()
+    let child = try {
+        std.sys.spawn_io(command, options)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodpad.actions.Trouble.failed("$name could not be started")
+    }
+    let sent: u64 = 0
+    let ended: Option<std.sys.Exit> = .None
+    while ended is .None && !stop.is_on() {
+        // It may read slowly or not at all, so this never waits for it.
+        let more = sent < p.input.len()
+        if more { sent = send_part(mut child, p.input, sent) }
+        if more && sent >= p.input.len() { child.close_stdin() }
+        let pause = if sent < p.input.len() { 1_000_000 } else { LOOK_NS }
+        match try child.wait_within(pause) {
+            .Ok(e) => ended = e
+            .Err(_) => {
+                std.sys.IoChild.abort(move child)
+                fail bloodpad.actions.Trouble.failed("$name could not be watched, so it was stopped")
+            }
+        }
+    }
+    let .Some(exit) = ended else {
+        std.sys.IoChild.abort(move child)
+        return .Stopped
+    }
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value: _ } => {}
+        std.Result.Err { error: std.sys.IoDetachError { child, error: _ } } => std.sys.IoChild.abort(move child)
+    }
+    match exit {
+        .Code(code) => .Exited(code.to_i32())
+        _ => .Killed
+    }
+}
+
+/// How much of `input` the program has taken now. All of it if it reads no more.
+priv fn send_part(mut child: std.sys.IoChild, input: str, sent: u64) -> u64 {
+    let all = std.bytes.of_str(input)
+    let end = std.num.min(all.len(), sent + PART)
+    try {
+        sent + child.write_some(all.view_of()[sent..end])?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { sent } else { all.len() }
+    }
+}

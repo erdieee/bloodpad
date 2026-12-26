@@ -1,0 +1,31 @@
+namespace bloodpad.system
+
+/// The real macOS. It asks for no permission: without one, an action is refused with a reason.
+///
+/// Permissions: keys, text, media keys, scroll, zoom and windows need Accessibility, and so do the volume and brightness
+/// keys; without it the sliders set the level, and macOS shows no bar. An AppleScript or a shortcut may make macOS ask
+/// whether Bloodpad may control another app. Everything else needs none.
+pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let moves: Shared<Mutex<Moves>> = Shared.new_mutex(Moves {})
+    defer end_moves(move moves)
+    let silent_until: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0)
+    defer drop_number(move silent_until)
+    fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble } { press_key(stroke)? }
+    fn type_text(chunk: str) fails { bloodpad.actions.Trouble } { type_chunk(chunk)? }
+    fn media(key: bloodpad.core.MediaKey) fails { bloodpad.actions.Trouble } { press_media(key)? }
+    fn scroll(pixels: i32) fails { bloodpad.actions.Trouble } { turn_wheel(pixels)? }
+    fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) fails { bloodpad.actions.Trouble } {
+        provide { Threads.Live } { provide { Elements.Live(silent_until.share()) } { provide { Windows.Live } { arrange(place, screens, moves)? } } }
+    }
+    fn level(dial: bloodpad.actions.Dial) -> f64 fails { bloodpad.actions.Trouble } { if dial == .Volume { volume()? } else { brightness()? } }
+    fn set_level(dial: bloodpad.actions.Dial, to: f64) fails { bloodpad.actions.Trouble } {
+        if dial == .Volume { set_volume(to)? } else { set_brightness(to)? }
+    }
+    fn can_press() -> bool { Events.can_post() }
+    fn level_key(dial: bloodpad.actions.Dial, up: bool, quarter: bool) fails { bloodpad.actions.Trouble } { press_level_key(dial, up, quarter)? }
+    fn front_app() -> str fails { bloodpad.actions.Trouble } { front_bundle_id()? }
+    fn find_file(path: str) -> bloodpad.actions.File fails { bloodpad.actions.Trouble } { look_up(path)? }
+    fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended fails { bloodpad.actions.Trouble } {
+        run_program(program, stop)?
+    }
+}

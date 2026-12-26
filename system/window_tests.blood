@@ -1,0 +1,466 @@
+/// Moving windows, with pretend windows: the real order of calls, but no app hears of it.
+namespace bloodpad.system
+
+priv const EVERY_WINDOW: u64 = 1000
+
+priv struct Pane {
+    pid: i32 = 7,
+    at: bloodpad.core.Rect,
+    is_full: bool = false,
+    is_closed: bool = false,
+    /// It takes no other size, and says so.
+    is_fixed: bool = false,
+    /// It says yes, but keeps its size.
+    is_stubborn: bool = false,
+    /// After so many sizes it refuses.
+    yeses: u64 = 1000,
+    least: Pair = Pair {},
+    /// It only takes multiples of this.
+    grid: f64 = 1.0,
+    /// macOS cuts its height at the lower edge of the first screen.
+    is_cut: bool = false,
+    /// It changes its size by so much from look to look.
+    step: f64 = 0.0,
+    /// It shows a new size only after it was asked so often.
+    delay: u64 = 0,
+    waits: u64 = 0,
+    next: Option<Pair> = .None,
+}
+
+priv struct Desktop {
+    panes: Vec<Pane>,
+    /// What was changed, in order.
+    log: Vec<str> = [],
+    /// When a corner was set, and its x.
+    corners: Vec<(u64, f64)> = [],
+    calls: u64 = 0,
+    quit: Vec<i32> = [],
+    /// How many elements of windows are kept.
+    kept: i64 = 0,
+    /// Time passes only here: by waiting, and by `cost` for each answer of an app.
+    now: u64 = 0,
+    cost: u64 = 0,
+}
+
+/// The clock of the desktop, so no test has to wait.
+priv layer DesktopClock(move from: Shared<Mutex<Desktop>>): std.sys.Clock {
+    let d: Shared<Mutex<Desktop>> = move from
+    defer drop_desktop(move d)
+    fn now() -> u64 { d.with_mutex { mut d => d.now } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(t: std.time.Duration) { d.with_mutex { mut d => d.now += t.ns.to_u64() } }
+}
+
+priv fn pane_of(element: u64) -> u64 { element / EVERY_WINDOW - 1 }
+
+priv layer Windows.Fake(move from: Shared<Mutex<Desktop>>): Windows {
+    let d: Shared<Mutex<Desktop>> = move from
+    defer drop_desktop(move d)
+    fn is_full(window: u64) -> bool {
+        d.with_mutex { mut d =>
+            d.now += d.cost
+            d.panes[pane_of(window)].is_full
+        }
+    }
+    fn frame(window: u64) -> bloodpad.core.Rect { d.with_mutex { mut d => d.look(pane_of(window)) } }
+    fn set_size(window: u64, w: f64, h: f64) fails { bloodpad.actions.Trouble } {
+        if !d.with_mutex({ mut d => d.resize(pane_of(window), w, h) }) { fail bloodpad.actions.Trouble.failed("fixed") }
+    }
+    fn set_corner(window: u64, x: f64, y: f64) {
+        d.with_mutex { mut d =>
+            d.calls += 1
+            d.now += d.cost
+            d.log.push("at $x $y")
+            d.corners.push((d.now, x))
+            d.panes[pane_of(window)].at.x = x
+            d.panes[pane_of(window)].at.y = y
+        }
+    }
+    fn presence(window: u64) -> Presence {
+        d.with_mutex { mut d =>
+            d.now += d.cost
+            if d.panes[pane_of(window)].is_closed { .Closed } else { .Here }
+        }
+    }
+    fn has_quit(pid: i32) -> bool { d.with_mutex { mut d => d.quit.contains(pid) } }
+    fn is_same(a: u64, b: u64) -> bool { pane_of(a) == pane_of(b) }
+    fn keep(window: u64) -> u64 {
+        d.with_mutex { mut d => d.kept += 1 }
+        window
+    }
+    fn let_go(window: u64) { d.with_mutex { mut d => d.kept -= 1 } }
+}
+
+priv fn drop_desktop(move d: Shared<Mutex<Desktop>>) { Shared.release_mutex(move d) }
+
+priv fn Desktop.look(mut d: Desktop, i: u64) -> bloodpad.core.Rect {
+    d.calls += 1
+    // Its corner and its size.
+    d.now += 2 * d.cost
+    if d.panes[i].next is .Some(size) {
+        if d.panes[i].step > 0.0 {
+            let by = d.panes[i].step
+            d.panes[i].at.w += std.num.clamp(size.x - d.panes[i].at.w, -by, by)
+            d.panes[i].at.h += std.num.clamp(size.y - d.panes[i].at.h, -by, by)
+        } else if d.panes[i].waits == 0 {
+            d.panes[i].at.w = size.x
+            d.panes[i].at.h = size.y
+            d.panes[i].next = .None
+        } else {
+            d.panes[i].waits -= 1
+        }
+    }
+    d.panes[i].at
+}
+
+/// False if the app refuses it.
+priv fn Desktop.resize(mut d: Desktop, i: u64, w: f64, h: f64) -> bool {
+    d.calls += 1
+    d.now += d.cost
+    d.log.push("size $w $h")
+    if d.panes[i].is_fixed || d.panes[i].yeses == 0 { return false }
+    d.panes[i].yeses -= 1
+    if d.panes[i].is_stubborn { return true }
+    let (least, grid) = (d.panes[i].least, d.panes[i].grid)
+    let high = if d.panes[i].is_cut { std.num.min(h, 1000.0 - d.panes[i].at.y) } else { h }
+    d.panes[i].next = .Some(Pair { x: std.num.max(least.x, (w / grid).floor() * grid), y: std.num.max(least.y, (high / grid).floor() * grid) })
+    d.panes[i].waits = d.panes[i].delay
+    true
+}
+
+priv fn box(x: f64, y: f64, w: f64, h: f64) -> bloodpad.core.Rect { bloodpad.core.Rect { x, y, w, h } }
+
+/// A laptop with a Dock below, and a display left of it and above.
+priv fn screens() -> Vec<bloodpad.actions.Screen> {
+    [
+        bloodpad.actions.Screen { full: box(0.0, 0.0, 1500.0, 1000.0), free: box(0.0, 40.0, 1500.0, 900.0) },
+        bloodpad.actions.Screen { full: box(-2000.0, -500.0, 2000.0, 1200.0), free: box(-2000.0, -475.0, 2000.0, 1175.0) },
+    ]
+}
+
+/// Does `place` with pane `i`, whose element is another one each time. "" if it worked.
+priv fn go(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, i: u64, place: str) -> str needs { Windows, std.sys.Clock } {
+    let (element, pid) = d.with_mutex { mut d => (EVERY_WINDOW * (i + 1) + d.calls % 900, d.panes[i].pid) }
+    let .Some(p) = bloodpad.actions.Place.parse(place) else { return "no such place" }
+    let until = std.sys.Clock.now() + MOVE_NS
+    // Which window it is was asked before.
+    d.with_mutex { mut d => d.now += d.cost }
+    match try move_window(element, pid, p, screens(), moves, until) {
+        .Ok(_) => "",
+        .Err(t) => t.reason.clone(),
+    }
+}
+
+priv fn at_of(d: Shared<Mutex<Desktop>>, i: u64) -> bloodpad.core.Rect { d.with_mutex { mut d => d.panes[i].at } }
+priv fn log_of(d: Shared<Mutex<Desktop>>) -> str { d.with_mutex { mut d => std.text.join(std.mem.replace(mut d.log, []), "; ") } }
+
+priv const START: bloodpad.core.Rect = bloodpad.core.Rect { x: 100.0, y: 100.0, w: 600.0, h: 400.0 }
+
+/// Checks that no element is kept at the end.
+priv fn put_away(move d: Shared<Mutex<Desktop>>) {
+    assert d.with_mutex({ mut d => d.kept }) == 0
+    d.release_mutex()
+}
+
+test "an app that takes every size gets the three calls it always got" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }] })
+    provide { std.sys.Clock.Live, Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "left_half") == "" && log_of(d) == "size 750.0 900.0; at 0.0 40.0; size 750.0 900.0"
+        assert go(d, moves, 0, "maximise") == "" && log_of(d) == "size 1500.0 900.0; at 0.0 40.0; size 1500.0 900.0"
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "an app that refuses a size ends inside the screen after one more move" {
+    let d = Shared.new_mutex(Desktop { panes: [
+        Pane { at: START, least: Pair { x: 1000.0, y: 500.0 } }, Pane { at: START, is_fixed: true }, Pane { at: START, delay: 5 },
+        Pane { at: box(-700.0, 0.0, 5000.0, 4000.0), is_stubborn: true },
+    ] })
+    provide { std.sys.Clock.Live, Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "right_half") == "" && at_of(d, 0) == box(500.0, 40.0, 1000.0, 900.0)
+        assert go(d, moves, 0, "bottom_right_sixth") == "" && at_of(d, 0) == box(500.0, 440.0, 1000.0, 500.0)
+        assert go(d, moves, 1, "bottom_right") == "" && at_of(d, 1) == box(750.0, 490.0, 600.0, 400.0)
+        assert go(d, moves, 1, "move_right") == "" && at_of(d, 1) == box(900.0, 490.0, 600.0, 400.0)
+        assert go(d, moves, 1, "next_display") == "" && at_of(d, 1).x < 0.0
+        let _ = log_of(d)
+        // It takes a while, so it must not be moved for the size it had before.
+        assert go(d, moves, 2, "last_third") == "" && log_of(d) == "size 500.0 900.0; at 1000.0 40.0; size 500.0 900.0"
+        d.with_mutex { mut d => d.panes[2].delay = 0 }
+        assert go(d, moves, 2, "maximise") == ""
+        // Even later: it is moved for the old size first, and then back.
+        d.with_mutex { mut d => d.panes[2].delay = LOOKS_IF_OLD + 1 }
+        assert go(d, moves, 2, "right_half") == "" && at_of(d, 2) == box(750.0, 40.0, 750.0, 900.0)
+        // Nothing helps here: not many calls, and its corner can be reached.
+        let from = d.with_mutex { mut d => d.calls }
+        assert go(d, moves, 3, "right_half") == "" && at_of(d, 3) == box(0.0, 40.0, 5000.0, 4000.0)
+        assert d.with_mutex { mut d => d.calls } - from < 25
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "restore goes back to where the user had the window" {
+    // One of them only takes some sizes.
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }, Pane { at: box(-900.0, 0.0, 697.0, 493.0), grid: 17.0 }] })
+    provide { std.sys.Clock.Live, Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "restore").contains("no old place") && log_of(d) == ""
+        for i in 0..2u64 {
+            let from = at_of(d, i)
+            for p in ["left_half", "first_third", "larger", "larger", "next_display", "smaller", "move_down"] { assert go(d, moves, i, p) == "" }
+            assert at_of(d, i) != from && go(d, moves, i, "restore") == "" && at_of(d, i) == from
+            assert go(d, moves, i, "restore").contains("no old place")
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a window that was moved by hand starts anew" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }] })
+    provide { std.sys.Clock.Live, Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "left_half") == ""
+        let hand = box(300.0, 200.0, 750.0, 700.0)
+        d.with_mutex { mut d => d.panes[0].at = hand }
+        assert go(d, moves, 0, "restore").contains("you moved it since") && at_of(d, 0) == hand
+        assert go(d, moves, 0, "right_half") == "" && go(d, moves, 0, "top_half") == "" && go(d, moves, 0, "restore") == "" && at_of(d, 0) == hand
+        // Nothing happened, so there is nothing to go back from.
+        assert go(d, moves, 0, "maximise") == "" && go(d, moves, 0, "restore") == ""
+        let _ = go(d, moves, 0, "move_left")
+        d.with_mutex { mut d => d.panes[0].at.x = 500.0 }
+        assert go(d, moves, 0, "smaller") == "" && go(d, moves, 0, "restore") == "" && at_of(d, 0).x == 500.0
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "windows that are gone and all but the last ones are forgotten" {
+    let panes: Vec<Pane> = [Pane { at: START }, Pane { at: START }, Pane { at: START, pid: 8 }, Pane { at: START }]
+    for _ in 0..40 { panes.push(Pane { at: START, pid: 9 }) }
+    let d = Shared.new_mutex(Desktop { panes })
+    provide { std.sys.Clock.Live, Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for i in 0..3u64 { assert go(d, moves, i, "left_half") == "" }
+        assert d.with_mutex { mut d => d.kept } == 3
+        d.with_mutex { mut d =>
+            d.panes[0].is_closed = true
+            d.quit.push(8)
+        }
+        assert go(d, moves, 3, "left_half") == "" && d.with_mutex { mut d => d.kept } == 2
+        for i in 4..44u64 { assert go(d, moves, i, "left_half") == "" }
+        assert d.with_mutex { mut d => d.kept } == MOST_MOVED.to_i64()
+        assert go(d, moves, 1, "restore").contains("no old place") && go(d, moves, 43, "restore") == "" && at_of(d, 43) == START
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a window that fills the screen is left alone" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, is_full: true }] })
+    provide { std.sys.Clock.Live, Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for p in ["left_half", "restore", "larger"] { assert go(d, moves, 0, p).contains("leave full screen") }
+        assert log_of(d) == ""
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a size that comes late still ends at its place, and restore goes back" {
+    let wide = box(50.0, 100.0, 1400.0, 700.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: wide, delay: LOOKS_IF_OLD + 3 }, Pane { at: box(100.0, 100.0, 300.0, 200.0), delay: LOOKS_IF_OLD + 3 }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        // With its old size it would stick out there, so it goes beside its place at first.
+        assert go(d, moves, 0, "right_half") == "" && at_of(d, 0) == box(750.0, 40.0, 750.0, 900.0)
+        assert log_of(d) == "size 750.0 900.0; at 100.0 40.0; size 750.0 900.0; at 750.0 40.0"
+        assert go(d, moves, 0, "restore") == "" && at_of(d, 0) == wide
+        // This one fits, so it waits at the right corner, and not around the middle.
+        let _ = log_of(d)
+        assert go(d, moves, 1, "centre_third") == "" && at_of(d, 1) == box(500.0, 40.0, 500.0, 900.0)
+        assert log_of(d) == "size 500.0 900.0; at 500.0 40.0; size 500.0 900.0"
+        assert go(d, moves, 1, "restore") == "" && at_of(d, 1) == box(100.0, 100.0, 300.0, 200.0)
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a window that was moved only in part can still go back" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, yeses: 1 }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "right_half") == "fixed" && at_of(d, 0) != START
+        d.with_mutex { mut d => d.panes[0].yeses = 1 }
+        // The way back breaks off as well, and is still known.
+        assert go(d, moves, 0, "restore") == "fixed"
+        d.with_mutex { mut d => d.panes[0].yeses = 1000 }
+        assert go(d, moves, 0, "restore") == "" && at_of(d, 0) == START
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "an app that answers slowly is not asked for longer than the action may take" {
+    let panes: Vec<Pane> = [Pane { at: START }, Pane { at: START, is_stubborn: true }, Pane { at: START, is_fixed: true }, Pane { at: START, delay: 3 }]
+    for _ in 0..20 { panes.push(Pane { at: START }) }
+    let d = Shared.new_mutex(Desktop { panes })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for i in 4..24u64 { assert go(d, moves, i, "left_half") == "" }
+        for tenths in 1..8u64 {
+            for i in 0..4u64 {
+                d.with_mutex { mut d =>
+                    d.cost = tenths * 100_000_000
+                    d.panes[i].at = START
+                    d.panes[i].next = .None
+                }
+                let from = d.with_mutex { mut d => d.now }
+                let trouble = go(d, moves, i, "right_half")
+                assert d.with_mutex { mut d => d.now } - from < 4_900_000_000
+                if tenths < 7 { assert trouble == "" && at_of(d, i).x == 750.0 } else { assert i == 2 || trouble.contains("too slowly") }
+            }
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "restore brings back a window that stuck out of the screen" {
+    let out = box(1200.0, 100.0, 600.0, 400.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: out }, Pane { at: out, delay: 5 }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for i in 0..2u64 { assert go(d, moves, i, "left_half") == "" && go(d, moves, i, "restore") == "" && at_of(d, i) == out }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "two windows are never moved at the same time" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves { is_moving: true })
+        assert go(d, moves, 0, "left_half").contains("still being moved") && at_of(d, 0) == START
+        end_move(moves)
+        // Also free again after a failure.
+        assert go(d, moves, 0, "restore").contains("no old place") && go(d, moves, 0, "left_half") == ""
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+/// Does `place` and gives how many ms it took and how many calls. Every corner on the way has to be the one where the window ends.
+priv fn go_straight(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, place: str, to: bloodpad.core.Rect) -> (u64, u64) needs { Windows, std.sys.Clock } {
+    let _ = log_of(d)
+    let (at, calls) = d.with_mutex { mut d => (d.now, d.calls) }
+    assert go(d, moves, 0, place) == "" && at_of(d, 0) == to
+    let log = log_of(d)
+    for step in log.split("; ") { assert step.starts_with("size") || step == "at ${to.x} ${to.y}" }
+    d.with_mutex { mut d => ((d.now - at) / 1_000_000, d.calls - calls) }
+}
+
+test "a window at the smallest size of its app doesn't jump, and holds nothing up" {
+    let least = Pair { x: 575.0, y: 400.0 }
+    let small = box(300.0, 200.0, 575.0, 400.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: small, least }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        // Nothing is known the first time, so the size may still come.
+        let (all, _) = go_straight(d, moves, "smaller", small)
+        assert all <= 1100
+        for _ in 0..9 {
+            let (ms, calls) = go_straight(d, moves, "smaller", small)
+            assert ms <= 200 && calls <= 12
+            all += ms
+        }
+        // Ten quick presses: none waits for 5 s, after which it would be dropped.
+        assert all < 3000
+        // It is the same with places at an edge and in the middle, and when the height does change.
+        let (ms, _) = go_straight(d, moves, "first_fourth", box(0.0, 40.0, 575.0, 900.0))
+        assert ms <= 200
+        let (ms, _) = go_straight(d, moves, "second_fourth", box(275.0, 40.0, 575.0, 900.0))
+        assert ms <= 200
+        // A larger size is waited for.
+        d.with_mutex { mut d => d.panes[0].delay = LOOKS_IF_OLD + 3 }
+        assert go(d, moves, 0, "right_half") == "" && at_of(d, 0) == box(750.0, 40.0, 750.0, 900.0)
+        assert go(d, moves, 0, "restore") == "" && at_of(d, 0) == small
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "the first time a size is refused, the window goes to its place at once" {
+    // Both are a little larger than the smallest size, or at it.
+    for w in [600.0f64, 575.0] {
+        let d = Shared.new_mutex(Desktop { panes: [Pane { at: box(100.0, 100.0, w, 400.0), least: Pair { x: 575.0, y: 400.0 } }] })
+        provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+            let moves = Shared.new_mutex(Moves {})
+            let _ = go_straight(d, moves, "second_fourth", box(275.0, 40.0, 575.0, 900.0))
+            let (ms, _) = go_straight(d, moves, "third_fourth", box(650.0, 40.0, 575.0, 900.0))
+            assert ms <= 200
+            assert go(d, moves, 0, "restore") == "" && at_of(d, 0) == box(100.0, 100.0, w, 400.0)
+            close_moves(move moves)
+        }
+        put_away(move d)
+    }
+}
+
+test "a window at the largest size of its app doesn't wait again" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, is_stubborn: true }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "almost_maximise") == ""
+        let (ms, _) = go_straight(d, moves, "almost_maximise", at_of(d, 0))
+        assert ms <= 200
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a size that changes in steps is waited for" {
+    let wide = box(50.0, 100.0, 1400.0, 700.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: wide, step: 100.0 }, Pane { at: START, step: 100.0 }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "right_half") == "" && at_of(d, 0) == box(750.0, 40.0, 750.0, 900.0)
+        assert go(d, moves, 0, "restore") == "" && at_of(d, 0) == wide
+        assert go(d, moves, 1, "maximise") == "" && at_of(d, 1) == box(0.0, 40.0, 1500.0, 900.0)
+        assert go(d, moves, 1, "restore") == "" && at_of(d, 1) == START
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a window that gets narrower is moved as soon as it is" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: box(100.0, 300.0, 1000.0, 500.0), is_cut: true }], cost: 5_000_000 })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        assert go(d, moves, 0, "left_half") == "" && at_of(d, 0) == box(0.0, 40.0, 750.0, 900.0)
+        assert d.with_mutex({ mut d => d.corners[0].0 }) == 40_000_000
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "an app that only takes some sizes doesn't jump when it grows" {
+    let grid: f64 = 17.0
+    for places in [["larger", "larger"], ["centre_third", "centre_two_thirds"]] {
+        let d = Shared.new_mutex(Desktop { panes: [Pane { at: box(500.0, 300.0, 602.0, 400.0), grid, delay: 2 }], cost: 5_000_000 })
+        provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+            let moves = Shared.new_mutex(Moves {})
+            for p in places {
+                d.with_mutex { mut d => d.corners = [] }
+                assert go(d, moves, 0, p) == ""
+                let x = at_of(d, 0).x
+                for c in d.with_mutex({ mut d => std.mem.replace(mut d.corners, []) }) { assert (c.1 - x).abs() <= grid }
+            }
+            close_moves(move moves)
+        }
+        put_away(move d)
+    }
+}

@@ -1,0 +1,196 @@
+/// `system-check`: tries one action by hand, through the same runner as the app.
+namespace bloodpad.system
+
+const USAGE: str = """
+    usage: system-check facts
+           system-check do KIND [VALUE]
+           system-check slide volume|brightness|scroll|zoom STEPS [--whole | --direct]
+           system-check slide keys STEPS UP DOWN
+           system-check windows PLACE [PLACE ..]
+    facts only reads. The others wait 3 seconds first, so that you can go to another app and hold a key.
+    KIND is open_app, open_url, open_file, keys, text, media, window, shortcut, applescript or shell.
+    --scripts at the end allows applescript and shell.
+    PLACE is a name such as first_third, larger or restore, or one of your own in percent: x,y,width,height such as 0,0,60,100.
+    Several are done one after the other with the window in front, one each second.
+    A step of a slide is 2 % of the range. Volume and brightness press the Mac's own keys in steps of 1/64, or of 1/16 with
+    --whole. With --direct the level is set without keys. With keys, each step presses UP, or DOWN if STEPS is less than 0, such
+    as right and left. At most 10 can wait, so a larger number presses no more than that.
+    """
+
+priv const WAIT_MS: i64 = 3000
+
+@derive(Eq, std.Show)
+priv enum Try {
+    Facts
+    Do { action: bloodpad.core.Action, scripts: bool }
+    Slide { control: bloodpad.core.Control, steps: i64, levels: bloodpad.actions.Levels = .Auto }
+    SlideKeys { steps: i64, up: str, down: str }
+    Windows(Vec<bloodpad.core.Action>)
+}
+
+priv fn parse_args(args: Vec<str>) -> Option<Try> {
+    let scripts = !args.is_empty() && args[args.len() - 1] == "--scripts"
+    let n = if scripts { args.len() - 1 } else { args.len() }
+    if n == 4 && args[0] == "slide" && (args[1] == "volume" || args[1] == "brightness") {
+        let levels: bloodpad.actions.Levels = match args[3] {
+            "--whole" => .Whole
+            "--direct" => .Direct
+            _ => return .None
+        }
+        let .Some(.Slide { control, steps, .. }) = parse_args(args[0..3].to_vec()) else { return .None }
+        return .Some(.Slide { control, steps, levels })
+    }
+    if n == 5 && args[0] == "slide" && args[1] == "keys" {
+        for keys in args[3..5] {
+            if bloodpad.actions.keys_problem(keys) is .Some(_) { return .None }
+        }
+        let count: Option<i64> = try std.text.parse_i64(args[2])
+        return .Some(.SlideKeys { steps: count?, up: args[3].clone(), down: args[4].clone() })
+    }
+    if n > 1 && args[0] == "windows" {
+        let places: Vec<bloodpad.core.Action> = []
+        for a in args[1..n] { places.push(window_action(a)?) }
+        return .Some(.Windows(places))
+    }
+    if n == 1 && args[0] == "facts" { return .Some(.Facts) }
+    if n != 3 { return .None }
+    if args[0] == "do" {
+        let .Some(action) = action_of(args[1], args[2]) else { return .None }
+        return .Some(.Do { action, scripts })
+    }
+    if args[0] != "slide" { return .None }
+    let control: bloodpad.core.Control = match args[1] {
+        "volume" => .Volume
+        "brightness" => .Brightness
+        "scroll" => .Scroll
+        "zoom" => .Zoom
+        _ => return .None
+    }
+    let parsed: Option<i64> = try std.text.parse_i64(args[2])
+    let .Some(steps) = parsed else { return .None }
+    .Some(.Slide { control, steps })
+}
+
+priv fn action_of(kind: str, value: str) -> Option<bloodpad.core.Action> {
+    let v = value.clone()
+    match kind {
+        "open_app" => .Some(.OpenApp(v))
+        "open_url" => .Some(.OpenUrl(v))
+        "open_file" => .Some(.OpenFile(v))
+        "keys" => .Some(.Keys(v))
+        "text" => .Some(.Text(v))
+        "window" => window_action(v)
+        "shortcut" => .Some(.Shortcut(v))
+        "applescript" => .Some(.Applescript(v))
+        "shell" => .Some(.Shell(v))
+        "media" => match value {
+            "volume_up" => .Some(.Media(.VolumeUp))
+            "volume_down" => .Some(.Media(.VolumeDown))
+            "mute" => .Some(.Media(.Mute))
+            "play_pause" => .Some(.Media(.PlayPause))
+            "next" => .Some(.Media(.Next))
+            "previous" => .Some(.Media(.Previous))
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// A name, or four numbers in percent.
+priv fn window_action(text: str) -> Option<bloodpad.core.Action> {
+    if bloodpad.core.is_window_place(text) { return .Some(.Window(text.clone())) }
+    let n: Vec<f64> = []
+    for part in text.split(",") {
+        let one: Option<f64> = try std.num.parse_f64(part)
+        n.push(one?)
+    }
+    if n.len() != 4 || !bloodpad.core.own_place_problems(n[0], n[1], n[2], n[3]).is_empty() { return .None }
+    .Some(.WindowAt { x: n[0], y: n[1], width: n[2], height: n[3] })
+}
+
+/// What can be read without changing anything.
+priv fn facts() -> Vec<str> needs { AppKit, Audio, Ax, Cf, Displays, Events, Hidden, Keyboard, Loader } {
+    let desk = read_desk()
+    let out: Vec<str> = []
+    out.push("may post events: ${Events.can_post()}, may move windows: ${Ax.is_trusted()}")
+    out.push("app in front: ${try { front_bundle_id()? } catch { bloodpad.actions.Trouble { reason, .. } => reason }}")
+    out.push("volume: ${try { "${volume()?}" } catch { bloodpad.actions.Trouble { reason, .. } => reason }}")
+    out.push("brightness: ${try { "${brightness()?}" } catch { bloodpad.actions.Trouble { reason, .. } => reason }}")
+    out.push("Dock call found: ${Loader.symbol(LOADED, c"CoreDockSendNotification") != 0}")
+    out.push("keys of this layout: ${desk.keys.plain.len()}, with Cmd: ${desk.keys.with_cmd.len()}")
+    for s in desk.screens { out.push("display ${s.full.x},${s.full.y} ${s.full.w}x${s.full.h}, free ${s.free.x},${s.free.y} ${s.free.w}x${s.free.h}") }
+    out
+}
+
+priv layer NoCallbacks: bloodpad.actions.Callbacks { fn call(id: str) fails { bloodpad.actions.Trouble } { fail bloodpad.actions.Trouble.failed("there is no app") } }
+
+priv fn percent(level: Option<f64>) -> str { if level is .Some(v) { "${(v * 1000.0 + 0.5).floor() / 10.0} %" } else { "unknown" } }
+
+/// Does it and says how it ended.
+priv fn try_out(t: Try, home: str) -> str needs { bloodpad.actions.Callbacks, bloodpad.actions.System, std.sys.Clock, std.tasks.Tasks, AppKit, Cf, Keyboard } {
+    let scripts = t is .Do { scripts: true, .. }
+    let r = bloodpad.actions.Runner.new(bloodpad.actions.Options { scripts, levels: if t is .Slide { levels, .. } { levels } else { .Auto } }, home)
+    r.set_desk(read_desk())
+    let said = scope {
+        let work = fork { r.run() }
+        let said = match t {
+            .Facts => ""
+            .Do { action, .. } => {
+                let _ = r.submit(action.clone())
+                if r.next_outcome(70_000_000_000) is .Some(o) { "${o.action}: ${o.how} ${o.reason}" } else { "no answer" }
+            }
+            .Slide { control, steps, .. } => {
+                r.ask_level(control)
+                std.sys.Clock.sleep(std.time.millis(200))
+                let before = r.level(control)
+                r.slide(control, steps, 0.02)
+                // The whole range in quarter steps takes 1 s, and then the level is read again.
+                if r.next_outcome(2_000_000_000) is .Some(o) {
+                    "${o.action}: ${o.how} ${o.reason}"
+                } else if r.bar(control) is .Some(bar) {
+                    "done, ${if bar == .Mac { "by the Mac's keys" } else { "set directly" }}: level was ${percent(before)}, now ${percent(r.level(control))}"
+                } else {
+                    "done"
+                }
+            }
+            .Windows(places) => {
+                let said: Vec<str> = []
+                for p in places {
+                    if !said.is_empty() { std.sys.Clock.sleep(std.time.millis(1000)) }
+                    let _ = r.submit(p.clone())
+                    said.push(if r.next_outcome(6_000_000_000) is .Some(o) { "${o.action}: ${o.how} ${o.reason}" } else { "no answer" })
+                }
+                std.text.join(said, "\n")
+            }
+            .SlideKeys { steps, up, down } => {
+                r.slide_keys(bloodpad.core.ZoneId { layer: 0, zone: 0 }, up, down, steps)
+                if r.next_outcome(1_000_000_000) is .Some(o) { "${o.action}: ${o.how} ${o.reason}" } else { "done" }
+            }
+        }
+        let _ = r.stop(3_000_000_000)
+        work.join_ok()
+        said
+    }
+    bloodpad.actions.Runner.close(move r)
+    said
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(t) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    // For the calls that only have an address.
+    provide { std.Unsafe } {
+        provide { AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Keyboard, Loader, MainThread } {
+            if t == .Facts {
+                for line in facts() { std.sys.Stdio.eprintln(line) }
+                return 0
+            }
+            std.sys.Stdio.eprintln("in 3 seconds")
+            std.sys.Clock.sleep(std.time.millis(WAIT_MS))
+            provide { Mac, NoCallbacks, std.tasks.PoolTasks } { std.sys.Stdio.eprintln(try_out(t, std.sys.Env.var("HOME") ?? "")) }
+        }
+    }
+    0
+}

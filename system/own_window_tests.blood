@@ -1,0 +1,282 @@
+/// Which thread asks, with a pretend main thread. Only the last test asks macOS, about this test itself, which has no window.
+namespace bloodpad.system
+
+/// Elements from here on belong to this process.
+priv const OWN: u64 = 1000
+/// What `Get` finds. It has to be let go like the others.
+priv const FOUND: u64 = 77
+
+priv struct Desk2 {
+    /// Each call, and whether the main thread made it.
+    made: Vec<(Call, bool)> = [],
+    kept: i64 = 0,
+    closed: Vec<u64> = [],
+}
+
+/// `letters` is the main thread's queue. `hold` is what a call on the main thread waits for.
+priv struct Stand {
+    mac: Mutex<Desk2>,
+    letters: std.sync.Channel<u64>,
+    is_up: std.sync.WaitFlag,
+    has_begun: std.sync.WaitFlag,
+    hold: std.sync.WaitFlag,
+    is_slow: Atomic<bool>,
+}
+
+priv fn new_stand() -> Shared<Stand> {
+    Shared.new(Stand {
+        mac: Mutex.new(Desk2 {}), letters: std.sync.Channel.new<u64>(64), is_up: std.sync.WaitFlag.new(), has_begun: std.sync.WaitFlag.new(),
+        hold: std.sync.WaitFlag.new(), is_slow: Atomic.new<bool>(false),
+    })
+}
+
+priv fn drop_stand(move s: Shared<Stand>) {
+    s.release_with { move s =>
+        let Stand { mac, letters, is_up, has_begun, hold, is_slow: _ } = move s
+        let _ = Mutex.into_inner(move mac)
+        std.sync.Channel.release(move letters)
+        std.sync.WaitFlag.close(move is_up)
+        std.sync.WaitFlag.close(move has_begun)
+        std.sync.WaitFlag.close(move hold)
+    }
+}
+
+priv fn pretend_call(s: Shared<Stand>, call: Call, main: bool) -> Answer {
+    if main && s.with({ s => s.is_slow.load(.SeqCst) }) {
+        s.with { s => s.has_begun.notify_all() }
+        let _ = s.with { s => s.hold.wait_timeout(10_000_000_000) }
+    }
+    s.with { s => answer_call(s, call, main) }
+}
+
+priv fn answer_call(s: Stand, call: Call, main: bool) -> Answer {
+    s.mac.with { mut m =>
+        m.made.push((call, main))
+        if m.closed.contains(call.element) {
+            Answer { error: -25202 }
+        } else if call.verb != .Get {
+            Answer { error: 0 }
+        } else {
+            m.kept += 1
+            Answer { error: 0, value: FOUND }
+        }
+    }
+}
+
+/// macOS as one of the two threads sees it.
+priv layer Threads.Fake(move from: Shared<Stand>, main: bool): Threads {
+    let s: Shared<Stand> = move from
+    defer drop_stand(move s)
+    fn is_main() -> bool { main }
+    fn is_own(element: u64) -> bool { element >= OWN }
+    fn make(call: Call) -> Answer { pretend_call(s, call, main) }
+    fn send(letter: u64) { s.with { s => let _ = s.letters.try_send(letter) } }
+    fn keep(object: u64) { s.with { s => s.mac.with { mut m => m.kept += 1 } } }
+    fn let_go(object: u64) { s.with { s => s.mac.with { mut m => m.kept -= 1 } } }
+}
+
+/// The pretend main thread: opens `most` letters, and ends when the queue is closed.
+priv fn run_main(s: Shared<Stand>, most: u64) {
+    s.with { s => s.is_up.notify_all() }
+    provide { Threads.Fake(s.share(), true) } {
+        for _ in 0..most {
+            let next = s.with { s => try s.letters.recv() }
+            let .Ok(letter) = next else { return }
+            open_letter(letter)
+        }
+    }
+}
+
+/// So that a busy Mac, which starts tasks late, changes nothing.
+priv fn wait_for_main(s: Shared<Stand>) { s.with { s => let _ = s.is_up.wait_timeout(10_000_000_000) } }
+
+priv fn end_main(s: Shared<Stand>) { s.with { s => std.sync.Channel.close(s.letters) } }
+
+priv fn made_by(s: Shared<Stand>) -> Vec<(Call, bool)> { s.with { s => s.mac.with { mut m => std.mem.replace(mut m.made, []) } } }
+priv fn kept_by(s: Shared<Stand>) -> i64 { s.with { s => s.mac.with { mut m => m.kept } } }
+
+/// Several calls from a worker, one after the other, each with the error that came back.
+priv fn ask_all(s: Shared<Stand>, calls: Vec<Call>) -> Vec<i32> needs { std.sys.Clock } {
+    let out: Vec<i32> = []
+    provide { Threads.Fake(s.share(), false) } { provide { Elements.Live(Shared.new_atomic<u64>(0)) } {
+        for c in calls {
+            let a = Elements.ask(c)
+            if a.value != 0 { Threads.let_go(a.value) }
+            out.push(a.error)
+        }
+    } }
+    out
+}
+
+test "Bloodpad's own windows are asked on the main thread, all others on the worker" {
+    let s = new_stand()
+    let calls: Vec<Call> = []
+    for element in [OWN + 1, 5] {
+        for verb in [Verb.Get, Verb.Set, Verb.Press] { calls.push(Call { verb, element, name: 6, value: if verb == .Set { 8 } else { 0 } }) }
+    }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            let main = fork { run_main(s, 100) }
+            wait_for_main(s)
+            assert ask_all(s, calls) == [0, 0, 0, 0, 0, 0]
+            end_main(s)
+            main.join_ok()
+        }
+    }
+    let made = made_by(s)
+    assert made.len() == 6
+    for i in 0..6 { assert made[i].0 == calls[i] && made[i].1 == (i < 3) }
+    assert kept_by(s) == 0
+    drop_stand(move s)
+}
+
+test "a main thread that asks doesn't wait for itself" {
+    let s = new_stand()
+    provide { std.sys.Clock.Live } { provide { Threads.Fake(s.share(), true) } { provide { Elements.Live(Shared.new_atomic<u64>(0)) } {
+        assert Elements.ask(Call { verb: .Set, element: OWN, name: 6, value: 8 }).error == 0
+    } } }
+    assert made_by(s).len() == 1 && s.with({ s => s.letters.len() }) == 0
+    drop_stand(move s)
+}
+
+test "a main thread that is busy holds an action up once, and moves nothing later" {
+    let s = new_stand()
+    let calls: Vec<Call> = []
+    for i in 0..20 { calls.push(Call { verb: .Set, element: OWN + i, name: 6, value: 8 }) }
+    // Windows of other apps can still be moved.
+    calls.push(Call { verb: .Set, element: 5, name: 6, value: 8 })
+    provide { std.sys.Clock.Live } {
+        let from = std.sys.Clock.now()
+        let errors = ask_all(s, calls)
+        let took = std.sys.Clock.now() - from
+        for i in 0..20 { assert errors[i] == NO_ANSWER }
+        assert errors[20] == 0 && took >= ANSWER_NS && took < 3 * ANSWER_NS
+    }
+    let made = made_by(s)
+    assert made.len() == 1 && made[0].0.element == 5
+    // The letter still keeps what it needs. Now the main thread has time.
+    assert kept_by(s) == 3 && s.with({ s => s.letters.len() }) == 1
+    run_main(s, 1)
+    assert made_by(s).is_empty() && kept_by(s) == 0
+    drop_stand(move s)
+}
+
+test "an answer that comes too late is let go" {
+    let s = new_stand()
+    s.with { s => s.is_slow.store(true, .SeqCst) }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            let main = fork { run_main(s, 1) }
+            wait_for_main(s)
+            assert ask_all(s, [Call { verb: .Get, element: OWN, name: 6 }]) == [NO_ANSWER]
+            assert s.with { s => s.has_begun.is_set() }
+            s.with { s => s.hold.notify_all() }
+            main.join_ok()
+        }
+    }
+    assert made_by(s).len() == 1 && kept_by(s) == 0
+    drop_stand(move s)
+}
+
+test "quitting in the middle of a move ends it soon" {
+    let s = new_stand()
+    let calls: Vec<Call> = []
+    for i in 0..12 { calls.push(Call { verb: .Set, element: OWN, name: 6, value: 8 }) }
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            // The main loop is over after three calls, and then it only waits for the workers.
+            let main = fork { run_main(s, 3) }
+            wait_for_main(s)
+            let from = std.sys.Clock.now()
+            let errors = ask_all(s, calls)
+            assert std.sys.Clock.now() - from < 3 * ANSWER_NS
+            for i in 0..12 { assert errors[i] == (if i < 3 { 0 } else { NO_ANSWER }) }
+            main.join_ok()
+        }
+    }
+    assert made_by(s).len() == 3
+    // Nobody opens the last letter any more.
+    let left = s.with { s => s.letters.try_recv() }
+    let .Ok(letter) = left else { assert false; return }
+    provide { Threads.Fake(s.share(), true) } { open_letter(letter) }
+    assert kept_by(s) == 0
+    drop_stand(move s)
+}
+
+/// Only what `remember` needs, by way of `Elements`.
+priv layer Windows.Asked: Windows needs { Cf, Elements } {
+    fn is_full(window: u64) -> bool { false }
+    fn frame(window: u64) -> bloodpad.core.Rect { START }
+    fn set_size(window: u64, w: f64, h: f64) {}
+    fn set_corner(window: u64, x: f64, y: f64) {}
+    fn presence(window: u64) -> Presence { ask_window(window) }
+    fn has_quit(pid: i32) -> bool { false }
+    fn is_same(a: u64, b: u64) -> bool { a == b }
+    fn keep(window: u64) -> u64 { window }
+    fn let_go(window: u64) {}
+}
+
+priv fn move_two(s: Shared<Stand>) -> Vec<u64> needs { Cf, std.sys.Clock } {
+    let moves = Shared.new_mutex(Moves {})
+    let left: Vec<u64> = []
+    provide { Threads.Fake(s.share(), false) } { provide { Elements.Live(Shared.new_atomic<u64>(0)) } { provide { Windows.Asked } {
+        let moved = bloodpad.actions.Moved { before: START, asked: START, got: START }
+        remember(moves, OWN + 1, 7, moved.clone(), std.u64.MAX)
+        s.with { s => s.mac.with { mut m => m.closed.push(OWN + 1) } }
+        remember(moves, OWN + 2, 7, moved, std.u64.MAX)
+        left = moves.with_mutex { mut m => m.list.map({ h => h.window }) }
+        close_moves(move moves)
+    } } }
+    left
+}
+
+test "an own window that was closed since is forgotten, and asked on the main thread" {
+    let s = new_stand()
+    // The names of the attributes are real strings, which the pretend macOS only counts.
+    provide { Cf, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            let main = fork { run_main(s, 1) }
+            wait_for_main(s)
+            assert move_two(s) == [OWN + 2]
+            main.join_ok()
+        }
+    }
+    let made = made_by(s)
+    assert made.len() == 1 && made[0].1 && made[0].0.element == OWN + 1 && kept_by(s) == 0
+    drop_stand(move s)
+}
+
+priv fn ask_self(has_begun: std.sync.WaitFlag) -> i32 needs { Ax, Cf, MainThread, std.sys.Clock } {
+    has_begun.notify_all()
+    let app = Ax.app(Ax.own_pid())
+    let answer: i32 = 0
+    provide { Threads.Live } { provide { Elements.Live(Shared.new_atomic<u64>(0)) } {
+        let name = Cf.string(0, "AXWindows", UTF8, false)
+        let got = Elements.ask(Call { verb: .Get, element: app, name })
+        if got.value != 0 { Cf.release(got.value) }
+        answer = got.error
+        Cf.release(name)
+    } }
+    Cf.release(app)
+    answer
+}
+
+test "the real calls know which process is this one, and a worker leaves it alone" {
+    provide { Ax, Cf, MainThread, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Threads.Live } {
+            let (own, other) = (Ax.app(Ax.own_pid()), Ax.app(1))
+            assert Threads.is_own(own) && !Threads.is_own(other)
+            Cf.release(own)
+            Cf.release(other)
+        }
+        // Joining at once could run the task on this thread. It waits here, so it opens no letter.
+        let has_begun = std.sync.WaitFlag.new()
+        let error = scope {
+            let t = fork { ask_self(has_begun) }
+            let _ = has_begun.wait_timeout(10_000_000_000)
+            t.join_ok()
+        }
+        std.sync.WaitFlag.close(move has_begun)
+        assert error == NO_ANSWER
+    }
+}

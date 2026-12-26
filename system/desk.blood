@@ -1,0 +1,83 @@
+/// The keyboard layout and the displays. macOS only answers these on the main thread.
+namespace bloodpad.system
+
+pub extern service Keyboard {
+    fn on_main() -> i32 = "pthread_main_np"
+    fn layout() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource"
+    fn property(source: u64, name: u64) -> u64 = "TISGetInputSourceProperty"
+    fn bytes(data: u64) -> u64 = "CFDataGetBytePtr"
+    fn kind() -> u8 = "LMGetKbdType"
+    fn translate(layout: u64, code: u16, action: u16, modifiers: u32, kind: u32, options: u32, mut dead: u32, room: u64, mut count: u64, @ptr mut out: [u16]) -> i32 = "UCKeyTranslate"
+}
+
+/// `kUCKeyActionDisplay` and `kUCKeyTranslateNoDeadKeysMask`
+priv const DISPLAY: u16 = 3
+priv const NO_DEAD_KEYS: u32 = 1
+/// `cmdKey` and `shiftKey` of Events.h, shifted right by 8 as UCKeyTranslate wants them.
+priv const CMD_STATE: u32 = 1
+priv const SHIFT_STATE: u32 = 2
+/// Codes above this are the number pad and named keys.
+priv const LAST_CHAR_KEY: u16 = 50
+
+/// Reads both. Call it on the main thread: at the start, when the keyboard layout or the displays change, and now and
+/// then, because hiding the Dock is not announced. Off the main thread it gives the US layout and no displays.
+pub fn read_desk() -> bloodpad.actions.Desk needs { AppKit, Cf, Keyboard } {
+    if Keyboard.on_main() == 0 { return bloodpad.actions.Desk { keys: bloodpad.actions.KeyMap.us(), screens: [] } }
+    bloodpad.actions.Desk { keys: read_keys(), screens: read_screens() }
+}
+
+priv fn read_keys() -> bloodpad.actions.KeyMap needs { Cf, Keyboard } {
+    let source = Keyboard.layout()
+    if source == 0 { return bloodpad.actions.KeyMap.us() }
+    defer Cf.release(source)
+    let name = Cf.string(0, "TISPropertyUnicodeKeyLayoutData", UTF8, false)
+    if name == 0 { return bloodpad.actions.KeyMap.us() }
+    defer Cf.release(name)
+    let data = Keyboard.property(source, name)
+    let layout = if data == 0 { 0 } else { Keyboard.bytes(data) }
+    // Old layouts have no such table.
+    if layout == 0 { return bloodpad.actions.KeyMap.us() }
+    let plain: Vec<bloodpad.actions.KeyChar> = []
+    push_chars(mut plain, layout, 0, false)
+    push_chars(mut plain, layout, SHIFT_STATE, true)
+    let with_cmd: Vec<bloodpad.actions.KeyChar> = []
+    push_chars(mut with_cmd, layout, CMD_STATE, false)
+    push_chars(mut with_cmd, layout, CMD_STATE | SHIFT_STATE, true)
+    bloodpad.actions.KeyMap { plain, with_cmd }
+}
+
+/// What the keys type while `state` is held, without characters that are there already.
+priv fn push_chars(mut out: Vec<bloodpad.actions.KeyChar>, layout: u64, state: u32, shift: bool) needs { Keyboard } {
+    for code in 0..=LAST_CHAR_KEY {
+        let dead: u32 = 0
+        let count: u64 = 0
+        let units: [u16; 4] = [0; 4]
+        let error = Keyboard.translate(layout, code, DISPLAY, state, Keyboard.kind().to_u32(), NO_DEAD_KEYS, mut dead, 4, mut count, mut units)
+        let unit = units[0].to_u32()
+        // One character that can be seen. Half of a surrogate pair is none.
+        if error != 0 || count != 1 || unit <= 32 || unit == 127 || (unit >= 0xd800 && unit <= 0xdfff) { continue }
+        let char = std.text.lower_char(std.text.Char(unit))
+        if !out.any({ k => k.char == char }) { out.push(bloodpad.actions.KeyChar { char, code, shift }) }
+    }
+}
+
+priv fn read_screens() -> Vec<bloodpad.actions.Screen> needs { AppKit } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let all = AppKit.screens(AppKit.ns_screen())
+    let out: Vec<bloodpad.actions.Screen> = []
+    let main_height: f64 = 0.0
+    for i in 0..AppKit.count(all) {
+        let screen = AppKit.at(all, i)
+        let full = AppKit.frame(screen)
+        // The first one has the origin of all coordinates.
+        if i == 0 { main_height = full.h }
+        out.push(bloodpad.actions.Screen { full: from_top(full, main_height), free: from_top(AppKit.free_frame(screen), main_height) })
+    }
+    out
+}
+
+/// AppKit counts from the bottom of the main display, everything else from its top.
+priv fn from_top(r: Box4, main_height: f64) -> bloodpad.core.Rect {
+    bloodpad.core.Rect { x: r.x, y: main_height - r.y - r.h, w: r.w, h: r.h }
+}

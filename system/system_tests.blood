@@ -1,0 +1,284 @@
+/// Only reads, builds events without posting them, and starts harmless programs.
+namespace bloodpad.system
+
+priv const NO_KEYS: u64 = 0
+
+test "events have our mark and only the flags they were given" {
+    provide { AppKit, Events } {
+        let (down, up) = key_events(bloodpad.actions.Stroke { code: 17, flags: bloodpad.actions.CMD | bloodpad.actions.SHIFT })
+        let wheel = wheel_event(-96)
+        let (text, text_up) = text_events("h\u{e9}\u{1f600}")
+        let media = media_event(media_code(.PlayPause), true, 0)
+        for event in [down, up, wheel, text, text_up, media] {
+            assert event != 0
+            assert Events.number(event, USER_DATA) == EVENT_MARK
+        }
+        assert Events.flags(down) == bloodpad.actions.CMD | bloodpad.actions.SHIFT && Events.flags(up) == Events.flags(down)
+        assert Events.flags(wheel) == NO_KEYS && Events.flags(text) == NO_KEYS && Events.flags(media) == MEDIA_FLAGS
+        // kCGKeyboardEventKeycode, and kCGScrollWheelEventPointDeltaAxis1.
+        assert Events.number(down, 9) == 17 && Events.number(wheel, 96) == -96
+        let units: [u16; 8] = [0; 8]
+        let count: u64 = 0
+        Events.text(text, 8, mut count, mut units)
+        assert count == 4 && units[0] == 0x68 && units[1] == 0xe9 && units[2] == 0xd83d && units[3] == 0xde00
+        for event in [down, up, wheel, text, text_up, media] { Events.release(event) }
+    }
+}
+
+/// Reads a finished event the way an app does.
+priv shareable extern service EventReader {
+    @objc("eventWithCGEvent:") fn read(class: Obj, event: u64) -> Option<Obj>
+    @objc("type") fn kind(event: Obj) -> u64
+    @objc("subtype") fn subtype(event: Obj) -> i16
+    @objc("data1") fn data(event: Obj) -> i64
+}
+
+/// Type, subtype and `data1`.
+priv fn media_parts(event: u64) -> (u64, i64, i64) needs { AppKit, EventReader } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let .Some(e) = EventReader.read(AppKit.ns_event(), event) else { return (0, 0, 0) }
+    (EventReader.kind(e), EventReader.subtype(e).to_i64(), EventReader.data(e))
+}
+
+test "a volume or brightness key has both Shift and Option, or nothing" {
+    provide { AppKit, EventReader, Events } {
+        let codes: Vec<(bloodpad.actions.Dial, bool, i64)> = [(.Volume, true, 0), (.Volume, false, 1), (.Brightness, true, 2), (.Brightness, false, 3)]
+        for (dial, up, code) in codes {
+            for (quarter, keys) in [(true, bloodpad.actions.SHIFT | bloodpad.actions.OPTION), (false, NO_KEYS)] {
+                let (down, release) = level_key_events(dial, up, quarter)
+                assert down != 0 && release != 0
+                for (event, is_down) in [(down, true), (release, false)] {
+                    // The low bits stand for no key.
+                    assert Events.flags(event) == keys | MEDIA_FLAGS && Events.number(event, USER_DATA) == EVENT_MARK
+                    // kCGEventSourceStateID: neither the whole session (0) nor the hardware (1).
+                    assert Events.number(event, 45) != 0 && Events.number(event, 45) != 1
+                    assert media_parts(event) == (SYSTEM_DEFINED, MEDIA_KEYS.to_i64(), media_data(code, is_down))
+                    Events.release(event)
+                }
+            }
+        }
+    }
+}
+
+/// The type alone: key events have no subtype.
+priv fn kind_of(event: u64) -> u64 needs { AppKit, EventReader } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    if EventReader.read(AppKit.ns_event(), event) is .Some(e) { EventReader.kind(e) } else { 0 }
+}
+
+test "a media button has no keys and a source of its own, whatever is held" {
+    provide { AppKit, EventReader, Events } {
+        for key in [bloodpad.core.MediaKey.VolumeUp, .VolumeDown, .Mute, .PlayPause, .Next, .Previous] {
+            let (down, release) = both_events(media_code(key), 0)
+            assert down != 0 && release != 0
+            for (event, is_down) in [(down, true), (release, false)] {
+                assert Events.flags(event) == MEDIA_FLAGS && Events.number(event, USER_DATA) == EVENT_MARK
+                assert Events.number(event, 45) != 0 && Events.number(event, 45) != 1
+                assert media_parts(event) == (SYSTEM_DEFINED, MEDIA_KEYS.to_i64(), media_data(media_code(key), is_down))
+                Events.release(event)
+            }
+        }
+    }
+}
+
+test "no event of ours is a change of modifier keys, the only kind that the hold keys are read from" {
+    provide { AppKit, EventReader, Events } {
+        let (down, up) = key_events(bloodpad.actions.Stroke { code: 17, flags: bloodpad.actions.OPTION | bloodpad.actions.SHIFT })
+        let (text, text_up) = text_events("x")
+        let (louder, louder_up) = level_key_events(.Volume, true, true)
+        let media = media_event(media_code(.PlayPause), true, 0)
+        // NSEventType has the numbers of CGEventType; NSEventTypeFlagsChanged would be 12.
+        let kinds: Vec<(u64, u64)> = [
+            (down, 10), (up, 11), (text, 10), (text_up, 11), (wheel_event(-96), 22), (louder, SYSTEM_DEFINED), (louder_up, SYSTEM_DEFINED), (media, SYSTEM_DEFINED),
+        ]
+        for (event, kind) in kinds {
+            assert event != 0 && kind_of(event) == kind
+            Events.release(event)
+        }
+    }
+}
+
+test "events can be built on a worker" {
+    provide { AppKit, Events, std.tasks.PoolTasks } {
+        let ok = scope {
+            let t = fork { build_some() }
+            t.join_ok()
+        }
+        assert ok
+    }
+}
+
+priv fn build_some() -> bool needs { AppKit, Events } {
+    for _ in 0..50 {
+        let (down, up) = key_events(bloodpad.actions.Stroke { code: 0, flags: 0 })
+        let media = media_event(16, false, 0)
+        if down == 0 || up == 0 || media == 0 { return false }
+        for event in [down, up, media] { Events.release(event) }
+    }
+    true
+}
+
+test "media keys have the codes of the keyboard" {
+    assert media_data(0, true) == 0xa00 && media_data(0, false) == 0xb00 && media_data(16, true) == 0x10_0a00
+    let all: Vec<bloodpad.core.MediaKey> = [.VolumeUp, .VolumeDown, .Mute, .PlayPause, .Next, .Previous]
+    assert all.map({ k => media_code(k) }) == [0, 1, 7, 16, 17, 18]
+}
+
+test "displays count from the top" {
+    // A display above the main one, and the main one without its menu bar.
+    assert from_top(Box4 { x: 0.0, y: 1000.0, w: 800.0, h: 600.0 }, 1000.0) == bloodpad.core.Rect { x: 0.0, y: -600.0, w: 800.0, h: 600.0 }
+    assert from_top(Box4 { x: 0.0, y: 50.0, w: 1500.0, h: 910.0 }, 1000.0) == bloodpad.core.Rect { x: 0.0, y: 40.0, w: 1500.0, h: 910.0 }
+}
+
+priv fn cat(input: str) -> bloodpad.actions.Program { bloodpad.actions.Program { path: "/bin/cat", args: [], input: input.clone() } }
+
+priv fn sleep_for(seconds: str) -> bloodpad.actions.Program { bloodpad.actions.Program { path: "/bin/sleep", args: [seconds.clone()] } }
+
+test "programs end, fail and take their input" {
+    provide { std.os.Libc, std.sys.SystemProcess } {
+        let on = bloodpad.actions.Stop.new()
+        assert run_program(sleep_for("0"), on)? == .Exited(0) && run_program(sleep_for("x"), on)? == .Exited(1)
+        // More than fits into a pipe.
+        assert run_program(cat("x".repeat(300_000)), on)? == .Exited(0)
+        // One that reads nothing doesn't block.
+        let deaf = bloodpad.actions.Program { path: "/bin/sleep", args: ["0"], input: "x".repeat(300_000) }
+        assert run_program(deaf, on)? == .Exited(0)
+        assert (try run_program(bloodpad.actions.Program { path: "/nonexistent/tool", args: [] }, on)) is .Err(_)
+    }
+}
+
+/// Whether a program with this command line runs. The numbers of seconds below are only used here.
+priv fn runs(line: str) -> bool needs { std.sys.Process } {
+    let look = bloodpad.actions.Program { path: "/usr/bin/pgrep", args: ["-f", "^$line"] }
+    (try run_program(look, bloodpad.actions.Stop.new())) is .Ok(.Exited(0))
+}
+
+test "a stopped program ends with all it started" {
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let stop = bloodpad.actions.Stop.new()
+        let both = bloodpad.actions.Program { path: "/bin/sh", args: ["-c", "/bin/sleep 86399 & /bin/sleep 86398; true"] }
+        let started = false
+        let ended = scope {
+            let t = fork { try run_program(both, stop) }
+            for _ in 0..100 {
+                if runs("/bin/sleep 86399") && runs("/bin/sleep 86398") {
+                    started = true
+                    break
+                }
+            }
+            stop.set(true)
+            t.join_ok()
+        }
+        assert started && ended is .Ok(.Stopped)
+        assert !runs("/bin/sleep 86399") && !runs("/bin/sleep 86398")
+    }
+}
+
+test "the runner ends a real command that is late" {
+    provide { std.Unsafe } {
+        provide {
+            AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs,
+            std.sys.SystemProcess, std.tasks.PoolTasks,
+        } {
+            provide { Mac, NoCallbacks } {
+                let r = bloodpad.actions.Runner.new(bloodpad.actions.Options { scripts: true, script_ms: 1000 }, "/")
+                let (ok, bad, hidden, late) = scope {
+                    let work = fork { r.run() }
+                    // A command finds its input empty, may have several lines, and its last status counts.
+                    let _ = r.submit(.Shell("read x\ntest -z \"$$x\" || exit 1\ncase \"$$0\" in\n */sh) true;; *) false;; esac"))
+                    let ok = r.next_outcome(5_000_000_000)
+                    let _ = r.submit(.Shell("true; exit 3"))
+                    let bad = r.next_outcome(5_000_000_000)
+                    let _ = r.submit(.Shell("/bin/sleep 86397; true"))
+                    let started = false
+                    for _ in 0..100 {
+                        if runs("/bin/sleep 86397") {
+                            started = true
+                            break
+                        }
+                    }
+                    // Nobody can read the command in the list of processes.
+                    let hidden = started && !runs("/bin/sh .*86397")
+                    let late = r.next_outcome(5_000_000_000)
+                    let _ = r.stop(5_000_000_000)
+                    work.join_ok()
+                    (ok, bad, hidden, late)
+                }
+                assert ok is .Some(a) && a.how == .Ok
+                assert bad is .Some(c) && c.how == .Failed
+                assert late is .Some(b) && b.how == .TimedOut
+                assert hidden && !runs("/bin/sleep 86397")
+                bloodpad.actions.Runner.close(move r)
+            }
+        }
+    }
+}
+
+/// What `open_file` says while scripts are off: "" when it would open.
+priv fn verdict(path: str) -> str needs { Cf, FileFacts, std.sys.Fs } {
+    try {
+        bloodpad.actions.check_file(look_up(path)?, "/Users/nobody")?
+        ""
+    } catch {
+        bloodpad.actions.Trouble { reason, .. } => reason
+    }
+}
+
+priv fn tool(path: str, args: [str]) needs { std.sys.Process } fails { bloodpad.actions.Trouble } {
+    let ended = run_program(bloodpad.actions.Program { path: path.clone(), args: args.to_vec() }, bloodpad.actions.Stop.new())?
+    if ended != .Exited(0) { fail bloodpad.actions.Trouble.failed("$path did not work") }
+}
+
+test "real files, links and folders" {
+    provide { Cf, FileFacts, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert try { look_up("/no/such/file")?.path } catch { bloodpad.actions.Trouble { reason, .. } => reason } == "there is no such file"
+        assert look_up("/tmp")?.path == "/private/tmp" && verdict("/tmp") == "" && verdict("/bin/sh") != "" && verdict("/dev/null") != ""
+        assert verdict("/Applications/Safari.app") == ""
+        let dir = std.os.temp_dir("/private/tmp", "bloodpad-test")?
+        for name in ["notes.txt", "tool.", "evil.command", "run.txt", "chosen.txt", "page.html"] { std.sys.Fs.write("$dir/$name", [])? }
+        for name in ["plain", "v1.2", "my.project", "Evil.app", "x.workflow"] { std.sys.Fs.create_dir_mode("$dir/$name", 0o755)? }
+        std.sys.Fs.write("$dir/.txt", [])?
+        tool("/bin/chmod", ["755", "$dir/run.txt", "$dir/.txt"])?
+        tool("/usr/bin/xattr", ["-w", "com.apple.LaunchServices.OpenWith", "x", "$dir/chosen.txt"])?
+        for (name, target) in [
+            ("good.txt", "notes.txt"), ("bad.txt", "evil.command"), ("twice.txt", "bad.txt"), ("ls.txt", "/bin/ls"), ("app", "Evil.app"), ("folder.txt", "plain"),
+        ] {
+            tool("/bin/ln", ["-s", target.clone(), "$dir/$name"])?
+        }
+        for good in ["notes.txt", "run.txt", "plain", "v1.2", "my.project", "good.txt", "folder.txt", "plain/../notes.txt"] { assert verdict("$dir/$good") == "" }
+        for bad in ["tool.", "evil.command", ".txt", "chosen.txt", "page.html", "Evil.app", "x.workflow", "bad.txt", "twice.txt", "ls.txt", "app"] {
+            assert verdict("$dir/$bad").contains("turn on \"scripts\"")
+        }
+        assert look_up("$dir/Evil.app")?.is_package && !look_up("$dir/plain")?.is_package && !look_up("$dir/notes.txt")?.redirects
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the desk can be read" {
+    provide { AppKit, Cf, Keyboard } {
+        let desk = read_desk()
+        assert desk.keys.plain.len() > 40 && desk.keys.find('c', true) is .Some(_)
+        for s in desk.screens { assert s.full.w > 0.0 && s.free.w > 0.0 && s.free.h <= s.full.h && s.free.y >= s.full.y }
+    }
+}
+
+test "the command line" {
+    assert parse_args(["facts"]) == .Some(.Facts) && parse_args(["slide", "scroll", "-3"]) == .Some(.Slide { control: .Scroll, steps: -3 })
+    assert parse_args(["slide", "volume", "3", "--whole"]) == .Some(.Slide { control: .Volume, steps: 3, levels: .Whole })
+    assert parse_args(["slide", "brightness", "-3", "--direct"]) == .Some(.Slide { control: .Brightness, steps: -3, levels: .Direct })
+    assert parse_args(["slide", "keys", "-3", "cmd+shift+z", "cmd+z"]) == .Some(.SlideKeys { steps: -3, up: "cmd+shift+z", down: "cmd+z" })
+    assert parse_args(["do", "window", "first_third"]) == .Some(.Do { action: .Window("first_third"), scripts: false })
+    assert parse_args(["windows", "larger", "0,0,60,100", "restore"]) == .Some(.Windows([.Window("larger"), .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 }, .Window("restore")]))
+    assert parse_args(["do", "keys", "cmd+c"]) == .Some(.Do { action: .Keys("cmd+c"), scripts: false })
+    assert parse_args(["do", "shell", "true", "--scripts"]) == .Some(.Do { action: .Shell("true"), scripts: true })
+    let all: Vec<Vec<str>> = [
+        [], ["do"], ["do", "macro", "x"], ["do", "media", "x"], ["slide", "x", "1"], ["slide", "volume", "x"], ["facts", "x"], ["--scripts"],
+        ["slide", "scroll", "1", "--whole"], ["slide", "volume", "1", "--x"], ["slide", "volume", "x", "--whole"],
+        ["windows"], ["windows", "left_half", "x"], ["windows", "0,0,60"], ["do", "window", "50,0,60,100"],
+        ["slide", "keys", "1"], ["slide", "keys", "1", "right"], ["slide", "keys", "x", "right", "left"], ["slide", "keys", "1", "rigth", "left"],
+        ["slide", "keys", "1", "right", "cmd"], ["slide", "volume", "1", "right", "left"],
+    ]
+    for bad in all { assert parse_args(bad) is .None }
+}

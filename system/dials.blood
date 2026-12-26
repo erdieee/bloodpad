@@ -1,0 +1,115 @@
+/// The volume of the current output and the brightness of the built-in display.
+namespace bloodpad.system
+
+/// AudioObjectPropertyAddress.
+@repr(C)
+@derive(Copy)
+pub struct AudioAddress { selector: u32, scope: u32, element: u32 = 0 }
+
+/// CoreAudio. `size` goes in as the room in `value`, in bytes. The results are OSStatus; 0 is success.
+/// The new value goes in by address: without `mut`, C would take the number itself for an address and crash.
+pub shareable extern service Audio {
+    fn get_number(object: u32, at: AudioAddress, extra_size: u32, extra: u64, mut size: u32, mut value: u32) -> i32 = "AudioObjectGetPropertyData"
+    fn get_level(object: u32, at: AudioAddress, extra_size: u32, extra: u64, mut size: u32, mut value: f32) -> i32 = "AudioObjectGetPropertyData"
+    fn can_set(object: u32, at: AudioAddress, mut answer: u8) -> i32 = "AudioObjectIsPropertySettable"
+    fn set_number(object: u32, at: AudioAddress, extra_size: u32, extra: u64, size: u32, mut value: u32) -> i32 = "AudioObjectSetPropertyData"
+    fn set_level(object: u32, at: AudioAddress, extra_size: u32, extra: u64, size: u32, mut value: f32) -> i32 = "AudioObjectSetPropertyData"
+}
+
+/// Four-character codes from AudioHardware.h and AudioHardwareService.h: 'dOut', 'vmvc', 'mute', 'glob', 'outp'.
+priv const SYSTEM_OBJECT: u32 = 1
+priv const DEFAULT_OUTPUT: AudioAddress = AudioAddress { selector: 0x644f_7574, scope: 0x676c_6f62 }
+priv const MAIN_VOLUME: AudioAddress = AudioAddress { selector: 0x766d_7663, scope: 0x6f75_7470 }
+priv const MUTE: AudioAddress = AudioAddress { selector: 0x6d75_7465, scope: 0x6f75_7470 }
+
+priv const NO_VOLUME: str = "the volume of this output can't be changed by software, as with many displays: use its own buttons"
+
+/// The current output, if it has a volume that can be set.
+priv fn output() -> u32 needs { Audio } fails { bloodpad.actions.Trouble } {
+    let device: u32 = 0
+    let size: u32 = 4
+    if Audio.get_number(SYSTEM_OBJECT, DEFAULT_OUTPUT, 0, 0, mut size, mut device) != 0 || device == 0 {
+        fail bloodpad.actions.Trouble.failed("there is no sound output")
+    }
+    let answer: u8 = 0
+    if Audio.can_set(device, MAIN_VOLUME, mut answer) != 0 || answer == 0 { fail bloodpad.actions.Trouble.failed(NO_VOLUME) }
+    device
+}
+
+priv fn volume() -> f64 needs { Audio } fails { bloodpad.actions.Trouble } {
+    let device = output()?
+    let level: f32 = 0.0
+    let size: u32 = 4
+    if Audio.get_level(device, MAIN_VOLUME, 0, 0, mut size, mut level) != 0 { fail bloodpad.actions.Trouble.failed(NO_VOLUME) }
+    level.to_f64()
+}
+
+/// Louder also ends muting, as the volume keys do.
+priv fn set_volume(to: f64) needs { Audio } fails { bloodpad.actions.Trouble } {
+    let device = output()?
+    let louder = to > (volume() ?? 1.0)
+    let level: f32 = to.to_f32()
+    if Audio.set_level(device, MAIN_VOLUME, 0, 0, 4, mut level) != 0 { fail bloodpad.actions.Trouble.failed("macOS refused to change the volume") }
+    let muted: u32 = 0
+    let size: u32 = 4
+    // Not every output can be muted.
+    if louder && Audio.get_number(device, MUTE, 0, 0, mut size, mut muted) == 0 && muted != 0 {
+        let off: u32 = 0
+        if Audio.set_number(device, MUTE, 0, 0, 4, mut off) != 0 { fail bloodpad.actions.Trouble.failed("macOS refused to end muting") }
+    }
+}
+
+pub shareable extern service Displays {
+    fn online(room: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetOnlineDisplayList"
+    fn is_built_in(display: u32) -> u32 = "CGDisplayIsBuiltin"
+}
+
+/// The dynamic loader, for private calls.
+pub shareable extern service Loader {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+/// Private calls; `f` is the address that `Loader.symbol` found. No header declares them, so a macOS update can take
+/// them away (then their address is 0) or change them. Checked on macOS 27.2: reading the brightness.
+pub shareable extern service Hidden {
+    /// DisplayServicesGetBrightness and DisplayServicesSetBrightness.
+    @indirect fn get_brightness(f: u64, display: u32, mut level: f32) -> i32
+    @indirect fn set_brightness(f: u64, display: u32, level: f32) -> i32
+    /// CoreDockSendNotification: a CFString and 0.
+    @indirect fn tell_dock(f: u64, message: u64, zero: i32)
+}
+
+priv const RTLD_NOW: i32 = 2
+/// `RTLD_DEFAULT`, -2: everything that is loaded.
+priv const LOADED: u64 = 0xffff_ffff_ffff_fffe
+
+priv fn display_call(name: std.ffi.CStr) -> u64 needs { Loader } fails { bloodpad.actions.Trouble } {
+    let library = Loader.open(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
+    let f = if library == 0 { 0 } else { Loader.symbol(library, name) }
+    if f == 0 { fail bloodpad.actions.Trouble.failed("brightness is not available on this version of macOS") }
+    f
+}
+
+priv fn built_in() -> u32 needs { Displays } fails { bloodpad.actions.Trouble } {
+    let ids: [u32; 16] = [0; 16]
+    let count: u32 = 0
+    if Displays.online(16, mut ids, mut count) == 0 {
+        for i in 0..std.num.min(count.to_u64(), 16) {
+            if Displays.is_built_in(ids[i]) != 0 { return ids[i] }
+        }
+    }
+    fail bloodpad.actions.Trouble.failed("brightness is not available: no built-in display is on")
+}
+
+priv fn brightness() -> f64 needs { Displays, Hidden, Loader } fails { bloodpad.actions.Trouble } {
+    let f = display_call(c"DisplayServicesGetBrightness")?
+    let level: f32 = 0.0
+    if Hidden.get_brightness(f, built_in()?, mut level) != 0 { fail bloodpad.actions.Trouble.failed("brightness is not available on this display") }
+    level.to_f64()
+}
+
+priv fn set_brightness(to: f64) needs { Displays, Hidden, Loader } fails { bloodpad.actions.Trouble } {
+    let f = display_call(c"DisplayServicesSetBrightness")?
+    if Hidden.set_brightness(f, built_in()?, to.to_f32()) != 0 { fail bloodpad.actions.Trouble.failed("macOS refused to change the brightness") }
+}

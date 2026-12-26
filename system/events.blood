@@ -1,0 +1,234 @@
+/// Keys, text, media keys and scrolling, as events that macOS takes for input.
+namespace bloodpad.system
+
+/// Field `kCGEventSourceUserData` of every event posted here: "Bloodpad" in ASCII. Real input has 0.
+pub const EVENT_MARK: i64 = bloodpad.core.EVENT_MARK
+
+priv const USER_DATA: u32 = 42
+/// `kCGEventSourceStatePrivate`: events made from it don't take over the modifier keys that are held.
+priv const PRIVATE_STATE: i32 = -1
+/// `kCGHIDEventTap`, where media keys come in, and `kCGSessionEventTap`.
+priv const HID_TAP: u32 = 0
+priv const SESSION_TAP: u32 = 1
+/// `kCGScrollEventUnitPixel`
+priv const PIXELS: u32 = 0
+
+pub shareable extern service Events {
+    fn can_post() -> bool = "CGPreflightPostEventAccess"
+    fn source(state: i32) -> u64 = "CGEventSourceCreate"
+    /// Without this, macOS could hold back the real keyboard and trackpad for 0.25 s after an event.
+    fn suppress(source: u64, seconds: f64) = "CGEventSourceSetLocalEventsSuppressionInterval"
+    fn key(source: u64, code: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+    fn wheel(source: u64, unit: u32, wheels: u32, vertical: i32, horizontal: i32, third: i32) -> u64 = "CGEventCreateScrollWheelEvent2"
+    fn set_text(event: u64, count: u64, @ptr text: [u16]) = "CGEventKeyboardSetUnicodeString"
+    fn text(event: u64, room: u64, mut count: u64, @ptr mut text: [u16]) = "CGEventKeyboardGetUnicodeString"
+    fn set_source(event: u64, source: u64) = "CGEventSetSource"
+    fn set_flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn flags(event: u64) -> u64 = "CGEventGetFlags"
+    fn set_number(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    fn number(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField"
+    fn post(tap: u32, event: u64) = "CGEventPost"
+    fn retain(object: u64) -> u64 = "CFRetain"
+    fn release(object: u64) = "CFRelease"
+}
+
+/// An Objective-C class or object.
+@repr(transparent)
+@derive(Copy)
+pub struct Obj { priv raw: u64 }
+
+/// CGPoint and CGSize.
+@repr(C)
+@derive(Copy)
+pub struct Pair { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// CGRect
+@repr(C)
+@derive(Copy)
+pub struct Box4 { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+pub shareable extern service AppKit {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSEvent") fn ns_event() -> Obj
+    @objc_class("NSNumber") fn ns_number() -> Obj
+    @objc_class("NSScreen") fn ns_screen() -> Obj
+    @objc_class("NSWorkspace") fn ns_workspace() -> Obj
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn event(class: Obj, kind: u64, move at: Pair, flags: u64, time: f64, window: i64, context: u64, subtype: i16, data1: i64, data2: i64) -> Option<Obj>
+    /// Belongs to the NSEvent.
+    @objc("CGEvent") fn cg_event(event: Obj) -> u64
+    @objc("numberWithBool:") fn boolean(class: Obj, on: bool) -> Obj
+    @objc("sharedWorkspace") fn workspace(class: Obj) -> Obj
+    @objc("frontmostApplication") fn front_app(workspace: Obj) -> Option<Obj>
+    @objc("processIdentifier") fn pid(app: Obj) -> i32
+    @objc("bundleIdentifier") fn bundle_id(app: Obj) -> Option<Obj>
+    @objc("UTF8String") fn utf8(text: Obj) -> Option<str>
+    @objc("screens") fn screens(class: Obj) -> Obj
+    @objc("count") fn count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn at(array: Obj, index: u64) -> Obj
+    @objc("frame") fn frame(screen: Obj) -> Box4
+    @objc("visibleFrame") fn free_frame(screen: Obj) -> Box4
+}
+
+pub const NEEDS_ACCESS: str = "Bloodpad needs permission first: System Settings, Privacy & Security, Accessibility"
+
+priv fn check_posting() needs { Events } fails { bloodpad.actions.Trouble } {
+    if !Events.can_post() { fail bloodpad.actions.Trouble.refused(NEEDS_ACCESS) }
+}
+
+priv fn new_source() -> u64 needs { Events } {
+    let source = Events.source(PRIVATE_STATE)
+    if source != 0 { Events.suppress(source, 0.0) }
+    source
+}
+
+/// Marks a new event as ours and gives it these flags only, whatever is held. 0 stays 0.
+priv fn marked(event: u64, flags: u64) -> u64 needs { Events } {
+    if event != 0 {
+        Events.set_flags(event, flags)
+        Events.set_number(event, USER_DATA, EVENT_MARK)
+    }
+    event
+}
+
+/// The press and the release of a key, not posted yet. The caller releases them.
+priv fn key_events(stroke: bloodpad.actions.Stroke) -> (u64, u64) needs { Events } {
+    let source = new_source()
+    if source == 0 { return (0, 0) }
+    defer Events.release(source)
+    (marked(Events.key(source, stroke.code, true), stroke.flags), marked(Events.key(source, stroke.code, false), stroke.flags))
+}
+
+/// The same for text. The key code is 0, which is A: apps that look at the code and not at the text see that.
+priv fn text_events(chunk: str) -> (u64, u64) needs { Events } {
+    let units: Vec<u16> = utf16(chunk)
+    let (down, up) = key_events(bloodpad.actions.Stroke { code: 0, flags: 0 })
+    if down != 0 { Events.set_text(down, units.len(), units) }
+    if up != 0 { Events.set_text(up, units.len(), units) }
+    (down, up)
+}
+
+/// `text` for macOS.
+priv fn utf16(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in text.chars() {
+        if c > 0xffff {
+            let rest = c - 0x1_0000
+            out.push((0xd800 + (rest >> 10)).to_u16())
+            out.push((0xdc00 + (rest & 0x3ff)).to_u16())
+        } else {
+            out.push(c.to_u16())
+        }
+    }
+    out
+}
+
+/// Posts both or, if one is missing, none, so that no key stays down.
+priv fn post_both(tap: u32, down: u64, up: u64) needs { Events } fails { bloodpad.actions.Trouble } {
+    let whole = down != 0 && up != 0
+    if whole {
+        Events.post(tap, down)
+        Events.post(tap, up)
+    }
+    if down != 0 { Events.release(down) }
+    if up != 0 { Events.release(up) }
+    if !whole { fail bloodpad.actions.Trouble.failed("macOS could not make the event") }
+}
+
+priv fn press_key(stroke: bloodpad.actions.Stroke) needs { Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    let (down, up) = key_events(stroke)
+    post_both(SESSION_TAP, down, up)?
+}
+
+priv fn type_chunk(chunk: str) needs { Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    let (down, up) = text_events(chunk)
+    post_both(SESSION_TAP, down, up)?
+}
+
+/// Not posted yet. The caller releases it.
+priv fn wheel_event(pixels: i32) -> u64 needs { Events } {
+    let source = new_source()
+    if source == 0 { return 0 }
+    defer Events.release(source)
+    marked(Events.wheel(source, PIXELS, 1, pixels, 0, 0), 0)
+}
+
+priv fn turn_wheel(pixels: i32) needs { Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    let event = wheel_event(pixels)
+    if event == 0 { fail bloodpad.actions.Trouble.failed("macOS could not make the event") }
+    Events.post(SESSION_TAP, event)
+    Events.release(event)
+}
+
+/// `NSEventTypeSystemDefined`, and the subtype of media keys, NX_SUBTYPE_AUX_CONTROL_BUTTONS.
+priv const SYSTEM_DEFINED: u64 = 14
+priv const MEDIA_KEYS: i16 = 8
+/// The flags of the volume key that worked on hardware (DECISIONS.md). They stand for no modifier key.
+priv const MEDIA_FLAGS: u64 = 0xa00
+/// `NX_KEYTYPE_BRIGHTNESS_UP` and `NX_KEYTYPE_BRIGHTNESS_DOWN`
+priv const BRIGHTER: i64 = 2
+priv const DARKER: i64 = 3
+
+/// NX_KEYTYPE_* of ev_keymap.h.
+priv fn media_code(key: bloodpad.core.MediaKey) -> i64 {
+    match key {
+        .VolumeUp => 0
+        .VolumeDown => 1
+        .Mute => 7
+        .PlayPause => 16
+        .Next => 17
+        .Previous => 18
+    }
+}
+
+/// `data1` of the event: the key, then NX_KEYDOWN or NX_KEYUP.
+priv fn media_data(code: i64, down: bool) -> i64 { (code << 16) | (if down { 0xa } else { 0xb } << 8) }
+
+/// Not posted yet. The caller releases it. `flags` are all the modifier keys it gets, whatever is held.
+priv fn media_event(code: i64, down: bool, flags: u64) -> u64 needs { AppKit, Events } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let made = AppKit.event(AppKit.ns_event(), SYSTEM_DEFINED, Pair {}, MEDIA_FLAGS | flags, 0.0, 0, 0, MEDIA_KEYS, media_data(code, down), -1)
+    let .Some(event) = made else { return 0 }
+    let inner = AppKit.cg_event(event)
+    if inner == 0 { 0 } else { marked(Events.retain(inner), MEDIA_FLAGS | flags) }
+}
+
+priv fn press_media(key: bloodpad.core.MediaKey) needs { AppKit, Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    let (down, release) = both_events(media_code(key), 0)
+    post_both(HID_TAP, down, release)?
+}
+
+/// The press and the release of a volume or brightness key, not posted yet. With both Shift and Option macOS makes a
+/// quarter step. Option alone opens System Settings, so the events get both or none, although Option is often held.
+priv fn level_key_events(dial: bloodpad.actions.Dial, up: bool, quarter: bool) -> (u64, u64) needs { AppKit, Events } {
+    let code = if dial == .Volume { media_code(if up { .VolumeUp } else { .VolumeDown }) } else if up { BRIGHTER } else { DARKER }
+    both_events(code, if quarter { bloodpad.actions.SHIFT | bloodpad.actions.OPTION } else { 0 })
+}
+
+/// The press and the release of a key at the top of the keyboard, not posted yet. The caller releases them.
+///
+/// Their source is a private one, with its own table of held keys. Without it, an event belongs to the source of the whole
+/// session, where the real keyboard counts too. The flags come after the source, so nothing it brings stays.
+priv fn both_events(code: i64, flags: u64) -> (u64, u64) needs { AppKit, Events } {
+    let source = new_source()
+    if source == 0 { return (0, 0) }
+    defer Events.release(source)
+    (from_source(media_event(code, true, flags), source, MEDIA_FLAGS | flags), from_source(media_event(code, false, flags), source, MEDIA_FLAGS | flags))
+}
+
+priv fn from_source(event: u64, source: u64, flags: u64) -> u64 needs { Events } {
+    if event != 0 { Events.set_source(event, source) }
+    marked(event, flags)
+}
+
+priv fn press_level_key(dial: bloodpad.actions.Dial, up: bool, quarter: bool) needs { AppKit, Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    let (down, release) = level_key_events(dial, up, quarter)
+    post_both(HID_TAP, down, release)?
+}

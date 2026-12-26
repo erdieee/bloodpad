@@ -1,0 +1,44 @@
+/// The macOS side of `bloodpad.actions`: posts events, sets volume and brightness, moves windows, starts programs.
+Package {
+    name: "bloodpad.system"
+    entry: "bloodpad.system.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "bloodpad.actions", caps: [.Clock, .Scheduler] }, Dep { name: "bloodpad.core" }]
+    ffi: Ffi {
+        symbols: [
+            // events
+            "CGEventCreateKeyboardEvent", "CGEventCreateScrollWheelEvent2", "CGEventGetFlags", "CGEventGetIntegerValueField",
+            "CGEventKeyboardGetUnicodeString", "CGEventKeyboardSetUnicodeString", "CGEventPost", "CGEventSetFlags",
+            "CGEventSetIntegerValueField", "CGEventSetSource", "CGEventSourceCreate", "CGEventSourceSetLocalEventsSuppressionInterval",
+            "CGPreflightPostEventAccess", "CFRelease", "CFRetain",
+            // media keys, front app, displays
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "NSEvent", "NSNumber", "NSScreen", "NSWorkspace", "CGEvent", "UTF8String",
+            "bundleIdentifier", "count", "frame", "frontmostApplication", "numberWithBool:", "objectAtIndex:", "processIdentifier",
+            "screens", "sharedWorkspace", "visibleFrame",
+            "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+            // only the tests: what a finished event says
+            "data1", "eventWithCGEvent:", "subtype", "type",
+            // volume and brightness
+            "AudioObjectGetPropertyData", "AudioObjectIsPropertySettable", "AudioObjectSetPropertyData", "CGDisplayIsBuiltin",
+            "CGGetOnlineDisplayList",
+            // windows
+            "AXIsProcessTrusted", "AXUIElementCopyAttributeValue", "AXUIElementCreateApplication", "AXUIElementGetPid",
+            "AXUIElementPerformAction",
+            "AXUIElementSetAttributeValue", "AXUIElementSetMessagingTimeout", "AXValueCreate", "AXValueGetValue",
+            "CFBooleanGetTypeID", "CFBooleanGetValue", "CFEqual", "CFGetTypeID", "CFStringCreateWithBytes", "getpgid", "getpid",
+            // the main thread, for Bloodpad's own windows
+            "bp_system_open_letter", "_dispatch_main_q", "dispatch_async_f",
+            // files
+            "CFURLCopyResourcePropertyForKey", "CFURLCreateFromFileSystemRepresentation", "getxattr",
+            // keyboard layout
+            "CFDataGetBytePtr", "LMGetKbdType", "TISCopyCurrentKeyboardLayoutInputSource", "TISGetInputSourceProperty", "UCKeyTranslate",
+            "pthread_main_np",
+            // private calls, looked up at run time and called through their addresses
+            "dlopen", "dlsym", "@indirect",
+        ]
+        macos: Link {
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreAudio", "CoreFoundation", "CoreGraphics"]
+            libs: ["objc"]
+        }
+    }
+}

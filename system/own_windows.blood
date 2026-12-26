@@ -1,0 +1,154 @@
+/// Which thread asks a window for something.
+///
+/// For the windows of other apps, macOS passes each call on to that app. For Bloodpad's own windows it runs AppKit at once, on the thread
+/// that asks, and AppKit ends the process if that isn't the main thread. So the main thread makes those calls, one short call each time.
+/// Nothing here makes the main thread wait, and nobody waits for it longer than for another app.
+namespace bloodpad.system
+
+@derive(Copy, Eq, std.Show)
+pub enum Verb { Get, Set, Press }
+
+/// All three are a CFTypeRef. `value` is only for `Set`.
+@derive(Copy, Eq)
+pub struct Call { verb: Verb, element: u64, name: u64, value: u64 = 0 }
+
+/// An AXError, and what `Get` found. Whoever gets it releases the value.
+@derive(Copy, Eq, std.Show)
+pub struct Answer { error: i32, value: u64 = 0 }
+
+/// `kAXErrorCannotComplete`, as when another app doesn't answer
+priv const NO_ANSWER: i32 = -25204
+
+/// Asks a window or an app for something, on the right thread.
+pub shareable service Elements {
+    fn ask(call: Call) -> Answer
+}
+
+/// The parts of `Elements` that are macOS.
+pub shareable service Threads {
+    fn is_main() -> bool
+    /// Whether the element belongs to this process.
+    fn is_own(element: u64) -> bool
+    /// On this thread.
+    fn make(call: Call) -> Answer
+    /// Has the main thread call `open_letter` soon, or never if it has ended.
+    fn send(letter: u64)
+    fn keep(object: u64)
+    fn let_go(object: u64)
+}
+
+pub shareable extern service MainThread {
+    fn is_main() -> i32 = "pthread_main_np"
+    @c_symbol("_dispatch_main_q")
+    fn queue() -> std.ffi.Ptr<u8>
+    fn send(queue: std.ffi.Ptr<u8>, letter: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+    @c_symbol("bp_system_open_letter")
+    fn open_cb() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+pub layer Threads.Live: Threads needs { Ax, Cf, MainThread } {
+    fn is_main() -> bool { MainThread.is_main() != 0 }
+    fn is_own(element: u64) -> bool {
+        let pid: i32 = 0
+        Ax.owner(element, mut pid) == 0 && pid == Ax.own_pid()
+    }
+    fn make(call: Call) -> Answer {
+        match call.verb {
+            .Get => {
+                let value: u64 = 0
+                let error = Ax.get(call.element, call.name, mut value)
+                Answer { error, value }
+            }
+            .Set => Answer { error: Ax.set(call.element, call.name, call.value) }
+            .Press => Answer { error: Ax.act(call.element, call.name) }
+        }
+    }
+    fn send(letter: u64) { MainThread.send(MainThread.queue(), letter, MainThread.open_cb()) }
+    fn keep(object: u64) { let _ = Cf.retain(object) }
+    fn let_go(object: u64) { Cf.release(object) }
+}
+
+/// The states of a letter. The main thread takes it from WAITING to RUNNING to DONE. Who asked may take it to DROPPED at any time.
+priv const WAITING: u32 = 0
+priv const RUNNING: u32 = 1
+priv const DONE: u32 = 2
+priv const DROPPED: u32 = 3
+
+/// One call for the main thread. It belongs to both sides, and the last one frees it.
+priv struct Letter {
+    call: Call,
+    state: Atomic<u32>,
+    error: Atomic<i32>,
+    value: Atomic<u64>,
+    done: std.sync.WaitFlag,
+}
+
+priv fn drop_letter(move letter: Shared<Letter>) {
+    letter.release_with { move l =>
+        let Letter { call: _, state: _, error: _, value: _, done } = move l
+        std.sync.WaitFlag.close(move done)
+    }
+}
+
+priv fn each_object(call: Call, f: u64 -> ()) { for o in [call.element, call.name, call.value] { if o != 0 { f(o) } } }
+
+/// The main thread's part. It does nothing if nobody waits any more: a window must not move long after the tap.
+priv fn open_letter(handle: u64) needs { Threads } {
+    let letter: Shared<Letter> = std.hot.box_into_inner<Shared<Letter>>(handle)
+    let call = letter.with { l => l.call }
+    if letter.with({ l => l.state.compare_exchange(WAITING, RUNNING, .SeqCst, .SeqCst).1 }) {
+        let answer = Threads.make(call)
+        let is_wanted = letter.with { l =>
+            l.error.store(answer.error, .SeqCst)
+            l.value.store(answer.value, .SeqCst)
+            l.state.compare_exchange(RUNNING, DONE, .SeqCst, .SeqCst).1
+        }
+        if is_wanted { letter.with { l => l.done.notify_all() } } else if answer.value != 0 { Threads.let_go(answer.value) }
+    }
+    each_object(call, { o => Threads.let_go(o) })
+    drop_letter(move letter)
+}
+
+/// The dispatch queue of the main thread calls this from its run loop, also while a menu is open.
+@c_fn("bp_system_open_letter")
+pub fn on_letter(handle: u64) { provide { Ax, Cf, MainThread } { provide { Threads.Live } { open_letter(handle) } } }
+
+/// Has the main thread make this call, and waits at most `ANSWER_NS` for it.
+priv fn ask_main(call: Call) -> Answer needs { Threads } {
+    let letter = Shared.new(Letter { call, state: Atomic.new<u32>(WAITING), error: Atomic.new<i32>(0), value: Atomic.new<u64>(0), done: std.sync.WaitFlag.new() })
+    // The main thread lets go of them, however late it is.
+    each_object(call, { o => Threads.keep(o) })
+    match std.hot.try_box_new_shared<Shared<Letter>>(letter.share()) {
+        .Ok(handle) => Threads.send(handle),
+        .Err(copy) => {
+            each_object(call, { o => Threads.let_go(o) })
+            drop_letter(move copy)
+            drop_letter(move letter)
+            return Answer { error: NO_ANSWER }
+        },
+    }
+    let answer = letter.with { l =>
+        let _ = l.done.wait_timeout(ANSWER_NS)
+        if l.state.swap(DROPPED, .SeqCst) == DONE { Answer { error: l.error.load(.SeqCst), value: l.value.load(.SeqCst) } } else { Answer { error: NO_ANSWER } }
+    }
+    drop_letter(move letter)
+    answer
+}
+
+/// After the main thread didn't answer, it isn't asked for so long. So quitting in the middle of a move doesn't add up waits.
+priv const PAUSE_NS: u64 = 1_000_000_000
+
+fn drop_number(move n: Shared<Atomic<u64>>) { Shared.release_atomic(move n) }
+
+/// `silent_until` belongs to all of the app's workers.
+pub layer Elements.Live(move silent_until: Shared<Atomic<u64>>): Elements needs { Threads, std.sys.Clock } {
+    let until: Shared<Atomic<u64>> = move silent_until
+    defer drop_number(move until)
+    fn ask(call: Call) -> Answer {
+        if !Threads.is_own(call.element) || Threads.is_main() { return Threads.make(call) }
+        if std.sys.Clock.now() < until.with({ u => u.load(.SeqCst) }) { return Answer { error: NO_ANSWER } }
+        let answer = ask_main(call)
+        if answer.error == NO_ANSWER { until.with { u => u.store(std.sys.Clock.now().saturating_add(PAUSE_NS), .SeqCst) } }
+        answer
+    }
+}

@@ -1,0 +1,161 @@
+/// Moves the window that is used now, through the Accessibility API.
+namespace bloodpad.system
+
+/// Elements and values are CFTypeRef. The results are AXError; 0 is success.
+pub shareable extern service Ax {
+    fn is_trusted() -> bool = "AXIsProcessTrusted"
+    fn app(pid: i32) -> u64 = "AXUIElementCreateApplication"
+    fn set_timeout(element: u64, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+    fn get(element: u64, name: u64, mut value: u64) -> i32 = "AXUIElementCopyAttributeValue"
+    fn set(element: u64, name: u64, value: u64) -> i32 = "AXUIElementSetAttributeValue"
+    fn act(element: u64, name: u64) -> i32 = "AXUIElementPerformAction"
+    fn new_pair(kind: u32, value: Pair) -> u64 = "AXValueCreate"
+    fn pair(value: u64, kind: u32, mut out: Pair) -> bool = "AXValueGetValue"
+    /// Whose element it is. Asks nobody.
+    fn owner(element: u64, mut pid: i32) -> i32 = "AXUIElementGetPid"
+    fn own_pid() -> i32 = "getpid"
+    /// Not of the Accessibility API: -1 if there is no such process any more.
+    fn process_group(pid: i32) -> i32 = "getpgid"
+}
+
+pub shareable extern service Cf {
+    fn string(allocator: u64, bytes: [u8], encoding: u32, external: bool) -> u64 = "CFStringCreateWithBytes"
+    fn type_of(object: u64) -> u64 = "CFGetTypeID"
+    fn boolean_type() -> u64 = "CFBooleanGetTypeID"
+    fn is_true(boolean: u64) -> bool = "CFBooleanGetValue"
+    fn is_equal(a: u64, b: u64) -> bool = "CFEqual"
+    fn retain(object: u64) -> u64 = "CFRetain"
+    fn release(object: u64) = "CFRelease"
+}
+
+priv const UTF8: u32 = 0x0800_0100
+/// `kAXValueTypeCGPoint` and `kAXValueTypeCGSize`
+priv const POINT: u32 = 1
+priv const SIZE: u32 = 2
+/// How long an app may take for each answer.
+priv const ANSWER_S: f32 = 0.7
+
+priv fn ax_trouble(error: i32) -> bloodpad.actions.Trouble {
+    match error {
+        -25211 => bloodpad.actions.Trouble.refused(NEEDS_ACCESS)
+        -25204 => bloodpad.actions.Trouble.failed("the app did not answer")
+        -25212 => bloodpad.actions.Trouble.failed("the app in front has no window")
+        _ => bloodpad.actions.Trouble.failed("the app doesn't let this window be changed (AXError $error)")
+    }
+}
+
+/// The value of `name`. The caller releases it.
+priv fn get_value(element: u64, name: str) -> u64 needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let key = Cf.string(0, name, UTF8, false)
+    if key == 0 { fail bloodpad.actions.Trouble.failed("macOS is out of memory") }
+    defer Cf.release(key)
+    let Answer { error, value } = Elements.ask(Call { verb: .Get, element, name: key })
+    if error != 0 { fail ax_trouble(error) }
+    if value == 0 { fail ax_trouble(-25212) }
+    value
+}
+
+priv fn set_value(element: u64, name: str, value: u64) needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let key = Cf.string(0, name, UTF8, false)
+    if key == 0 { fail bloodpad.actions.Trouble.failed("macOS is out of memory") }
+    defer Cf.release(key)
+    let error = Elements.ask(Call { verb: .Set, element, name: key, value }).error
+    if error != 0 { fail ax_trouble(error) }
+}
+
+priv fn get_pair(element: u64, name: str, kind: u32) -> Pair needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let value = get_value(element, name)?
+    defer Cf.release(value)
+    let out = Pair {}
+    if !Ax.pair(value, kind, mut out) { fail ax_trouble(-25212) }
+    out
+}
+
+priv fn set_pair(element: u64, name: str, kind: u32, to: Pair) needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let value = Ax.new_pair(kind, to)
+    if value == 0 { fail bloodpad.actions.Trouble.failed("macOS is out of memory") }
+    defer Cf.release(value)
+    set_value(element, name, value)?
+}
+
+/// Whether the attribute is there and true.
+priv fn is_on(element: u64, name: str) -> bool needs { Ax, Cf, Elements } {
+    let value = get_value(element, name) ?? 0
+    if value == 0 { return false }
+    let on = Cf.type_of(value) == Cf.boolean_type() && Cf.is_true(value)
+    Cf.release(value)
+    on
+}
+
+/// The process id of the app in front.
+priv fn front_pid() -> i32 needs { AppKit } fails { bloodpad.actions.Trouble } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let .Some(app) = AppKit.front_app(AppKit.workspace(AppKit.ns_workspace())) else { fail bloodpad.actions.Trouble.failed("no app is in front") }
+    AppKit.pid(app)
+}
+
+priv fn front_bundle_id() -> str needs { AppKit } fails { bloodpad.actions.Trouble } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let .Some(app) = AppKit.front_app(AppKit.workspace(AppKit.ns_workspace())) else { fail bloodpad.actions.Trouble.failed("no app is in front") }
+    // An app without a bundle id is still an answer: it is none that anyone asks for.
+    let .Some(id) = AppKit.bundle_id(app) else { return "" }
+    AppKit.utf8(id) ?? ""
+}
+
+/// What the Dock is told. The names are private, like the call.
+priv fn dock_message(place: bloodpad.actions.Place) -> Option<str> {
+    match place {
+        .MissionControl => .Some("com.apple.expose.awake")
+        .AppExpose => .Some("com.apple.expose.front.awake")
+        .ShowDesktop => .Some("com.apple.showdesktop.awake")
+        _ => .None
+    }
+}
+
+priv fn tell_dock(message: str) needs { Cf, Hidden, Loader } fails { bloodpad.actions.Trouble } {
+    let f = Loader.symbol(LOADED, c"CoreDockSendNotification")
+    if f == 0 { fail bloodpad.actions.Trouble.failed("this is not available on this version of macOS") }
+    let text = Cf.string(0, message, UTF8, false)
+    if text == 0 { fail bloodpad.actions.Trouble.failed("macOS is out of memory") }
+    Hidden.tell_dock(f, text, 0)
+    Cf.release(text)
+}
+
+priv fn arrange(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>, moves: Shared<Mutex<Moves>>) needs {
+    AppKit, Ax, Cf, Elements, Hidden, Loader, Windows, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    if dock_message(place) is .Some(message) { return tell_dock(message)? }
+    let until = std.sys.Clock.now().saturating_add(MOVE_NS)
+    if !Ax.is_trusted() { fail bloodpad.actions.Trouble.refused(NEEDS_ACCESS) }
+    let pid = front_pid()?
+    let app = Ax.app(pid)
+    if app == 0 { fail bloodpad.actions.Trouble.failed("no app is in front") }
+    defer Cf.release(app)
+    let _ = Ax.set_timeout(app, ANSWER_S)
+    let window = get_value(app, "AXFocusedWindow")?
+    defer Cf.release(window)
+    // Each element has a time limit of its own.
+    let _ = Ax.set_timeout(window, ANSWER_S)
+    match place {
+        .Minimise => {
+            let pool = AppKit.pool_push()
+            defer AppKit.pool_pop(pool)
+            set_value(window, "AXMinimized", AppKit.boolean(AppKit.ns_number(), true).raw)?
+        }
+        .Close => press_button(window, "AXCloseButton")?
+        _ => move_window(window, pid, place, screens, moves, until)?
+    }
+}
+
+priv fn press_button(window: u64, name: str) needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let button = get_value(window, name)?
+    defer Cf.release(button)
+    let _ = Ax.set_timeout(button, ANSWER_S)
+    let press = Cf.string(0, "AXPress", UTF8, false)
+    if press == 0 { fail bloodpad.actions.Trouble.failed("macOS is out of memory") }
+    defer Cf.release(press)
+    let error = Elements.ask(Call { verb: .Press, element: button, name: press }).error
+    if error != 0 { fail ax_trouble(error) }
+}

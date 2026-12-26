@@ -1,0 +1,289 @@
+/// Moves one window, and remembers where it was before. Only in memory.
+///
+/// A window is known again by its Accessibility element: macOS says whether two of them stand for the same window. No title is
+/// read, and nothing about a window is written down.
+namespace bloodpad.system
+
+@derive(Copy, Eq, std.Show)
+pub enum Presence { Here, Closed, Silent }
+
+/// What the code below needs to know about windows. Each is the CFTypeRef of an Accessibility element.
+pub shareable service Windows {
+    fn is_full(window: u64) -> bool
+    fn frame(window: u64) -> bloodpad.core.Rect fails { bloodpad.actions.Trouble }
+    fn set_size(window: u64, w: f64, h: f64) fails { bloodpad.actions.Trouble }
+    fn set_corner(window: u64, x: f64, y: f64) fails { bloodpad.actions.Trouble }
+    fn presence(window: u64) -> Presence
+    /// Whether the app with this process id is gone.
+    fn has_quit(pid: i32) -> bool
+    /// Whether both stand for the same window.
+    fn is_same(a: u64, b: u64) -> bool
+    /// The element stays good until `let_go`.
+    fn keep(window: u64) -> u64
+    fn let_go(window: u64)
+}
+
+pub layer Windows.Live: Windows needs { Ax, Cf, Elements } {
+    fn is_full(window: u64) -> bool { is_on(window, "AXFullScreen") }
+    fn frame(window: u64) -> bloodpad.core.Rect fails { bloodpad.actions.Trouble } { read_frame(window)? }
+    fn set_size(window: u64, w: f64, h: f64) fails { bloodpad.actions.Trouble } { set_pair(window, "AXSize", SIZE, Pair { x: w, y: h })? }
+    fn set_corner(window: u64, x: f64, y: f64) fails { bloodpad.actions.Trouble } { set_pair(window, "AXPosition", POINT, Pair { x, y })? }
+    fn presence(window: u64) -> Presence { ask_window(window) }
+    fn has_quit(pid: i32) -> bool { Ax.process_group(pid) == -1 }
+    fn is_same(a: u64, b: u64) -> bool { Cf.is_equal(a, b) }
+    fn keep(window: u64) -> u64 { Cf.retain(window) }
+    fn let_go(window: u64) { Cf.release(window) }
+}
+
+/// How long one action may ask an app for anything. It is less than the action's limit in `bloodpad.actions`, after which the next one
+/// may start.
+priv const MOVE_NS: u64 = 4_800_000_000
+/// The longest that one answer takes, see `ANSWER_S`. A frame is two answers.
+priv const ANSWER_NS: u64 = 700_000_000
+priv const FRAME: u64 = 2
+
+/// Some apps take a new size later, so Bloodpad looks again after so many ms: first often, then less often.
+priv const LOOK_MS: i64 = 30
+priv const LOOKS_IF_OLD: u64 = 6
+priv const LONG_LOOK_MS: i64 = 130
+priv const LONG_LOOKS: u64 = 10
+/// A size that is neither the old nor the wanted one gets at least so many looks. It is what the app made of it, once it stays the same
+/// from one look to the next.
+priv const LOOKS: u64 = 3
+/// Nobody looks any more so long after the size was asked for.
+priv const PATIENCE_NS: u64 = 1_000_000_000
+
+/// Whether an app can give so many answers before `until`, however slow it is.
+priv fn has_time(until: u64, answers: u64) -> bool needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(answers * ANSWER_NS) <= until }
+
+priv fn need_time(until: u64, answers: u64) needs { std.sys.Clock } fails { bloodpad.actions.Trouble } {
+    if !has_time(until, answers) { fail bloodpad.actions.Trouble.failed("the app answers too slowly to move its window") }
+}
+
+/// Asks nothing any more after `until`.
+priv fn move_window(window: u64, pid: i32, place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>, moves: Shared<Mutex<Moves>>, until: u64) needs {
+    Windows, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    // An action that macOS held up for too long may still be at work.
+    if moves.with_mutex({ mut m => std.mem.replace(mut m.is_moving, true) }) { fail bloodpad.actions.Trouble.failed("another window is still being moved") }
+    defer end_move(moves)
+    need_time(until, 1)?
+    if Windows.is_full(window) { fail bloodpad.actions.Trouble.failed("this window fills the screen: leave full screen first") }
+    if screens.is_empty() { fail bloodpad.actions.Trouble.failed("macOS has not said yet where the displays are: try again") }
+    need_time(until, FRAME)?
+    let now = Windows.frame(window)?
+    let known = recall(moves, window, now)
+    let before: Option<bloodpad.core.Rect> = if known is .Some(k) { .Some(k.before) } else { .None }
+    let goal: Option<bloodpad.core.Rect> = .None
+    if place == .Restore {
+        let .Some(old) = before else { fail bloodpad.actions.Trouble.failed("there is no old place: Bloodpad didn't move this window, or you moved it since") }
+        goal = bloodpad.actions.back_to(old, screens)
+    } else {
+        goal = place.target(now, screens)
+    }
+    let .Some(to) = goal else { fail bloodpad.actions.Trouble.failed("there is no other display") }
+    let likely = if known is .Some(k) { k.likely_size(now, to) } else { to }
+    let at = now
+    let done = try put_window(window, now, to, likely, screens, until, mut at)
+    // It may have broken off halfway.
+    if done is .Err(_) && has_time(until, FRAME) && (try Windows.frame(window)) is .Ok(got) { at = got }
+    if place == .Restore && done is .Ok(_) {
+        forget_window(moves, window)
+    } else if before is .Some(_) || !bloodpad.actions.is_same_place(now, at) || (done is .Ok(_) && !has_size_of(at, to)) {
+        // A size that was refused is worth knowing, even if nothing moved.
+        remember(moves, window, pid, bloodpad.actions.Moved { before: before ?? now, asked: to, got: at }, until)
+    }
+    done?
+}
+
+priv fn end_move(moves: Shared<Mutex<Moves>>) { moves.with_mutex { mut m => m.is_moving = false } }
+
+/// Moves the window from `now` to `to`, where it gets the size of `likely` as far as is known. `at` is where it is then, as far as the
+/// app said, also after a failure. An app may refuse a size, so nothing is tried without end.
+priv fn put_window(window: u64, now: bloodpad.core.Rect, to: bloodpad.core.Rect, likely: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>, until: u64, mut at: bloodpad.core.Rect) needs {
+    Windows, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    // macOS cuts a window to the display it is on, so the size may only fit after the move. Some windows, such as
+    // those of the settings, have a fixed size and still move.
+    need_time(until, 1)?
+    let patience = std.sys.Clock.now().saturating_add(PATIENCE_NS)
+    let is_sized = (try Windows.set_size(window, to.w, to.h)) is .Ok(_)
+    if is_sized { at = bloodpad.core.Rect { w: to.w, h: to.h, ..now } }
+    let hope = if is_sized { likely } else { now }
+    let is_smaller = hope.w < now.w || hope.h < now.h
+    // An app may have a smallest size. Nobody knows before it answered, and the window should not be moved twice. The time for the calls
+    // below is left.
+    let early = until.saturating_sub((FRAME + 2) * ANSWER_NS)
+    if is_sized && is_smaller && has_time(early, FRAME) {
+        let seen = Windows.frame(window)?
+        let _ = watch_size(window, now, hope, true, LOOKS_IF_OLD, LOOK_MS, patience, early, mut seen)?
+        if hope.w < now.w { hope.w = std.num.max(hope.w, seen.w) }
+        if hope.h < now.h { hope.h = std.num.max(hope.h, seen.h) }
+    }
+    need_time(until, 1)?
+    let first = resting_place(to, hope, screens)
+    put_corner(window, first, mut at)?
+    if is_sized {
+        need_time(until, 1)?
+        Windows.set_size(window, to.w, to.h)?
+    }
+    if !has_time(until, FRAME) { return }
+    at = Windows.frame(window)?
+    // An app that refused this size before gets no long looks.
+    if is_sized && !watch_size(window, now, to, false, LOOKS_IF_OLD, LOOK_MS, patience, until, mut at)? && !has_size_of(likely, now) {
+        if has_size_of(at, now) && !bloodpad.actions.is_on_screen(at, screens) && has_time(until, 1) {
+            let aside = resting_place(to, at, screens)
+            put_corner(window, aside, mut at)?
+        }
+        let _ = watch_size(window, now, to, false, LONG_LOOKS, LONG_LOOK_MS, patience, until, mut at)?
+    }
+    // With another size than it was meant to have, the window may stick out of the screen. The size may also come just now.
+    for _ in 0..2 {
+        let rest = resting_place(to, at, screens)
+        if bloodpad.actions.is_same_place(rest, at) || !has_time(until, 1) { return }
+        put_corner(window, rest, mut at)?
+        if !has_time(until, FRAME) { return }
+        at = Windows.frame(window)?
+    }
+}
+
+/// Looks at the window until it has the size of `goal`, or one that the app chose. `at` is what was seen last. False if its size may still
+/// change after so many looks. If `only_smaller`, a side that gets larger doesn't count: macOS may cut it until the window is moved.
+priv fn watch_size(window: u64, now: bloodpad.core.Rect, goal: bloodpad.core.Rect, only_smaller: bool, looks: u64, pause_ms: i64, patience: u64, until: u64, mut at: bloodpad.core.Rect) -> bool needs {
+    Windows, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    let last = at
+    for look in 0..looks {
+        let is_chosen = look >= LOOKS && at.w == last.w && at.h == last.h && !has_size_of(at, now)
+        if is_done(at, now, goal, only_smaller) || is_chosen || std.sys.Clock.now() >= patience { return true }
+        std.sys.Clock.sleep(std.time.millis(pause_ms))
+        if !has_time(until, FRAME) { return true }
+        last = at
+        at = Windows.frame(window)?
+    }
+    is_done(at, now, goal, only_smaller)
+}
+
+priv fn is_done(at: bloodpad.core.Rect, now: bloodpad.core.Rect, goal: bloodpad.core.Rect, only_smaller: bool) -> bool {
+    if !only_smaller { return has_size_of(at, goal) }
+    has_size_of(bloodpad.core.Rect { w: if goal.w < now.w { at.w } else { goal.w }, h: if goal.h < now.h { at.h } else { goal.h }, ..at }, goal)
+}
+
+/// Where the window belongs with the size it has at `at`.
+priv fn resting_place(to: bloodpad.core.Rect, at: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>) -> bloodpad.core.Rect {
+    if has_size_of(at, to) { bloodpad.core.Rect { x: to.x, y: to.y, ..at } } else { bloodpad.actions.fitted(to, at, screens) }
+}
+
+priv fn put_corner(window: u64, to: bloodpad.core.Rect, mut at: bloodpad.core.Rect) needs { Windows } fails { bloodpad.actions.Trouble } {
+    Windows.set_corner(window, to.x, to.y)?
+    at.x = to.x
+    at.y = to.y
+}
+
+priv fn has_size_of(a: bloodpad.core.Rect, b: bloodpad.core.Rect) -> bool { bloodpad.actions.is_same_place(bloodpad.core.Rect { x: b.x, y: b.y, ..a }, b) }
+
+/// Older ones are forgotten.
+priv const MOST_MOVED: u64 = 32
+
+/// `window` is a CFTypeRef that is kept here, so it has to be released.
+priv struct Held { window: u64, pid: i32, moved: bloodpad.actions.Moved }
+
+/// The window that was moved last is the last one. The lock is never held while an app is asked for something.
+priv struct Moves {
+    list: Vec<Held> = [],
+    is_moving: bool = false,
+}
+
+priv fn find_window(m: Moves, window: u64) -> Option<u64> needs { Windows } {
+    for i in 0..m.list.len() {
+        if Windows.is_same(m.list[i].window, window) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drop_window(mut m: Moves, i: u64) needs { Windows } {
+    if (try m.list.remove(i)) is .Ok(h) { Windows.let_go(h.window) }
+}
+
+/// What is remembered of `window`, if Bloodpad moved it. If it isn't where Bloodpad left it, the user moved it, and that is forgotten.
+priv fn recall(moves: Shared<Mutex<Moves>>, window: u64, now: bloodpad.core.Rect) -> Option<bloodpad.actions.Moved> needs { Windows } {
+    moves.with_mutex { mut m =>
+        let known: Option<bloodpad.actions.Moved> = .None
+        if find_window(m, window) is .Some(i) {
+            if m.list[i].moved.still_counts(now) { known = .Some(m.list[i].moved.clone()) } else { drop_window(mut m, i) }
+        }
+        known
+    }
+}
+
+priv fn forget_window(moves: Shared<Mutex<Moves>>, window: u64) needs { Windows } {
+    moves.with_mutex { mut m => if find_window(m, window) is .Some(i) { drop_window(mut m, i) } }
+}
+
+priv fn remember(moves: Shared<Mutex<Moves>>, window: u64, pid: i32, move moved: bloodpad.actions.Moved, until: u64) needs { Windows, std.sys.Clock } {
+    let is_new = moves.with_mutex { mut m => find_window(m, window) is .None }
+    if is_new { forget_gone(moves, pid, until) }
+    moves.with_mutex { mut m =>
+        if find_window(m, window) is .Some(i) { drop_window(mut m, i) }
+        m.list.push(Held { window: Windows.keep(window), pid, moved })
+        while m.list.len() > MOST_MOVED { drop_window(mut m, 0) }
+    }
+}
+
+/// Forgets windows of apps that have quit, and closed ones of the app `pid`. Other apps are not asked: one that hangs would hold up
+/// this one. Neither is any after `until`; the next time will do.
+priv fn forget_gone(moves: Shared<Mutex<Moves>>, pid: i32, until: u64) needs { Windows, std.sys.Clock } {
+    let own: Vec<u64> = moves.with_mutex { mut m =>
+        let own: Vec<u64> = []
+        let i: u64 = 0
+        while i < m.list.len() {
+            let (window, its_pid) = (m.list[i].window, m.list[i].pid)
+            if its_pid != pid && Windows.has_quit(its_pid) {
+                drop_window(mut m, i)
+                continue
+            }
+            if its_pid == pid { own.push(Windows.keep(window)) }
+            i += 1
+        }
+        own
+    }
+    let answers = true
+    for w in own {
+        if answers && has_time(until, 1) {
+            let state = Windows.presence(w)
+            // The others would only take as long again.
+            if state is .Silent { answers = false }
+            if state is .Closed { forget_window(moves, w) }
+        }
+        Windows.let_go(w)
+    }
+}
+
+/// Lets go of all elements.
+priv fn close_moves(move moves: Shared<Mutex<Moves>>) needs { Windows } {
+    moves.with_mutex { mut m => while !m.list.is_empty() { drop_window(mut m, 0) } }
+    Shared.release_mutex(move moves)
+}
+
+/// The same for the real ones.
+priv fn end_moves(move moves: Shared<Mutex<Moves>>) needs { Ax, Cf, MainThread, std.sys.Clock } {
+    provide { Threads.Live } { provide { Elements.Live(Shared.new_atomic<u64>(0)) } { provide { Windows.Live } { close_moves(move moves) } } }
+}
+
+priv fn read_frame(window: u64) -> bloodpad.core.Rect needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let at = get_pair(window, "AXPosition", POINT)?
+    let size = get_pair(window, "AXSize", SIZE)?
+    if !((at.x + at.y + size.x + size.y).is_finite() && size.x >= 0.0 && size.y >= 0.0) { fail bloodpad.actions.Trouble.failed("the app gave a place of its window that makes no sense") }
+    bloodpad.core.Rect { x: at.x, y: at.y, w: size.x, h: size.y }
+}
+
+/// Whether the window is still there. Any attribute will do.
+priv fn ask_window(window: u64) -> Presence needs { Cf, Elements } {
+    let key = Cf.string(0, "AXRole", UTF8, false)
+    if key == 0 { return .Silent }
+    defer Cf.release(key)
+    let Answer { error, value } = Elements.ask(Call { verb: .Get, element: window, name: key })
+    if value != 0 { Cf.release(value) }
+    // `kAXErrorInvalidUIElement` and `kAXErrorCannotComplete`
+    if error == -25202 { .Closed } else if error == -25204 { .Silent } else { .Here }
+}
