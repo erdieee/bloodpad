@@ -338,7 +338,8 @@ test "names and numbers are written as people do" {
 }
 
 test "arguments" {
-    assert parse_args([]) == .Some(.App)
+    assert parse_args([]) == .Some(.App { welcome: false }) && parse_args(["--welcome"]) == .Some(.App { welcome: true })
+    assert parse_args(["--welcome", "x"]) is .None && parse_args(["--settings"]) is .None
     assert parse_args(["--demo", "--idle", "--seconds", "5"]) == .Some(.Demo(Demo { idle: true, seconds: 5 }))
     // The fingers play alone, but not next to a window, unless they are asked to.
     for (args, plays) in [

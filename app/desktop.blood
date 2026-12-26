@@ -110,8 +110,10 @@ priv fn own_path() -> str needs { Cocoa } { text_of(.Some(Cocoa.bundle_path(Coco
 priv fn in_bundle() -> bool needs { Cocoa } { own_path().ends_with(".app") }
 
 /// What `open` gets to start the app at `path`. `None` for a bare program. With `-n`, because macOS may still count the copy that is ending as
-/// running, and would only bring that one to the front.
-fn reopen_args(path: str) -> Option<[str; 2]> { if path.starts_with("/") && path.ends_with(".app") { .Some(["-n", path.clone()]) } else { .None } }
+/// running, and would only bring that one to the front. With the welcome window, to show what is allowed now.
+fn reopen_args(path: str) -> Option<[str; 4]> {
+    if path.starts_with("/") && path.ends_with(".app") { .Some(["-n", path.clone(), "--args", "--welcome"]) } else { .None }
+}
 
 /// Starts this app once more. macOS has to do it, as after a double-click: for a program that Bloodpad starts itself, its permissions could be those of
 /// the old copy. Only when the lock is free again. False when it didn't work.

@@ -2,7 +2,7 @@
 namespace bloodpad.app
 
 const USAGE: str = """
-    usage: Bloodpad
+    usage: Bloodpad [--welcome]
            Bloodpad --demo [--welcome] [--settings] [--viewer] [--play | --idle] [--seconds N]
            Bloodpad --pictures CONFIG_FOLDER TO_FOLDER
            Bloodpad --remove-login-item
@@ -17,14 +17,14 @@ const USAGE: str = """
 pub struct Demo { pub idle: bool = false, pub play: bool = false, pub welcome: bool = false, pub settings: bool = false, pub viewer: bool = false, pub seconds: u64 = 60 }
 
 @derive(Eq, std.Show)
-pub enum Start { App, Demo(Demo), Pictures { from: str, to: str }, RemoveLogin }
+pub enum Start { App { welcome: bool }, Demo(Demo), Pictures { from: str, to: str }, RemoveLogin }
 
 /// Whether pretend fingers move. Next to a window that somebody wants to look at, they would only be in the way.
 fn Demo.is_playing(d: Demo) -> bool { d.play || !(d.idle || d.settings || d.viewer) }
 
 /// `None` when the arguments make no sense.
 pub fn parse_args(args: Vec<str>) -> Option<Start> {
-    if args.is_empty() { return .Some(.App) }
+    if args.is_empty() || args == ["--welcome"] { return .Some(.App { welcome: !args.is_empty() }) }
     if args[0] == "--pictures" && args.len() == 3 { return .Some(.Pictures { from: args[1].clone(), to: args[2].clone() }) }
     if args[0] == "--remove-login-item" && args.len() == 1 { return .Some(.RemoveLogin) }
     if args[0] != "--demo" { return .None }
@@ -59,7 +59,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         .Pictures { from, to } => provide { ui.WindowHost } { if draw_pictures(from, to) == 0 { 0 } else { 1 } },
         .RemoveLogin => provide { Cocoa, std.mem.Arena } { remove_login() },
         .Demo(d) => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } { run_demo(d) },
-        .App => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Poll.Live, std.tasks.PoolTasks, ui.WindowHost } { run_app() },
+        .App { welcome } => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Poll.Live, std.tasks.PoolTasks, ui.WindowHost } { run_app(welcome) },
     }
 }
 
@@ -120,7 +120,7 @@ priv fn run_all(w: Works, app: Obj, move s: State) -> bool needs {
     reopens
 }
 
-priv fn run_app() -> u8 needs {
+priv fn run_app(welcome: bool) -> u8 needs {
     Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio,
     std.tasks.Tasks, ui.WindowHost,
 } {
@@ -128,7 +128,7 @@ priv fn run_app() -> u8 needs {
     let home = std.sys.Env.var("HOME") ?? ""
     let (path, cache) = (bloodpad.config.default_folder() ?? "", bloodpad.config.default_cache() ?? "")
     if path.is_empty() || cache.is_empty() { return cannot_start("there is no home folder.") }
-    let ended = run_alone(cache) { => run_here(app, path, cache, home) }
+    let ended = run_alone(cache) { => run_here(app, path, cache, home, welcome) }
     let .Some(end) = ended else {
         std.sys.Stdio.eprintln("Bloodpad is already running.")
         alert("Bloodpad is already running", "Look for the drop in the menu bar.")
@@ -144,7 +144,7 @@ priv fn run_app() -> u8 needs {
 }
 
 /// Everything from the files to the last window.
-priv fn run_here(app: Obj, path: str, cache: str, home: str) -> Ended needs {
+priv fn run_here(app: Obj, path: str, cache: str, home: str, welcome: bool) -> Ended needs {
     Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio,
     std.tasks.Tasks, ui.WindowHost,
 } {
@@ -154,6 +154,7 @@ priv fn run_here(app: Obj, path: str, cache: str, home: str) -> Ended needs {
         .Err(e) => return Ended { code: cannot_start(first_problem(e)) },
     }
     let s = State.open(move folder)
+    s.welcome_open = welcome
     let w = Works.new(s, cache, home, bloodpad.config.Surroundings.read())
     let (files, front, orders) = (w.live.share(), w.front_app.share(), w.orders.sink())
     let reopens = provide {

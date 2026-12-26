@@ -361,7 +361,9 @@ test "the lock is held while the app runs, and free before it starts again" {
 }
 
 test "only an app bundle is started again, also with spaces in its path, and never by the demo" {
-    assert reopen_args("/Applications/My Apps/Bloodpad 2.app") == .Some(["-n", "/Applications/My Apps/Bloodpad 2.app"])
+    assert reopen_args("/Applications/My Apps/Bloodpad 2.app") == .Some(["-n", "/Applications/My Apps/Bloodpad 2.app", "--args", "--welcome"])
+    // What comes after --args is what the new copy gets.
+    assert reopen_args("/a.app") is .Some(args) && parse_args(args[3..].to_vec()) == .Some(.App { welcome: true })
     for path in ["", "/usr/local/bin", "/Users/me/build", "Bloodpad.app", "-a.app"] { assert reopen_args(path) is .None }
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bloodpad")?
@@ -435,6 +437,40 @@ test "opened once more, the app shows the welcome window while Input Monitoring 
             r.wake_now()
             let _ = r.next(mut s, shell, draw, { mut _s, move _msg, mut _cmds => {} })
             assert r.is_open(.Welcome) && !r.is_open(.Settings) && r.open_count() == 1
+        }
+    }
+}
+
+test "after Reopen Bloodpad the welcome window is there with everything allowed, and macOS's own reopen event opens no settings beside it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for (welcome, event) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let .Some(folder) = a_folder(dir.path()) else {
+                assert false
+                return
+            }
+            let s = State.open(move folder)
+            s.welcomed = true
+            s.welcome_open = welcome
+            let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+            defer w.close()
+            let l = Link.new()
+            defer Link.close(move l)
+            let mac = Shared.new_mutex(Pretend { control: true })
+            defer Shared.release_mutex(move mac)
+            let r = ui.app.Runner.open_headless<Win, Msg>()
+            defer r.close()
+            provide { DemoDesktop(mac.share()) } {
+                s.start(w, l)
+                // Already in the first turn.
+                let _ = s.catch_up(w, mut l, if event { 1u64 << REOPEN.to_u64() } else { 0 }, std.sys.Clock.now())
+            }
+            place_windows(mut s, mut r)
+            r.wake_now()
+            let _ = r.next(mut s, shell, draw, { mut _s, move _msg, mut _cmds => {} })
+            assert s.can_listen && s.can_control
+            assert r.is_open(.Welcome) == welcome && r.is_open(.Settings) == (event && !welcome)
         }
     }
 }
