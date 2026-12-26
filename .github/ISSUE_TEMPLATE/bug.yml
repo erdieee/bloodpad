@@ -14,7 +14,7 @@ body:
     attributes:
       label: Bloodpad version
       description: In Finder, select Bloodpad in your Applications folder and press Cmd+I.
-      placeholder: "0.1.1"
+      placeholder: "0.1.2"
     validations:
       required: true
   - type: input
