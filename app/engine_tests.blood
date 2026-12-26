@@ -1,0 +1,476 @@
+/// The real engine loop and the real `Control.run`, with threads of their own, on a pretend keyboard and trackpad.
+namespace bloodpad.app
+
+priv struct Rig {
+    listen: bool = true,
+    /// Ctrl+Opt+Cmd+Esc is down.
+    panics: bool = false,
+    /// The engine has noticed that.
+    is_noticed: bool = false,
+    /// The event tap is gone, so a run ends with an error. With a panic, right after it.
+    is_broken: bool = false,
+    /// Turning the trackpad off takes until this is false again, but at most 3 s.
+    is_slow: bool = false,
+    is_ending: bool = false,
+    /// How often the trackpad was started: once for each run.
+    runs: u64 = 0,
+}
+
+priv const PANIC_FLAGS: u64 = 0x1c_0000
+
+priv layer bloodpad.platform.Access.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Access {
+    fn can_listen() -> bool { r.with_mutex { mut x => x.listen } }
+    fn can_post() -> bool { false }
+    fn can_block() -> bool { false }
+}
+
+priv layer bloodpad.platform.Machine.Rigged: bloodpad.platform.Machine needs { bloodpad.platform.Timer } {
+    fn now_ns() -> u64 { bloodpad.platform.Timer.now_ns() }
+    fn asleep_ns() -> u64 { 0 }
+    fn sleep_us(us: u32) { let _ = bloodpad.platform.Timer.sleep_us(us) }
+    fn exit_now(code: i32) {}
+    fn thread() -> u64 { bloodpad.platform.Timer.thread() }
+}
+
+priv layer bloodpad.platform.Keyboard.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Keyboard needs { bloodpad.platform.Timer } {
+    fn open() -> u64 { 5 }
+    fn close(tap: u64) {}
+    fn turn_on(tap: u64) -> bool { true }
+    fn is_on(tap: u64) -> bool { true }
+    fn wait(timeout_ns: u64) -> bool {
+        let _ = bloodpad.platform.Timer.sleep_us(2000)
+        !r.with_mutex({ mut x => x.is_broken && (x.is_noticed || !x.panics) })
+    }
+    fn next(mut out: [u8]) -> i32 { 0 }
+    fn flags() -> u64 { if r.with_mutex({ mut x => x.panics }) { PANIC_FLAGS } else { 0 } }
+    fn is_esc_down() -> bool {
+        r.with_mutex { mut x =>
+            x.is_noticed = x.panics
+            x.panics
+        }
+    }
+    fn is_down(key: bloodpad.platform.HoldKey) -> bool { false }
+    fn key_downs() -> u32 { 0 }
+}
+
+priv layer bloodpad.platform.Trackpad.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Trackpad needs { bloodpad.platform.Timer } {
+    fn start() -> i32 {
+        r.with_mutex { mut x => x.runs += 1 }
+        0
+    }
+    fn stop() {
+        for _ in 0..600u64 {
+            let is_slow = r.with_mutex { mut x =>
+                x.is_ending = x.is_slow
+                x.is_slow
+            }
+            if !is_slow { return }
+            let _ = bloodpad.platform.Timer.sleep_us(5000)
+        }
+    }
+    fn is_running() -> bool { true }
+    fn bell() -> u64 { 0 }
+    fn ring() {}
+    fn wait(seen: u64, timeout_ns: u64) { let _ = bloodpad.platform.Timer.sleep_us(2000) }
+    fn next(mut out: [u8]) -> i32 { 0 }
+    fn dropped() -> u64 { 0 }
+}
+
+priv layer bloodpad.platform.Cursor.Rigged: bloodpad.platform.Cursor { fn position() -> Option<(f64, f64)> { .Some((100.0, 100.0)) } }
+
+priv layer bloodpad.platform.Haptics.Rigged: bloodpad.platform.Haptics {
+    fn find() -> Option<bloodpad.platform.HapticEngine> { .None }
+    fn open(engine: bloodpad.platform.HapticEngine) -> i32 { 0 }
+    fn tick(engine: bloodpad.platform.HapticEngine, id: u32) -> i32 { 0 }
+    fn close(engine: bloodpad.platform.HapticEngine) -> i32 { 0 }
+    fn free(engine: bloodpad.platform.HapticEngine) {}
+}
+
+priv layer bloodpad.platform.Gate.Rigged: bloodpad.platform.Gate {
+    fn is_armed() -> bool { false }
+    fn is_blocking() -> bool { false }
+    fn set_blocking(on: bool) {}
+    fn switch_main(on: bool) {}
+    fn switch_leftover(on: bool) {}
+    fn leftover_is_on() -> bool { false }
+    fn owed() -> u64 { 0 }
+    fn forget_owed() {}
+}
+
+priv layer bloodpad.platform.Blocker.Rigged: bloodpad.platform.Blocker {
+    fn open() -> bool { false }
+    fn wait(timeout_ns: u64) -> bool { false }
+    fn disarm() {}
+    fn report() -> bloodpad.platform.BlockReport { bloodpad.platform.BlockReport {} }
+    fn close() {}
+}
+
+priv layer bloodpad.core.Pointer.Rigged: bloodpad.core.Pointer {
+    fn hold(x: f64, y: f64) -> i32 { 0 }
+    fn free() -> i32 { 0 }
+}
+
+@derive(Copy)
+priv enum Case { NormalEnd, Panic { fails: bool }, EarlyClick, OldWish, Permission, Failure, Halt(bool), Lesson, OffMeanwhile, FileAndPanic, Menu }
+
+/// A whole app on a `Rig`, without windows.
+priv fn with_rig(case: Case) needs { bloodpad.platform.Timer, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return
+    }
+    if a_folder(dir.path()) is .Some(folder) {
+        let s = State.open(move folder)
+        s.welcomed = true
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        w.retry_ns = 200 * MS
+        let r = Shared.new_mutex(Rig { listen: !(case is .Permission) })
+        let mac = Shared.new_mutex(Pretend {})
+        let calls = Shared.new_mutex(Calls {})
+        provide {
+            bloodpad.core.Pointer.Rigged, bloodpad.platform.Access.Rigged(r.share()), bloodpad.platform.Blocker.Rigged, bloodpad.platform.Cursor.Rigged,
+            bloodpad.platform.Gate.Rigged, bloodpad.platform.Haptics.Rigged, bloodpad.platform.Keyboard.Rigged(r.share()), bloodpad.platform.Machine.Rigged,
+            bloodpad.platform.Trackpad.Rigged(r.share()), CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()),
+            bloodpad.actions.Callbacks.None,
+        } { provide { Engine.Live } {
+            run_case(w, mut s, r, mac, case)
+        } }
+        Shared.release_mutex(move calls)
+        Shared.release_mutex(move mac)
+        Shared.release_mutex(move r)
+        w.close()
+    } else { assert false }
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn run_case(w: Works, mut s: State, r: Shared<Mutex<Rig>>, mac: Shared<Mutex<Pretend>>, case: Case) needs {
+    Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let l = Link.new()
+    defer Link.close(move l)
+    w.run() { =>
+        s.start(w, l)
+        match case {
+            .NormalEnd => check_normal_end(w, mut s, mut l, r),
+            .Panic { fails } => check_panic(w, mut s, mut l, r, fails),
+            .EarlyClick => check_early_click(w, mut s, mut l, r),
+            .OldWish => check_old_wish(w, mut s, mut l, r),
+            .Permission => check_permission(w, mut s, mut l, r),
+            .Failure => check_failure(w, mut s, mut l, r),
+            .Halt(by_panic) => check_halt(w, mut s, mut l, mac, by_panic),
+            .Lesson => check_lessons(w, mut s, mut l),
+            .OffMeanwhile => check_off_meanwhile(w, mut s, mut l, r),
+            .FileAndPanic => check_file_and_panic(w, mut s, mut l, r),
+            .Menu => check_menu(w, mut s, mut l, r),
+        }
+    }
+}
+
+priv fn runs_of(r: Shared<Mutex<Rig>>) -> u64 { r.with_mutex { mut x => x.runs } }
+
+/// A click on the switch in the menu.
+priv fn click_switch(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let _ = s.catch_up(w, mut l, 1u64 << TOGGLE.to_u64(), std.sys.Clock.now())
+}
+
+priv fn starts(w: Works, mut s: State, mut l: Link) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    follow(w, mut s, mut l, 3000, { s => s.health is .Running })
+}
+
+test "a normal end is no panic: the engine starts again with the new settings" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.NormalEnd) }
+}
+
+priv fn check_normal_end(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    for n in 2..4u64 {
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .Flip(.Blocks), mut cmds)
+        assert follow(w, mut s, mut l, 3000, { _ => runs_of(r) == n })
+        assert !follow(w, mut s, mut l, 600, { s => !s.is_on || s.health is .Panic | .Failed(_) })
+        assert s.health is .Running && runs_of(r) == n && s.live.layer is .None
+    }
+}
+
+test "after a panic nothing starts again by itself, also when the run failed at the same time" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for fails in [false, true] { with_rig(.Panic { fails }) }
+    }
+}
+
+priv fn check_panic(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>, fails: bool) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    r.with_mutex { mut x =>
+        x.panics = true
+        x.is_broken = fails
+    }
+    assert follow(w, mut s, mut l, 3000, { s => s.health is .Panic })
+    assert !s.is_on && s.menu_facts().icon is .Off
+    r.with_mutex { mut x =>
+        x.panics = false
+        x.is_broken = false
+    }
+    // Five times as long as after a failure.
+    assert !follow(w, mut s, mut l, 1000, { s => !(s.health is .Panic) })
+    assert runs_of(r) == 1
+    // Changes in the files and the settings don't turn it on.
+    s.errands.push(.Apply)
+    assert !follow(w, mut s, mut l, 300, { s => s.is_on }) && runs_of(r) == 1
+    click_switch(w, mut s, mut l)
+    assert follow(w, mut s, mut l, 3000, { s => s.is_on && s.health is .Running })
+    assert runs_of(r) == 2
+}
+
+test "On right after a panic counts, although the run hasn't ended yet" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.EarlyClick) }
+}
+
+priv fn check_early_click(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    r.with_mutex { mut x =>
+        x.panics = true
+        x.is_slow = true
+    }
+    assert follow(w, mut s, mut l, 3000, { s => s.health is .Panic && r.with_mutex({ mut x => x.is_ending }) }) && !s.is_on
+    r.with_mutex { mut x => x.panics = false }
+    click_switch(w, mut s, mut l)
+    assert !follow(w, mut s, mut l, 300, { s => !s.is_on }) && runs_of(r) == 1
+    r.with_mutex { mut x => x.is_slow = false }
+    assert follow(w, mut s, mut l, 3000, { s => s.health is .Running })
+    assert !follow(w, mut s, mut l, 600, { s => !s.is_on || !(s.health is .Running) }) && runs_of(r) == 2
+}
+
+test "what was wanted before a panic doesn't start the engine after it" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.OldWish) }
+}
+
+priv fn check_old_wish(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    r.with_mutex { mut x => x.panics = true }
+    for _ in 0..300u64 {
+        if w.panicked.load(.SeqCst) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    r.with_mutex { mut x => x.panics = false }
+    // The main thread doesn't know yet, and wants a new start for another reason.
+    assert w.panicked.load(.SeqCst) && s.is_on
+    s.settings.blocks_input = !s.settings.blocks_input
+    w.apply(l, s)
+    assert w.again.load(.SeqCst)
+    std.sys.Clock.sleep(std.time.millis(300))
+    assert runs_of(r) == 1
+    assert follow(w, mut s, mut l, 1000, { s => s.health is .Panic })
+    assert !follow(w, mut s, mut l, 1000, { s => s.is_on || !(s.health is .Panic) }) && runs_of(r) == 1
+}
+
+test "Off reaches a session that began before it, and comes after it" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.OffMeanwhile) }
+}
+
+priv fn check_off_meanwhile(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    // Until the files have said everything: that hands on the switch as well.
+    let _ = follow(w, mut s, mut l, 1000, { _ => false })
+    assert s.is_on && s.errands.is_empty()
+    // The next session is on its way, and nobody here has it yet.
+    w.again.store(true, .SeqCst)
+    ring(w.engine_bell)
+    for _ in 0..300u64 {
+        if runs_of(r) == 2 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert runs_of(r) == 2
+    s.is_on = false
+    w.apply(l, s)
+    let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+    assert l.remote is .Some(x) && !x.is_on()
+}
+
+test "a permission that comes later starts the engine" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.Permission) }
+}
+
+priv fn check_permission(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert follow(w, mut s, mut l, 3000, { s => s.health is .NoAccess })
+    assert runs_of(r) == 0 && s.is_on
+    r.with_mutex { mut x => x.listen = true }
+    assert starts(w, mut s, mut l)
+    assert runs_of(r) == 1
+}
+
+test "a failure is told and tried again" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.Failure) }
+}
+
+priv fn check_failure(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    r.with_mutex { mut x => x.is_broken = true }
+    // It fails again and again, and stays on.
+    assert follow(w, mut s, mut l, 4000, { s => s.health is .Failed(_) && runs_of(r) >= 3 })
+    assert s.is_on && s.warning().contains("run loop source is gone")
+    r.with_mutex { mut x => x.is_broken = false }
+    assert starts(w, mut s, mut l)
+    assert !follow(w, mut s, mut l, 600, { s => !s.is_on || !(s.health is .Running) }) && s.warning() == ""
+}
+
+/// Does something, waits a second, and does something again.
+priv fn slow_macro() -> bloodpad.core.Macro {
+    bloodpad.core.Macro { name: "slow", timeout_ms: 9000, steps: [.Run(.Media(.Mute)), .Wait(1000), .Run(.Media(.Mute))] }
+}
+
+priv fn calls_of(mac: Shared<Mutex<Pretend>>) -> u64 { mac.with_mutex { mut m => m.calls } }
+
+priv fn wait_calls(mac: Shared<Mutex<Pretend>>, n: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..200u64 {
+        if calls_of(mac) >= n { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn order(action: bloodpad.core.Action) -> bloodpad.session.Order { .Act { action: action.clone(), cause: .Button("x"), at_ns: 1 } }
+
+test "panic and off end what runs, and drop what comes after" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for by_panic in [true, false] { with_rig(.Halt(by_panic)) }
+    }
+}
+
+priv fn check_halt(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, by_panic: bool) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert follow(w, mut s, mut l, 3000, { s => s.health is .Running })
+    w.runner.set_macros([slow_macro()])
+    assert w.orders.try_send(order(.Macro("slow"))) is .Ok(_)
+    assert wait_calls(mac, 1)
+    // The main thread does nothing here: a menu may be open.
+    if by_panic { w.panic() } else { click_switch(w, mut s, mut l) }
+    assert w.orders.try_send(order(.Media(.Mute))) is .Ok(_)
+    std.sys.Clock.sleep(std.time.millis(1500))
+    assert calls_of(mac) == 1
+    assert follow(w, mut s, mut l, 1000, { s => !s.is_on }) && s.trouble == ""
+    // On again, it works again.
+    click_switch(w, mut s, mut l)
+    assert w.orders.try_send(order(.Media(.Mute))) is .Ok(_)
+    assert wait_calls(mac, 2)
+}
+
+test "a lesson ends when its page is left, whichever way" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_rig(.Lesson)
+    }
+}
+
+priv fn check_lessons(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    // The problem line of the menu, another page, closing the window, a layout without layers.
+    for way in 0..4u64 {
+        for calibrates in [false, true] {
+            if calibrates && way == 3 { continue }
+            s.settings_open = true
+            s.page = if calibrates { .General } else { .Shapes }
+            if calibrates { s.presses = .Some(Presses {}) } else { s.lesson = .Some(Lesson {}) }
+            let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+            assert w.learning.load(.SeqCst)
+            let bits: u64 = if way == 0 { 1u64 << PROBLEM.to_u64() } else { 0 }
+            s.problems = [bloodpad.config.Note { file: "layout.toml", reason: "x" }]
+            let cmds = ui.Cmds.new<Msg>()
+            if way == 1 { update(mut s, .Go(.Macros), mut cmds) }
+            if way == 2 { update(mut s, .Closed(.Settings), mut cmds) }
+            let layout = s.layout.clone()
+            if way == 3 { s.layout.layers = [] }
+            let _ = s.catch_up(w, mut l, bits, std.sys.Clock.now())
+            assert !w.learning.load(.SeqCst) && s.lesson is .None && s.presses is .None
+            s.layout = layout
+        }
+    }
+}
+
+test "a file event that waits together with a panic starts nothing" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.FileAndPanic) }
+}
+
+priv fn check_file_and_panic(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    let _ = follow(w, mut s, mut l, 1000, { _ => false })
+    let path = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
+    std.sys.write_text(path, "blocks_input = true\n") catch { _ => assert false }
+    std.sys.Clock.sleep(std.time.millis(1500))
+    r.with_mutex { mut x => x.panics = true }
+    for _ in 0..300u64 {
+        if w.panicked.load(.SeqCst) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    r.with_mutex { mut x => x.panics = false }
+    std.sys.Clock.sleep(std.time.millis(300))
+    assert w.panicked.load(.SeqCst) && runs_of(r) == 1
+    let _ = follow(w, mut s, mut l, 1500, { _ => false })
+    assert s.settings.blocks_input
+    assert !s.is_on
+    assert runs_of(r) == 1
+    assert s.health is .Panic
+}
+
+test "Popups in the menu and the icon in the Dock work, and the apps of this Mac come in" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.Menu) }
+}
+
+priv fn check_menu(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l)
+    // Every Mac has the Finder.
+    assert follow(w, mut s, mut l, 10_000, { s => s.knows_apps }) && s.app_path("Finder").ends_with("Finder.app")
+    let _ = s.catch_up(w, mut l, 1u64 << POPUPS.to_u64(), std.sys.Clock.now())
+    assert !s.settings.overlay && !s.settings_open && s.message == ""
+    // A panic says nothing on the screen then, only in the menu.
+    r.with_mutex { mut x => x.panics = true }
+    assert follow(w, mut s, mut l, 3000, { s => s.health is .Panic })
+    assert s.overlay.card is .None && !s.menu_facts().status.is_empty() && s.menu_facts().icon is .Off
+    r.with_mutex { mut x => x.panics = false }
+    let _ = s.catch_up(w, mut l, 1u64 << REOPEN.to_u64(), std.sys.Clock.now())
+    assert s.settings_open
+    // With a window open already, it is only brought back.
+    s.settings_open = false
+    s.viewer_open = true
+    let _ = s.catch_up(w, mut l, 1u64 << REOPEN.to_u64(), std.sys.Clock.now())
+    assert !s.settings_open
+    s.is_on = true
+    s.health = .Running
+    s.trouble = "Open Winamp: there is no app with this name"
+    let _ = s.catch_up(w, mut l, 1u64 << PROBLEM.to_u64(), std.sys.Clock.now())
+    assert s.settings_open && s.message.contains("Winamp") && s.trouble == ""
+    // Of several failures the newest is in the menu, with how many more there are, and a click shows them all.
+    for app in ["Winamp", "Napster", "Kazaa"] { s.take_outcome(bloodpad.actions.Outcome { action: "open_app $app", how: .Failed, reason: "there is no app with this name" }, 0) }
+    assert s.menu_facts().problem.contains("Kazaa") && s.menu_facts().problem.contains("and 2 more")
+    // Nobody has been told on the screen, so off and on again leaves it there.
+    for _ in 0..2u64 { let _ = s.catch_up(w, mut l, 1u64 << TOGGLE.to_u64(), std.sys.Clock.now()) }
+    assert s.is_on && s.trouble.contains("Kazaa") && s.older == 2
+    // Nothing stays open or waiting on the page that was there before.
+    s.go(.Layers)
+    send(mut s, .Menu { of: .Layer })
+    s.recording = .Some(.ActionText(.Zone))
+    assert s.list is .Some(_)
+    let _ = s.catch_up(w, mut l, 1u64 << PROBLEM.to_u64(), std.sys.Clock.now())
+    assert s.page == .Problems && s.list is .None && s.recording is .None
+    assert s.failures.len() == 3 && s.failures[0].contains("Kazaa") && s.failures[2].contains("Winamp") && s.menu_facts().problem == ""
+}
+
+test "every way to another page saves what is typed and closes what is open" {
+    provide { std.sys.Host } {
+        let ran = false
+        with_state { mut s =>
+            for way in 0..3u64 {
+                s.go(.Layers)
+                send(mut s, .Menu { of: .Layer })
+                s.recording = .Some(.ActionText(.Zone))
+                s.draft = .Some(Draft { field: .LayerName, text: "Pad $way" })
+                match way {
+                    0 => send(mut s, .Go(.Apps)),
+                    1 => send(mut s, .ShowAdvanced(true)),
+                    _ => { let _ = s.go(.General) },
+                }
+                assert s.list is .None && s.recording is .None && s.draft is .None && !s.more && s.advanced == (way == 1)
+                assert s.shown().layers[0].name == "pad_$way"
+            }
+            ran = true
+        }
+        assert ran
+    }
+}

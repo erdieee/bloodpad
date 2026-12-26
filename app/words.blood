@@ -1,0 +1,242 @@
+/// What the parts of a layout are called on the screen.
+namespace bloodpad.app
+
+/// `play_pause` as a person would write it: "Play pause".
+pub fn pretty(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if out.is_empty() { out.push_char(std.text.upper_char(c)) } else if c == '_' { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// A name on a zone, where it isn't edited.
+pub fn label(name: str) -> str {
+    match name {
+        "play_pause" => "Play / pause",
+        "undo_redo" => "Undo / redo",
+        _ => pretty(name),
+    }
+}
+
+pub fn key_name(m: bloodpad.core.Modifier) -> str {
+    match m {
+        .LeftCmd => "Left ⌘",
+        .RightCmd => "Right ⌘",
+        .LeftOption => "Left ⌥",
+        .RightOption => "Right ⌥",
+        .LeftShift => "Left ⇧",
+        .RightShift => "Right ⇧",
+        .LeftCtrl => "Left ⌃",
+        .RightCtrl => "Right ⌃",
+        .Fn => "fn",
+    }
+}
+
+/// "Right ⌘", or "fn + Left ⌥" for two keys.
+pub fn hold_text(keys: Vec<bloodpad.core.Modifier>) -> str {
+    std.text.join([key_name(m) for m in bloodpad.core.MODIFIERS if keys.contains(m)], " + ")
+}
+
+pub const CONTROLS: [bloodpad.core.Control; 5] = [.Volume, .Brightness, .Scroll, .Zoom, .Keys]
+pub const CONTROL_NAMES: [str; 5] = ["Volume", "Brightness", "Scroll", "Zoom", "Keys"]
+pub const KINDS: [bloodpad.core.Kind; 3] = [.Slider, .Button, .Draw]
+pub const KIND_NAMES: [str; 3] = ["Slider", "Button", "Drawing"]
+pub const PRESSES: [bloodpad.core.Press; 3] = [.Any, .Light, .Firm]
+pub const PRESS_NAMES: [str; 3] = ["Any", "Light tap", "Firm press"]
+pub const MEDIA: [bloodpad.core.MediaKey; 6] = [.PlayPause, .Previous, .Next, .Mute, .VolumeUp, .VolumeDown]
+pub const MEDIA_NAMES: [str; 6] = ["Play or pause", "Previous track", "Next track", "Mute", "Volume up", "Volume down"]
+
+pub const STRENGTHS: [bloodpad.core.HapticStrength; 4] = [.Off, .Light, .Medium, .Strong]
+pub const STRENGTH_NAMES: [str; 4] = ["Off", "Light", "Medium", "Strong"]
+
+/// What each of `bloodpad.config.ready_pads` is for, in their order, and the apps it was made for.
+pub const READY_LINES: [(str, str); 5] = [
+    ("Volume and brightness at the sides, music in the middle.", "Works with any app that plays music or video."),
+    ("The trackpad is your screen: tap where the window should go.", "Works with the window in front, in nearly every app."),
+    ("Slide along the top to change tabs. Below: go back, open and close tabs.", "Made for Safari, Chrome and Firefox. Back and Forward don't work while you type in a text field. Firefox may change tabs in the order you last used them."),
+    ("Slide along the bottom to go through the video, frame by frame.", "Made for Final Cut Pro and DaVinci Resolve. In Premiere Pro, give Cut the keys cmd+k."),
+    ("For wide screens: a third or two thirds for the window. Below: smaller, back to the old place, larger.", "Works with the window in front, in nearly every app."),
+]
+
+pub fn control_name(c: bloodpad.core.Control) -> str { CONTROL_NAMES[CONTROLS.find_index({ x => x == c }) ?? 0].clone() }
+
+/// Keys as they stand in a menu: "⇧⌘Z" for "cmd+shift+z", "→" for "right".
+pub fn key_signs(keys: str) -> str {
+    let low = std.text.lower(keys.trim())
+    let signs = ""
+    for (names, sign) in [(["fn", "fn", "fn"], "fn "), (["ctrl", "control", "ctrl"], "⌃"), (["option", "opt", "alt"], "⌥"), (["shift", "shift", "shift"], "⇧"), (["cmd", "command", "cmd"], "⌘")] {
+        for part in low.split("+") { if names.any({ n => n == part.trim() }) && !signs.contains(sign) { signs.push(sign) } }
+    }
+    let last = ""
+    for part in low.split("+") { last = part.trim() }
+    let key: str = match last {
+        "left" => "←",
+        "right" => "→",
+        "up" => "↑",
+        "down" => "↓",
+        "return" | "enter" => "↩",
+        "tab" => "⇥",
+        "delete" | "backspace" => "⌫",
+        "escape" | "esc" => "Esc",
+        "" | "plus" => "+",
+        "minus" => "-",
+        "equal" => "=",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        _ => if last.len() == 1 { std.text.upper(last) } else { pretty(last) },
+    }
+    "$signs$key"
+}
+
+/// Both keys of a slider, first the one for down or left: "← →".
+pub fn slide_signs(z: bloodpad.core.Zone) -> str { "${key_signs(z.down ?? "")}  ${key_signs(z.up ?? "")}" }
+
+pub const ACTION_NAMES: [str; 11] = [
+    "Open an app", "Open a website", "Open a file or folder", "Press keys", "Type text", "Media key", "Window", "Run a Shortcut", "Run a macro",
+    "Run AppleScript", "Run a shell command",
+]
+
+/// Where an action is in `ACTION_NAMES`. `None` for a function of config.blood, which only that file can choose.
+pub fn action_kind(a: bloodpad.core.Action) -> Option<u64> {
+    match a {
+        .OpenApp(_) => .Some(0),
+        .OpenUrl(_) => .Some(1),
+        .OpenFile(_) => .Some(2),
+        .Keys(_) => .Some(3),
+        .Text(_) => .Some(4),
+        .Media(_) => .Some(5),
+        .Window(_) | .WindowAt { .. } => .Some(6),
+        .Shortcut(_) => .Some(7),
+        .Macro(_) => .Some(8),
+        .Applescript(_) => .Some(9),
+        .Shell(_) => .Some(10),
+        .Callback(_) => .None,
+    }
+}
+
+/// An action of this kind that can be saved as it is. `None` for a macro when there is none yet.
+pub fn first_action(kind: u64, macros: Vec<bloodpad.core.Macro>) -> Option<bloodpad.core.Action> {
+    match kind {
+        0 => .Some(.OpenApp("Safari")),
+        1 => .Some(.OpenUrl("https://www.apple.com")),
+        2 => .Some(.OpenFile("~/Downloads")),
+        3 => .Some(.Keys("cmd+c")),
+        4 => .Some(.Text("Hello")),
+        5 => .Some(.Media(.PlayPause)),
+        6 => .Some(.Window("left_half")),
+        7 => .Some(.Shortcut("My Shortcut")),
+        8 => if macros.is_empty() { .None } else { .Some(.Macro(macros[0].name.clone())) },
+        9 => .Some(.Applescript("beep")),
+        10 => .Some(.Shell("say hi")),
+        _ => .None,
+    }
+}
+
+/// The text of an action that has one, such as the app's name.
+pub fn action_text(a: bloodpad.core.Action) -> Option<str> {
+    match a {
+        .OpenApp(v) | .OpenUrl(v) | .OpenFile(v) | .Keys(v) | .Text(v) | .Shortcut(v) | .Applescript(v) | .Shell(v) => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// `a` with another text. Without one it stays as it is.
+pub fn with_text(a: bloodpad.core.Action, text: str) -> bloodpad.core.Action {
+    let t = text.clone()
+    match a {
+        .OpenApp(_) => .OpenApp(t),
+        .OpenUrl(_) => .OpenUrl(t),
+        .OpenFile(_) => .OpenFile(t),
+        .Keys(_) => .Keys(t),
+        .Text(_) => .Text(t),
+        .Shortcut(_) => .Shortcut(t),
+        .Applescript(_) => .Applescript(t),
+        .Shell(_) => .Shell(t),
+        _ => a.clone(),
+    }
+}
+
+/// What the text field of an action asks for.
+pub fn action_hint(a: bloodpad.core.Action) -> str {
+    match a {
+        .OpenApp(_) => "Name of the app, such as Safari",
+        .OpenUrl(_) => "Address, beginning with https://",
+        .OpenFile(_) => "Path. ~/ is your home folder",
+        .Keys(_) => "Keys joined with +, such as cmd+shift+t",
+        .Text(_) => "This is typed for you",
+        .Shortcut(_) => "Name as in the Shortcuts app",
+        .Applescript(_) => "Runs only while scripts are allowed under General, Advanced",
+        .Shell(_) => "Runs only while scripts are allowed under General, Advanced",
+        _ => "",
+    }
+}
+
+/// In a few words, for lists and the overlay. Scripts and typed text are not shown.
+pub fn action_words(a: bloodpad.core.Action) -> str {
+    match a {
+        .OpenApp(v) => "Open $v",
+        .OpenUrl(v) => "Open ${v.replace("https://", "")}",
+        .OpenFile(v) => "Open $v",
+        .Keys(v) => "Press ${key_signs(v)}",
+        .Text(_) => "Type text",
+        .Media(k) => MEDIA_NAMES[MEDIA.find_index({ x => x == k }) ?? 0].clone(),
+        .Window(v) => "Window: ${place_name(v)}",
+        .WindowAt { .. } => "Window: own place",
+        .Shortcut(v) => "Shortcut $v",
+        .Macro(v) => "Macro ${pretty(v)}",
+        .Applescript(_) => "Run AppleScript",
+        .Shell(_) => "Run a shell command",
+        .Callback(v) => "Function ${pretty(v)}",
+    }
+}
+
+pub fn place_name(name: str) -> str {
+    match place_at(name) {
+        .Some(i) => bloodpad.core.WINDOW_PLACES[i].label.clone(),
+        .None => pretty(name),
+    }
+}
+
+/// Where a window place is in the list, whichever way it is spelled.
+pub fn place_at(name: str) -> Option<u64> { bloodpad.core.window_place_at(name) }
+
+/// A part of the whole as a percentage: "5 %" or "0.5 %".
+pub fn percent(x: f64) -> str {
+    let out = ""
+    out.push_f64_trimmed(x * 100.0, 1)
+    "$out %"
+}
+
+/// The same without digits behind the point, for what is measured: always from 0 to 100.
+pub fn rounded_percent(x: f64) -> u64 { if x.is_finite() { (std.num.clamp(x, 0.0, 1.0) * 100.0 + 0.5).floor().to_u64() } else { 0 } }
+
+pub fn number(x: f64, digits: u8) -> str {
+    let out = ""
+    out.push_f64_trimmed(x, digits)
+    out
+}
+
+/// The other way round: "Play pause" is `play_pause`.
+pub fn plain(text: str) -> str {
+    let out = ""
+    for c in text.trim().chars() { if c == ' ' { out.push("_") } else if out.is_empty() { out.push_char(std.text.lower_char(c)) } else { out.push_char(c) } }
+    out
+}
+
+/// What went wrong or worked, in the words of the menu and the viewer.
+pub fn outcome_words(o: bloodpad.actions.Outcome) -> str {
+    let what = pretty(o.action)
+    if o.how is .Ok { "$what: done" } else { "$what: ${o.reason}" }
+}
+
+/// For the middle of a sentence.
+priv fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push_char(std.text.lower_char(c)) }
+    out
+}
+
+/// Shown at the first start and in the settings.
+pub const TRUST: str = "Only use layouts you trust. Typed text and keys can drive any app, even Terminal, and your own Shortcuts may contain scripts. The scripts switch doesn't stop that."

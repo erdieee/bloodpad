@@ -1,0 +1,291 @@
+/// What the calm windows keep back until it is wanted, and that all of it is still there.
+namespace bloodpad.app
+
+/// `with_state`, and proof that `body` ran.
+priv fn on_page(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+priv fn zone_part(name: str) -> ui.Id { content().child("zone").child(name) }
+
+test "More is closed at first, opens with a click, and closes with the page" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, TALL)
+            for name in ["name", "single", "double", "long"] { assert d.w.rect_of(zone_part(name)) is .Some(_) }
+            for name in ["kind", "place", "press", "fingers", "end"] { assert d.w.rect_of(zone_part(name)) is .None }
+            d.click_on(mut s, zone_part("more").child("action"))
+            assert s.more
+            for name in ["kind", "place", "press", "fingers", "end"] { assert d.w.rect_of(zone_part(name)) is .Some(_) }
+            send(mut s, .Go(.Shapes))
+            assert !s.more
+        }
+    }
+}
+
+test "the rare general settings are one click away, and one click back" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, TALL)
+            send(mut s, .Go(.General))
+            d.draw(s)
+            assert d.w.rect_of(content().child("scripts")) is .None
+            d.click_on(mut s, content().child("advanced").child("open").child("action"))
+            assert s.advanced && s.page == .General && d.w.rect_of(content().child("scripts").child("allow").child("switch")) is .Some(_)
+            d.click_on(mut s, top().child("back"))
+            assert !s.advanced && d.w.rect_of(content().child("scripts")) is .None
+        }
+    }
+}
+
+test "the arrow keys change a number, and its buttons come with the keyboard" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, TALL)
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            send(mut s, .ShowMore(true))
+            d.draw(s)
+            let field = zone_part("sensitivity").child("field")
+            assert d.w.rect_of(field.child("steps").child("more")) is .None
+            d.does(mut s, .Focus { id: field.child("value").child("text") })
+            assert d.w.rect_of(field.child("steps").child("more")) is .Some(_)
+            let before = if s.this_zone() is .Some(z) { z.sensitivity } else { 0.0 }
+            d.key(mut s, .Up)
+            d.key(mut s, .Up)
+            d.key(mut s, .Down)
+            assert s.this_zone() is .Some(z) && z.sensitivity > before + 0.09 && z.sensitivity < before + 0.11
+            d.does(mut s, .Focus { id: zone_part("name").child("field").child("text") })
+            assert d.w.rect_of(field.child("steps").child("more")) is .None
+            // They also go when the keyboard goes to something that is no field.
+            d.does(mut s, .Focus { id: field.child("value").child("text") })
+            d.does(mut s, .Focus { id: zone_part("more").child("action") })
+            send(mut s, .Far(s.nears))
+            d.draw(s)
+            assert d.w.rect_of(field.child("steps").child("more")) is .None
+        }
+    }
+}
+
+test "a number of the general settings can be typed, and an impossible one is refused" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            for (knob, text) in [(Knob.DoubleTime, "0,3 s"), (.LongTime, "0.7"), (.MapDelay, "0.5 s"), (.IdleLimit, "3"), (.HoldLimit, "40 s"), (.PalmSize, "4.5"), (.PalmWidth, "20 mm")] {
+                type_in(mut s, .Limit(knob), text)
+                assert s.message == ""
+            }
+            let x = s.settings.clone()
+            assert x.double_ms == 300 && x.long_ms == 700 && x.map_ms == 500 && x.idle_limit_s == 3 && x.hold_limit_s == 40 && x.palm_size == 4.5 && x.palm_width == 20.0
+            type_in(mut s, .Limit(.IdleLimit), "9000")
+            assert !s.message.is_empty() && s.settings.idle_limit_s == 3
+            type_in(mut s, .Limit(.PalmSize), "-1")
+            assert !s.message.is_empty() && s.settings.palm_size == 4.5
+        }
+    }
+}
+
+test "the key cap chooses another key, or one to hold together with it" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let all = s.entries(.HoldKeys)
+            let fn_key = all.find_index({ e => e.label == "fn" }) ?? 99
+            send(mut s, all[fn_key].does.clone())
+            assert s.message == "" && s.shown().layers[0].hold == [bloodpad.core.Modifier.Fn]
+            let both = s.entries(.HoldKeys)
+            let with = both.find_index({ e => e.label == "+ Left ⌥" }) ?? 99
+            assert both[fn_key].is_on && !both[with].is_on
+            send(mut s, both[with].does.clone())
+            assert s.shown().layers[0].hold.len() == 2 && s.entries(.HoldKeys)[with].is_on == true
+        }
+    }
+}
+
+test "the arrow keys go over a title in a list" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            send(mut s, .Menu { of: .HoldKeys })
+            let head = s.entries(.HoldKeys).find_index({ e => e.is_head }) ?? 0
+            assert head > 0
+            send(mut s, .Mark(head - 1))
+            send(mut s, .Mark(head))
+            assert s.list is .Some(o) && o.mark == .Some(head - 1)
+            send(mut s, .MarkBy(1))
+            assert s.list is .Some(o) && o.mark == .Some(head + 1)
+            send(mut s, .MarkBy(-1))
+            assert s.list is .Some(o) && o.mark == .Some(head - 1)
+        }
+    }
+}
+
+test "a double tap is added, changed and taken away in one list" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            send(mut s, .PickZone(zone_of(s, .Button)))
+            for of in [Target.Double, .Long] {
+                let list: ListKind = .Kind(of.clone())
+                assert s.entries(list)[0].label == NOTHING && s.entries(list)[0].is_on && s.entries(.Kind(.Zone))[0].label != NOTHING
+                send(mut s, s.entries(list)[1].does.clone())
+                assert s.action_of(of) is .Some(.OpenApp(_)) && !s.entries(list)[0].is_on
+                send(mut s, s.entries(list)[0].does.clone())
+                assert s.action_of(of) is .None && s.message == ""
+            }
+        }
+    }
+}
+
+test "the page fits the narrowest window, and stays in the middle of a wide one" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            for (width, most) in [(820.0f32, 820.0f32), (980.0, 980.0), (1800.0, PAGE_W)] {
+                let w = ui.Scene.open<Msg>(1024, width, 700.0)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+                let page = w.rect_of(content()) ?? ui.Rect.zero()
+                let (left, right) = (page.x - SIDE_W, width - FRAME - page.x - page.w)
+                assert page.w > 500.0 && page.w <= most && left >= 0.0 && right >= 0.0 && (left - right).abs() < 2.0
+            }
+        }
+    }
+}
+
+test "Tab and Shift+Tab go through all numbers, in both directions" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, 1400.0)
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            send(mut s, .ShowMore(true))
+            d.draw(s)
+            let (first, last) = (zone_part("numbers").child("Left").child("field").child("text"), zone_part("ticks").child("switch").child("action"))
+            let text = [zone_part(name).child("field").child("value").child("text") for name in ["step", "sensitivity"]]
+            d.does(mut s, .Focus { id: first })
+            let there: Vec<ui.Id> = [first]
+            for _ in 0..30u64 {
+                if d.w.focused() == last { break }
+                d.key(mut s, .Tab)
+                assert !there.contains(d.w.focused())
+                there.push(d.w.focused())
+            }
+            assert d.w.focused() == last
+            for id in text { assert there.contains(id) }
+            // Backwards there are also the buttons of each number. The keyboard is always somewhere, and gets to every field again.
+            let back: Vec<ui.Id> = [last]
+            for _ in 0..30u64 {
+                if d.w.focused() == first { break }
+                d.does(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+                send(mut s, .Far(s.nears - 1))
+                d.draw(s)
+                assert d.w.rect_of(d.w.focused()) is .Some(_) && !back.contains(d.w.focused())
+                back.push(d.w.focused())
+            }
+            assert back[back.len() - 1] == first
+            for id in there { assert back.contains(id) }
+            let more = zone_part("sensitivity").child("field").child("steps").child("more")
+            assert back.contains(more)
+            // Return on one of them counts, and it stays.
+            d.does(mut s, .Focus { id: text[1] })
+            d.does(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+            // The time that began when the field was left is over.
+            send(mut s, .Far(s.nears - 1))
+            d.draw(s)
+            let before = s.shown_sensitivity()
+            assert d.w.focused() == more
+            d.key(mut s, .Enter)
+            d.key(mut s, .Enter)
+            assert d.w.focused() == more
+            assert s.shown_sensitivity() > before + 0.19
+        }
+    }
+}
+
+test "a click on less and more changes the number" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, 1400.0)
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            send(mut s, .ShowMore(true))
+            d.draw(s)
+            let field = zone_part("sensitivity").child("field")
+            let before = if s.this_zone() is .Some(z) { z.sensitivity } else { 0.0 }
+            let r = d.w.rect_of(field) ?? ui.Rect.zero()
+            d.does(mut s, .Move { x: r.x + r.w - 5.0, y: r.y + r.h / 2.0 })
+            d.click_on(mut s, field.child("steps").child("more"))
+            d.click_on(mut s, field.child("steps").child("more"))
+            assert s.this_zone() is .Some(z) && z.sensitivity > before + 0.19 && z.sensitivity < before + 0.21
+            d.click_on(mut s, field.child("steps").child("less"))
+            assert s.this_zone() is .Some(z) && z.sensitivity > before + 0.09 && z.sensitivity < before + 0.11
+        }
+    }
+}
+
+test "the page of problems can be reached as long as it has something to say" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let line = ui.key("root").child("side").child("Problems")
+            let d = Desk.new(mut s)
+            assert d.w.rect_of(line) is .None
+            s.add_trouble("Open Winamp: there is no app with this name")
+            d.draw(s)
+            d.click_on(mut s, line.child("action"))
+            assert s.page == .Problems
+            send(mut s, .Go(.General))
+            d.draw(s)
+            assert d.w.rect_of(line) is .Some(_)
+        }
+    }
+}
+
+test "typing a digit and taking it away again changes nothing" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            let at = s.zone_at() ?? bloodpad.config.ZoneAt { layer: "", zone: "" }
+            let z = if s.this_zone() is .Some(z) { z.to_owned() } else { return }
+            z.sensitivity = 1.2346
+            let after = try bloodpad.config.change_zone(s.layout_text, at, z)
+            assert s.put_layout("sensitivity", .None, after) && s.shown_sensitivity() == 1.2346
+            send(mut s, .ShowMore(true))
+            let d = Desk.new(mut s, 1400.0)
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            d.draw(s)
+            d.does(mut s, .Focus { id: zone_part("sensitivity").child("field").child("value").child("text") })
+            d.key(mut s, .End)
+            d.does(mut s, .Commit { text: "4" })
+            d.key(mut s, .Backspace)
+            assert s.draft is .Some(x) && x.text == "1.23 ×"
+            send(mut s, .Enter)
+            assert s.message == "" && s.draft is .None && s.shown_sensitivity() == 1.2346
+        }
+    }
+}
+
+priv fn State.shown_sensitivity(s: State) -> f64 { if s.this_zone() is .Some(z) { z.sensitivity } else { 0.0 } }
+
+test "a comma works in every number, and a part of a second is not cut off in silence" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            for (knob, text) in [(Knob.HoldLimit, "1,5"), (.IdleLimit, "2.5 s")] {
+                let before = s.settings.clone()
+                type_in(mut s, .Limit(knob), text)
+                assert s.message == "Only whole seconds, please." && s.settings == before
+            }
+            type_in(mut s, .Limit(.HoldLimit), "40,0")
+            assert s.message == "" && s.settings.hold_limit_s == 40
+            send(mut s, .AddMacro)
+            send(mut s, .AddStep(1))
+            let at = if s.this_macro() is .Some(m) { m.steps.len() - 1 } else { 0 }
+            type_in(mut s, .Wait(at), "250,5 ms")
+            assert s.message == "Only whole milliseconds, please." && s.this_macro() is .Some(m) && m.steps[at] == .Wait(400)
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            for (field, text) in [(Field.Sensitivity, "1,5"), (.Step, "2,5 %"), (.MacroSeconds, "2,5 s"), (.Limit(.PalmSize), "3,5"), (.Limit(.LongTime), "0,8 s"), (.Rect(2), "12,5 %")] {
+                type_in(mut s, field, text)
+                assert s.message == ""
+            }
+            assert s.this_zone() is .Some(z) && z.sensitivity == 1.5 && z.step == 0.025 && z.rect.w == 0.125
+            assert s.this_macro() is .Some(m) && m.timeout_ms == 2500 && s.settings.palm_size == 3.5 && s.settings.long_ms == 800
+        }
+    }
+}

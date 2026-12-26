@@ -1,0 +1,261 @@
+/// The settings window: pages on the left, and below them what was changed last.
+namespace bloodpad.app
+
+priv const PAGES: [Page; 6] = [.Layers, .Shapes, .Apps, .Macros, .General, .Problems]
+priv const PAGE_NAMES: [str; 6] = ["Zones", "Shapes", "Apps", "Macros", "General", "Problems"]
+priv const PAGE_GLYPHS: [Glyph; 6] = [.Zones, .Shapes, .Apps, .Macros, .General, .Problems]
+
+pub const SETTINGS_W: f32 = 920.0
+pub const SETTINGS_H: f32 = 680.0
+priv const SIDE_W: f32 = 184.0
+/// Wider lines are hard to follow from the name to the value.
+priv const PAGE_W: f32 = 860.0
+/// Around the page, where one sees the window behind it.
+priv const FRAME: f32 = 8.0
+
+pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let l = Look.of(s.dark)
+    if s.draft is .Some(_) { v.key(.Enter, ui.Mods {}, .Enter) } else { v.key(.Char(122), ui.Mods { cmd: true }, .Undo) }
+    v.key(.Char(119), ui.Mods { cmd: true }, .Closed(.Settings))
+    let beside = ui.Insets { left: SIDE_W, top: FRAME, right: FRAME, bottom: FRAME }
+    // The page starts beside the sidebar, so that the list can lie over both.
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.side) }) }) { mut v =>
+        v.col("behind", ui.Box { h: .Fill, pad: beside }) { mut v =>
+            v.rect("panel", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.bg), radius: 12.0, border_w: 1.0, border: .Some(l.line) }) })
+        }
+        v.decorative()
+        v.col("main", ui.Box { h: .Fill, pad: beside }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 24.0, right: 22.0 } }) { mut v =>
+                match s.page {
+                    .Layers => if s.ready.is_empty() { layers_top(mut v, s, l) } else { ready_top(mut v, s, l) },
+                    .Shapes => shapes_top(mut v, s, l),
+                    .Apps => apps_top(mut v, s, l),
+                    .Macros => macros_top(mut v, s, l),
+                    .General => general_top(mut v, s, l),
+                    .Problems => title(mut v, l, "title", "Problems"),
+                }
+            }
+            rule(mut v, l, "line")
+            v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+                v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                    v.col("content", ui.Box { max_w: PAGE_W, gap: 14.0, pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+                        if s.page is .Layers | .Shapes | .Apps | .Macros && s.is_locked() { locked(mut v, l) }
+                        match s.page {
+                            .Layers => if s.ready.is_empty() { layers_page(mut v, s, l) } else { ready_page(mut v, s, l) },
+                            .Shapes => shapes_page(mut v, s, l),
+                            .Apps => apps_page(mut v, s, l),
+                            .Macros => macros_page(mut v, s, l),
+                            .General => if s.advanced { advanced_page(mut v, s, l) } else { general_page(mut v, s, l) },
+                            .Problems => problems_page(mut v, s, l),
+                        }
+                    }
+                }
+            }
+            footer(mut v, s, l)
+        }
+        sidebar(mut v, s, l)
+        floating_list(mut v, s, l)
+    }
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State, l: Look) {
+    v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: 2.0, pad: ui.Insets { left: 10.0, top: 44.0, right: 10.0, bottom: 16.0 } }) { mut v =>
+        for i in 0..PAGES.len() {
+            let is_on = PAGES[i] == s.page
+            if PAGES[i] is .Problems && s.problems.is_empty() && s.hints.is_empty() && s.failures.is_empty() && !is_on { continue }
+            side_line(mut v, l, PAGE_NAMES[i], PAGE_GLYPHS[i], is_on, .Go(PAGES[i]))
+        }
+        v.space()
+        side_line(mut v, l, "Live Viewer", .Viewer, false, .ShowViewer)
+        side_line(mut v, l, "Permissions", .Lock, false, .ShowWelcome)
+        v.row("mark", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 7.0, top: 12.0 } }) { mut v =>
+            logo(mut v, l, 22.0)
+            v.text("name", "Bloodpad", v.style(ink(12.0, ui.FACE_MEDIUM, l.muted)))
+            v.text("version", bloodpad.config.VERSION, v.style(ink(12.0, ui.FACE_REGULAR, l.muted)))
+        }
+    }
+}
+
+priv fn side_line(mut v: ui.View<Msg>, l: Look, name: str, g: Glyph, is_on: bool, move msg: Msg) {
+    v.stack(name, ui.Box { h: .Fixed(30.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets { left: 34.0, top: 6.0, right: 8.0, bottom: 6.0 }, radius: 7.0,
+            bg: .Some(if is_on { l.lift(l.side, 0.11) } else { ui.Color.clear() }), hover_bg: .Some(l.lift(l.side, if is_on { 0.11 } else { 0.05 })),
+            color: .Some(if is_on { l.text } else { l.muted }),
+        })
+        v.button_box("action", name, .Fill, .Fill, st, move msg)
+        if !is_on { v.describe(ui.SELECTABLE, "") } else { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+        v.row("sign", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+            v.decorative()
+            glyph(mut v, "glyph", g, 16.0, if is_on { l.accent } else { l.muted })
+        }
+    }
+}
+
+/// The last message, and undo.
+priv fn footer(mut v: ui.View<Msg>, s: State, l: Look) {
+    let undo = s.undo_name()
+    if s.message.is_empty() && undo is .None { return }
+    rule(mut v, l, "foot-line")
+    v.row("foot", ui.Box { min_h: 42.0, gap: 12.0, align: .Center, pad: ui.Insets { left: 24.0, top: 6.0, right: 14.0, bottom: 6.0 } }) { mut v =>
+        if s.message.is_empty() { tag(mut v, l, "saved", "Saved") } else { v.text_box("message", s.message, .Fill, .Hug, v.style(ink(12.0, ui.FACE_MEDIUM, l.text))) }
+        if s.message.is_empty() { v.space() }
+        if undo is .Some(what) { press(mut v, l, "undo", "Undo: $what", .Quiet, .Undo) }
+    }
+}
+
+priv fn locked(mut v: ui.View<Msg>, l: Look) {
+    group(mut v, l, "locked") { mut v =>
+        line(mut v, l, "why", .Source, "The layout comes from config.blood", "So it can't be changed here.", VALUE) { mut v =>
+            press(mut v, l, "open", "Open config.blood", .Plain, .OpenFile(bloodpad.config.CONFIG_BLOOD))
+            press(mut v, l, "general", "Choose another source", .Quiet, .ShowAdvanced(true))
+        }
+    }
+}
+
+/// What the arrow keys do in a field for a number.
+priv struct Steps { less: Msg, more: Msg }
+
+/// A text field that remembers what is typed until it is saved. It looks like plain text until the pointer or the keyboard is there. What is wrong
+/// with it stands below, unless somebody else `tells`.
+priv fn edit(mut v: ui.View<Msg>, s: State, l: Look, key: str, label: str, field: Field, saved: str, width: f32, steps: Option<Steps> = .None, tells: bool = true) {
+    let bad = if s.draft is .Some(d) && d.field == field { d.problem.clone() } else { "" }
+    v.col(key, ui.Box { w: .Fixed(if bad.is_empty() || !tells { width } else { std.num.max(width, 190.0) }), gap: 3.0 }) { mut v =>
+        let id = v.scope_id().child("text")
+        let is_near = s.near == .Some(id) || (s.draft is .Some(d) && d.field == field)
+        let st = v.style(ui.Style {
+            bg: .Some(if is_near { l.lift(l.surface, 0.06) } else { ui.Color.clear() }), hover_bg: .Some(l.lift(l.surface, 0.06)), border_w: 1.0,
+            border: .Some(if !bad.is_empty() { l.alarm } else if is_near { l.lift(l.surface, 0.18) } else { ui.Color.clear() }), radius: 7.0, pad: ui.Insets.xy(8.0, 5.0),
+            color: .Some(l.text), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Right), caret_ink: .Some(l.accent),
+        })
+        v.field("text", label, s.text_in(field, saved), ui.FieldSpec { h: .Fixed(CONTROL_H), style: st }, |move text| .Typed { field: field.clone(), text: move text, was: .Some(saved.clone()) })
+        v.on_input { move e =>
+            match e.kind {
+                .Focus | .Blur => if near_reply(e.kind, id) is .Some(m) { .Send(m) } else { .Pass },
+                .Key { key: pressed, .. } if e.mods == (ui.Mods {}) => {
+                    let .Some(x) = steps else { return .Pass }
+                    if pressed is .Up { .Send(x.more.clone()) } else if pressed is .Down { .Send(x.less.clone()) } else { .Pass }
+                },
+                _ => .Pass,
+            }
+        }
+        if !bad.is_empty() && tells { v.text_box("problem", bad, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(l.alarm) })) }
+    }
+}
+
+/// One step. It counts as part of its number field, so it stays while the keyboard is on it.
+priv fn step_press(mut v: ui.View<Msg>, l: Look, key: str, g: Glyph, label: str, msg: Msg, owner: ui.Id) {
+    icon_press(mut v, l, key, g, label, msg.clone())
+    v.on_input { move e => if near_reply(e.kind, owner) is .Some(m) { .Send(m) } else { .Pass } }
+}
+
+/// Tells when the keyboard comes to a field, or leaves it.
+priv fn near_reply(k: ui.InputKind, field: ui.Id) -> Option<Msg> {
+    match k {
+        .Focus => .Some(.Near { field, on: true }),
+        .Blur => .Some(.Near { field, on: false }),
+        _ => .None,
+    }
+}
+
+/// A number: typed, or changed with the arrow keys. The buttons for less and more only come with the pointer or the keyboard.
+priv fn number_field(mut v: ui.View<Msg>, s: State, l: Look, key: str, label: str, field: Field, saved: str, less: Msg, more: Msg, width: f32) {
+    v.row(key, ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        let here = v.scope_id()
+        let field_id = here.child("value").child("text")
+        let shows = v.hover_within(here) || s.near == .Some(field_id)
+        v.row("steps", ui.Box { w: .Fixed(50.0), h: .Fixed(24.0), gap: 2.0 }) { mut v =>
+            if shows {
+                step_press(mut v, l, "less", .Minus, "Less: $label", less, field_id)
+                step_press(mut v, l, "more", .Plus, "More: $label", more, field_id)
+            }
+        }
+        edit(mut v, s, l, "value", label, field, saved, width, .Some(Steps { less: less.clone(), more: more.clone() }))
+    }
+}
+
+priv fn stepper(mut v: ui.View<Msg>, s: State, l: Look, key: str, label: str, field: Field, saved: str, by: f64, width: f32) {
+    number_field(mut v, s, l, key, label, field, saved, .Nudge { field: field.clone(), by: -by }, .Nudge { field: field.clone(), by }, width)
+}
+
+/// Opens and closes the part of a page that is needed less often.
+priv fn more_door(mut v: ui.View<Msg>, s: State, l: Look, what: str) { door(mut v, l, "more", .More, "More", what, if s.more { .Open } else { .Choose }, .ShowMore(!s.more)) }
+
+/// What an action does, and its text or choice, one beside the other. `most` is the room for the second one.
+priv fn action_editor(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: Target, most: f32) {
+    let now = s.action_of(of)
+    v.row(key, ui.Box { w: .Hug }) { mut v =>
+        v.row("line", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            select(mut v, s, l, "kind", .Kind(of.clone()), if now is .None { NOTHING } else { "Function of config.blood" }, 190.0)
+            let .Some(a) = now else { return }
+            match a {
+                .Media(_) | .Macro(_) => select(mut v, s, l, "pick", .Pick(of.clone()), "", most),
+                .Window(name) => select(mut v, s, l, "pick", .WindowPlace(of.clone()), pretty(name), std.num.max(most, 200.0)),
+                .WindowAt { .. } => select(mut v, s, l, "pick", .WindowPlace(of.clone()), OWN_PLACE, most),
+                .OpenApp(name) => app_select(mut v, s, l, "app", .OpenApp(of.clone()), name, "Choose an app…", most),
+                _ => if action_text(a) is .Some(text) { edit(mut v, s, l, "text", action_hint(a), .ActionText(of.clone()), text, std.num.min(text_room(mut v, s, .ActionText(of.clone()), text), most)) },
+            }
+        }
+    }
+}
+
+/// How wide a field has to be for what is in it, with some room to type.
+priv fn text_room(mut v: ui.View<Msg>, s: State, field: Field, saved: str) -> f32 {
+    std.num.max(v.measure_text(s.text_in(field, saved), ui.Font.sized(13.0, ui.FACE_MEDIUM)).ceil() + 34.0, 80.0)
+}
+
+/// Below an action: the numbers of a window place, and what is said when it can't work as it is or while its text is typed.
+priv fn action_note(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: Target) {
+    let .Some(a) = s.action_of(of) else { return }
+    if a is .WindowAt { .. } { own_editor(mut v, s, l, "$key-place", of) }
+    let is_typed = s.draft is .Some(d) && d.field == .ActionText(of.clone())
+    let hint = if a is .OpenApp(name) { not_here(s, name) } else if is_typed { action_hint(a) } else { "" }
+    if !hint.is_empty() { v.row(key, ui.Box { pad: ui.Insets { left: 28.0, right: 8.0, bottom: 8.0 } }) { mut v => v.text_box("hint", hint, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(l.muted) })) } }
+    if a is .Shell(_) | .Applescript(_) && !s.settings.scripts { alarm(mut v, l, "$key-scripts", "Scripts are off, so this does nothing yet. Turn them on under General, Advanced.") }
+}
+
+/// A line for one action, such as the one of a double tap.
+priv fn action_line(mut v: ui.View<Msg>, s: State, l: Look, key: str, g: Glyph, name: str, of: Target) {
+    line(mut v, l, key, g, name, "", VALUE) { mut v => action_editor(mut v, s, l, "$key-action", of, 230.0) }
+    action_note(mut v, s, l, "$key-note", of)
+}
+
+/// Said below an app that nobody found. It may still be there, in some folder of its own.
+priv fn not_here(s: State, called: str) -> str { if !s.knows_apps || called.is_empty() || s.app_file(called) is .Some(_) { "" } else { "This app was not found on this Mac." } }
+
+/// The pad that the page is about.
+priv fn layer_select(mut v: ui.View<Msg>, s: State, l: Look) {
+    opener(mut v, s, l, "layer", .Layer, if s.this_layer() is .Some(x) { pretty(x.name) } else { "No pad" }, .None, .Value, 200.0)
+}
+
+priv fn problems_page(mut v: ui.View<Msg>, s: State, l: Look) {
+    if s.problems.is_empty() && s.hints.is_empty() && s.failures.is_empty() { body(mut v, l, "none", "Everything is fine.") }
+    if s.problems.len() > 0 { quiet(mut v, l, "intro", "Bloodpad goes on with the last version of a file that worked.") }
+    notes(mut v, l, "problems", s.problems, true)
+    if s.hints.len() > 0 {
+        heading(mut v, l, "hints-title", "Hints")
+        notes(mut v, l, "hints", s.hints, false)
+    }
+    if s.failures.is_empty() { return }
+    heading(mut v, l, "failures-title", "What did not work, the last one first")
+    group(mut v, l, "failures") { mut v =>
+        for i in 0..s.failures.len() {
+            if i > 0 { rule(mut v, l, "r$i") }
+            line(mut v, l, "failure-$i", .Close, s.failures[i], "", SOLID) { _ => }
+        }
+    }
+}
+
+priv fn notes(mut v: ui.View<Msg>, l: Look, key: str, notes: Vec<bloodpad.config.Note>, bad: bool) {
+    if notes.is_empty() { return }
+    group(mut v, l, key) { mut v =>
+        for i in 0..notes.len() {
+            if i > 0 { rule(mut v, l, "r$i") }
+            let file = notes[i].file.clone()
+            let place: str = if file.is_empty() || notes[i].line == 0 { file.clone() } else { "$file, line ${notes[i].line}" }
+            line(mut v, l, "note-$i", if bad { .Problems } else { .Source }, sentence(notes[i].reason), place, SOLID) { mut v =>
+                if !file.is_empty() { press(mut v, l, "open", "Open file", .Plain, .OpenFile(file)) }
+            }
+        }
+    }
+}

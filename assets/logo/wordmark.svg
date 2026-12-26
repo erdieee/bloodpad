@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -184 1118 260"><title>Bloodpad</title>
+<g fill="none" stroke="#e0213a" stroke-width="27" stroke-linecap="round" stroke-linejoin="round">
+<path d="M0 0V-170H40a39 39 0 0 1 0 78H0H48a46 46 0 0 1 0 92Z" transform="translate(0 0)"/>
+<path d="M0 -170V0" transform="translate(146 0)"/>
+<path d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0" transform="translate(198 0)"/>
+<path d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0" transform="translate(350 0)"/>
+<path d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0M108 -170V0" transform="translate(502 0)"/>
+<path d="M0 -54a54 54 0 1 1 108 0a54 54 0 1 1 -108 0M0 -108V62" transform="translate(670 0)"/>
+<path d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0M108 -108V0" transform="translate(822 0)"/>
+<path d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0M108 -170V0" transform="translate(982 0)"/>
+</g></svg>

@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><title>Bloodpad</title>
+<rect x="100" y="100" width="824" height="824" rx="188" fill="#1d0c10"/>
+<path d="M512 236L679 503A196 196 0 1 1 345 503L388 434" fill="none" stroke="#e0213a" stroke-width="72" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="388" cy="434" r="74" fill="#fff1e6"/></svg>

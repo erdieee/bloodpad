@@ -1,0 +1,518 @@
+/// The wiring, with a pretend Mac: from a finger to the action, the overlay and the end.
+namespace bloodpad.app
+
+/// Counts instead of waking a main thread. Lets a stuck action go when the process would have ended.
+priv struct Calls { wakes: u64 = 0, exits: u64 = 0 }
+
+priv layer CountingAlarm(move from: Shared<Mutex<Calls>>): Alarm {
+    let c: Shared<Mutex<Calls>> = move from
+    defer forget_calls(move c)
+    fn wake() { c.with_mutex { mut x => x.wakes += 1 } }
+    fn exit_now() { c.with_mutex { mut x => x.exits += 1 } }
+}
+
+priv fn forget_calls(move c: Shared<Mutex<Calls>>) { Shared.release_mutex(move c) }
+
+/// Media keys never return until the process would have ended.
+priv layer StuckSystem(move from: Shared<Mutex<Calls>>): bloodpad.actions.System needs { std.sys.Clock } {
+    let c: Shared<Mutex<Calls>> = move from
+    defer forget_calls(move c)
+    fn press(stroke: bloodpad.actions.Stroke) {}
+    fn type_text(chunk: str) {}
+    fn media(key: bloodpad.core.MediaKey) { hang(c) }
+    fn scroll(pixels: i32) {}
+    fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) {}
+    fn level(dial: bloodpad.actions.Dial) -> f64 { 0.5 }
+    fn set_level(dial: bloodpad.actions.Dial, to: f64) {}
+    fn front_app() -> str { "" }
+    fn find_file(path: str) -> bloodpad.actions.File { bloodpad.actions.File { path: path.clone(), is_folder: false, can_run: false } }
+    fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended { .Exited(0) }
+}
+
+priv fn hang(c: Shared<Mutex<Calls>>) needs { std.sys.Clock } {
+    while c.with_mutex({ mut x => x.exits }) == 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+priv fn a_folder(root: str) -> Option<bloodpad.config.Folder> needs { std.sys.Clock, std.sys.Fs } {
+    let opened = try bloodpad.config.Folder.open(std.path.join(root, "config"))
+    if move opened is .Ok(f) { .Some(move f) } else { .None }
+}
+
+/// Runs the app's main loop without windows until `done` says so, or for `most_ms`.
+priv fn follow(w: Works, mut s: State, mut l: Link, most_ms: u64, done: (State) -> bool) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + most_ms * MS
+    while std.sys.Clock.now() < end {
+        let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+        if done(s) { return true }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    false
+}
+
+test "fingers reach actions, overlay and files, and quitting is quick" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        let calls = Shared.new_mutex(Calls {})
+        defer Shared.release_mutex(move calls)
+        let idle = false
+        let quit_ns: u64 = 0
+        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
+            check_wiring(w, mut s, mut quit_ns)
+        }
+        assert quit_ns < 2_500 * MS
+        let (wakes, exits) = calls.with_mutex { mut c => (c.wakes, c.exits) }
+        assert wakes > 0 && exits == 0
+        let (volume, pressed) = mac.with_mutex { mut m => (m.volume, m.calls) }
+        assert volume != 0.4 && pressed > 0
+    }
+}
+
+priv fn check_wiring(w: Works, mut s: State, mut quit_ns: u64) needs {
+    Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let l = Link.new()
+    defer Link.close(move l)
+    s.welcomed = true
+    let quit_at: u64 = 0
+    w.run() { =>
+        s.start(w, l)
+        assert follow(w, mut s, mut l, 8000, { s => s.overlay.card == .Some(.Map) })
+        assert s.health == .Running && s.live.volume is .Some(_)
+        // macOS shows its own bar for the volume, so the finger ends the map, and no card comes.
+        assert follow(w, mut s, mut l, 5000, { s => s.live.slides > 0 && s.live.volume != .Some(0.4) }) && s.overlay.card is .None
+        assert follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Press { done: true, .. }) })
+        assert follow(w, mut s, mut l, 3000, { s => s.outcomes.len() > 0 && s.outcomes[0].how is .Ok })
+        assert follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Stroke { good: true, .. }) })
+        // A change in the window reaches the engine through the file.
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut s, .HoldKey(.Fn), mut cmds)
+        assert follow(w, mut s, mut l, 5000, { s => s.in_force.layers[0].hold.len() == 2 })
+        // Now the key alone opens nothing.
+        assert follow(w, mut s, mut l, 6000, { s => s.live.layer is .None && s.overlay.card is .None })
+        let opened = s.live.opened
+        assert !follow(w, mut s, mut l, 5500, { s => s.live.opened != opened })
+        // A broken file is reported, and mended again.
+        let text = s.layout_text.clone()
+        let path = std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)
+        assert (try std.sys.write_text(path, "version = ")).is_ok()
+        assert follow(w, mut s, mut l, 5000, { s => s.problems.len() > 0 && s.menu_facts().icon is .Error })
+        assert (try std.sys.write_text(path, text)).is_ok()
+        assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() && s.menu_facts().icon is .Plain })
+        // Without readable settings, no script may run.
+        let settings = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
+        let old = s.settings_text.clone()
+        update(mut s, .Flip(.Scripts), mut cmds)
+        assert follow(w, mut s, mut l, 5000, { s => s.settings.scripts && s.errands.is_empty() })
+        std.sys.Clock.sleep(std.time.millis(500))
+        assert (try std.sys.write_text(settings, "scripts = = true")).is_ok()
+        assert follow(w, mut s, mut l, 5000, { s => !s.settings.scripts })
+        assert (try std.sys.write_text(settings, old)).is_ok()
+        assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() })
+        quit_at = std.sys.Clock.now()
+    }
+    quit_ns = std.sys.Clock.now() - quit_at
+}
+
+test "an action that macOS never answers can't keep the app from ending" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let calls = Shared.new_mutex(Calls {})
+        defer Shared.release_mutex(move calls)
+        let idle = true
+        let start = std.sys.Clock.now()
+        provide { CountingAlarm(calls.share()), StuckSystem(calls.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } { run_stuck(w) }
+        let took = std.sys.Clock.now() - start
+        assert calls.with_mutex({ mut c => c.exits }) == 1 && took >= MOST_QUIT_NS && took < 6000 * MS
+    }
+}
+
+priv fn run_stuck(w: Works) needs {
+    Alarm, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    w.run() { =>
+        assert w.runner.submit(.Media(.Mute))
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+test "while a shape is learned, nothing is done" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        let calls = Shared.new_mutex(Calls {})
+        defer Shared.release_mutex(move calls)
+        let idle = true
+        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } { run_learning(w) }
+        assert mac.with_mutex({ mut m => m.calls }) == 1
+    }
+}
+
+priv fn run_learning(w: Works) needs {
+    Alarm, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    w.run() { =>
+        for on in [true, false] {
+            w.set_learning(on)
+            assert w.orders.try_send(.Act { action: .Media(.Mute), cause: .Button("x"), at_ns: 1 }) is .Ok(_)
+            std.sys.Clock.sleep(std.time.millis(300))
+        }
+    }
+}
+
+test "no volume key is pressed after the hold ended, whatever ended it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        let calls = Shared.new_mutex(Calls {})
+        defer Shared.release_mutex(move calls)
+        let idle = true
+        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } { run_hold_ends(w, mac) }
+    }
+}
+
+/// A session like that of `Works.connect`, whose other end stays here.
+priv fn both_ends(w: Works) -> (bloodpad.session.Session<AppSink>, bloodpad.session.Remote) {
+    bloodpad.session.connect(w.setup(), w.new_sink())
+}
+
+priv fn keys_of(mac: Shared<Mutex<Pretend>>) -> u64 { mac.with_mutex { mut m => m.level_keys } }
+
+priv fn run_hold_ends(w: Works, mac: Shared<Mutex<Pretend>>) needs {
+    Alarm, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    w.run() { =>
+        // Nothing ends the first one, to show that its keys would go on. Then: key up, another hold key, another key, each reason
+        // of the lease, among them limits, sleep and a lost trackpad, Off for the session, panic, and the end of the run.
+        let reasons = bloodpad.core.Lease.REASONS.len()
+        for way in 0..reasons + 7 {
+            mac.with_mutex { mut m => m.volume = 0.1 }
+            // The end of a run closes a session, so each way has its own.
+            let (session, remote) = both_ends(w)
+            let p = Player { session: move session }
+            let before = keys_of(mac)
+            hold(mut p, true)
+            // At once, as far as the slider goes: many more keys than can be pressed meanwhile.
+            for i in 0..30u64 { touch_at(mut p, 0.95, 0.95 - i.to_f64() * 0.03, 90.0, true) }
+            for _ in 0..200u64 {
+                if keys_of(mac) > before { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert keys_of(mac) > before
+            let now = std.sys.Clock.now()
+            let is_over = false
+            if way == 0 {
+                // Nothing.
+            } else if way == 1 {
+                hold(mut p, false)
+            } else if way == 2 {
+                let _ = bloodpad.platform.Consumer.keys(mut p.session, bloodpad.platform.HoldSet.of([.LeftOption, .LeftShift]), now)
+            } else if way == 3 {
+                let _ = bloodpad.platform.Consumer.other_key(mut p.session, now)
+            } else if way == 4 {
+                remote.set_on(false)
+                let _ = bloodpad.platform.Consumer.tick(mut p.session, now)
+            } else if way == 5 {
+                w.panic()
+            } else if way == 6 {
+                is_over = true
+            } else {
+                let _ = bloodpad.platform.Consumer.revoked(mut p.session, bloodpad.core.Lease.REASONS[way - 7], now)
+            }
+            let Player { session, down: _ } = move p
+            if is_over { session.close() } else {
+                // One key may have been on its way. After it, no other one comes.
+                std.sys.Clock.sleep(std.time.millis(40))
+                let then = keys_of(mac)
+                std.sys.Clock.sleep(std.time.millis(200))
+                if way == 0 { assert keys_of(mac) > then + 3 } else { assert keys_of(mac) == then }
+                session.close()
+            }
+            std.sys.Clock.sleep(std.time.millis(40))
+            let last = keys_of(mac)
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert keys_of(mac) == last && last - before < 35
+            w.resume()
+            remote.close()
+        }
+    }
+}
+
+test "the app shows a level only when it sets it itself, and not before it knows" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for can_press in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let .Some(folder) = a_folder(dir.path()) else {
+                assert false
+                return
+            }
+            let s = State.open(move folder)
+            s.welcomed = true
+            let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+            defer w.close()
+            let mac = Shared.new_mutex(Pretend { can_press })
+            defer Shared.release_mutex(move mac)
+            let calls = Shared.new_mutex(Calls {})
+            defer Shared.release_mutex(move calls)
+            let idle = false
+            assert !sets_directly(w, .Volume) && !sets_directly(w, .Brightness)
+            provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
+                check_cards(w, mut s, can_press)
+            }
+        }
+    }
+}
+
+priv fn check_cards(w: Works, mut s: State, can_press: bool) needs {
+    Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let l = Link.new()
+    defer Link.close(move l)
+    w.run() { =>
+        s.start(w, l)
+        let has_card = follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Slide { .. }) || (can_press && s.live.slides > 5) })
+        assert has_card && s.overlay.card is .Some(.Slide { .. }) == !can_press
+        assert s.live.own_volume == !can_press && s.live.own_brightness == !can_press
+    }
+}
+
+test "only one copy gets the lock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = std.path.join(dir.path(), "cache")
+        let first = take_lock(cache)
+        let .Some(fd) = move first else {
+            assert false
+            return
+        }
+        let second = take_lock(cache)
+        let is_free = second is .Some(_)
+        if move second is .Some(other) { let _ = try std.sys.Fs.close(move other) }
+        assert !is_free
+        let _ = try std.sys.Fs.close(move fd)
+        // Free again, although the file is still there.
+        let third = take_lock(cache)
+        let got_it = third is .Some(_)
+        if move third is .Some(other) { let _ = try std.sys.Fs.close(move other) }
+        assert got_it
+    }
+}
+
+test "the lock is held while the app runs, and free before it starts again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = std.path.join(dir.path(), "cache")
+        let second_ran = false
+        for reopens in [true, false] {
+            let ended = run_alone(cache) { =>
+                // Another copy finds it taken, and doesn't run at all.
+                let other = run_alone(cache) { =>
+                    second_ran = true
+                    Ended {}
+                }
+                assert other is .None
+                Ended { code: 7, reopens }
+            }
+            assert ended == .Some(Ended { code: 7, reopens }) && !second_ran
+            let next = take_lock(cache)
+            let is_free = next is .Some(_)
+            if move next is .Some(fd) { let _ = try std.sys.Fs.close(move fd) }
+            assert is_free
+        }
+    }
+}
+
+test "only an app bundle is started again, also with spaces in its path, and never by the demo" {
+    assert reopen_args("/Applications/My Apps/Bloodpad 2.app") == .Some(["-n", "/Applications/My Apps/Bloodpad 2.app"])
+    for path in ["", "/usr/local/bin", "/Users/me/build", "Bloodpad.app", "-a.app"] { assert reopen_args(path) is .None }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        assert !s.can_reopen
+        // Whatever it was before, the pretend Mac says no.
+        s.can_reopen = true
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let l = Link.new()
+        defer Link.close(move l)
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        provide { DemoDesktop(mac.share()) } { s.start(w, l) }
+        assert !s.can_reopen
+        send(mut s, .Reopen)
+        assert s.ends_at == 0 && !s.reopens
+    }
+}
+
+test "opened once more, the app shows the welcome window while Input Monitoring is missing, and else the settings" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let (again, settings) = (1u64 << REOPEN.to_u64(), 1u64 << SETTINGS.to_u64())
+        for listen in [true, false] {
+            for control in [true, false] {
+                s.can_listen = listen
+                s.can_control = control
+                s.settings_open = false
+                s.viewer_open = false
+                s.welcome_open = false
+                s.obey_menu(w, again)
+                assert s.settings_open == listen && s.welcome_open == !listen && s.raises_welcome == !listen
+                s.raises_welcome = false
+                // Beside another window: nothing new, or the welcome window.
+                s.settings_open = false
+                s.welcome_open = false
+                s.viewer_open = true
+                s.obey_menu(w, again)
+                assert !s.settings_open && s.viewer_open && s.welcome_open == !listen && s.raises_welcome == !listen
+                s.raises_welcome = false
+                // Settings… in the menu always means the settings.
+                s.viewer_open = false
+                s.welcome_open = false
+                s.obey_menu(w, settings)
+                assert s.settings_open && !s.welcome_open && !s.raises_welcome
+            }
+        }
+        // The one that is open is used again.
+        s.settings_open = false
+        s.can_listen = false
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        defer r.close()
+        for _ in 0..3u64 {
+            s.obey_menu(w, again)
+            place_windows(mut s, mut r)
+            assert !s.raises_welcome
+            r.wake_now()
+            let _ = r.next(mut s, shell, draw, { mut _s, move _msg, mut _cmds => {} })
+            assert r.is_open(.Welcome) && !r.is_open(.Settings) && r.open_count() == 1
+        }
+    }
+}
+
+test "Check for Updates… in the menu opens the release page once, and only after a click" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        s.welcomed = true
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let l = Link.new()
+        defer Link.close(move l)
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        defer r.close()
+        provide { DemoDesktop(mac.share()) } {
+            s.start(w, l)
+            let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+            assert mac.with_mutex({ mut m => m.pages.len() }) == 0
+            let _ = s.catch_up(w, mut l, 1u64 << UPDATES.to_u64(), std.sys.Clock.now())
+            // Later turns don't open it again.
+            for _ in 0..3u64 { let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now()) }
+        }
+        let pages = mac.with_mutex { mut m => std.mem.replace(mut m.pages, []) }
+        assert pages == ["https://github.com/erdieee/bloodpad/releases/latest"]
+        assert !s.settings_open && !s.viewer_open && !s.welcome_open && !s.raises_welcome && !s.overlay_open && s.overlay.card is .None
+        assert s.is_on && s.ends_at == 0 && s.errands.is_empty()
+        place_windows(mut s, mut r)
+        assert r.open_count() == 0
+        // Nor does it close a window that is open.
+        s.settings_open = true
+        s.viewer_open = true
+        s.welcome_open = true
+        s.obey_menu(w, 1u64 << UPDATES.to_u64())
+        assert s.settings_open && s.viewer_open && s.welcome_open && !s.raises_welcome && s.errands == [Errand.OpenReleases]
+    }
+}
+
+test "settings that can't be read at the start mean: no scripts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(std.path.join(dir.path(), bloodpad.config.SETTINGS_TOML), "scripts = true\nscripts = = 1\n")?
+        let opened = try bloodpad.config.Folder.open(dir.path())
+        let .Ok(folder) = move opened else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        assert !s.settings.scripts
+    }
+}
+
+test "the overlay gets to know which kind of tap it was" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let engine = bloodpad.core.Engine.new(s.layout.clone(), bloodpad.core.Settings {})
+        let sink = w.new_sink()
+        assert w.last_tap_kind() is .Single
+        for how in [bloodpad.core.TapKind.Long, .Double, .Single] {
+            bloodpad.session.OrderSink.saw(mut sink, 0, engine, .Pressed { zone: bloodpad.core.ZoneId { layer: 0, zone: 0 }, action: .Media(.Next), how })
+            assert w.last_tap_kind() == how
+        }
+        bloodpad.session.OrderSink.close(move sink)
+    }
+}

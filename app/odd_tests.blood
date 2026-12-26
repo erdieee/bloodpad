@@ -1,0 +1,255 @@
+/// Every control on odd but valid files, in a fixed random order: nothing may trap, and every file stays readable.
+namespace bloodpad.app
+
+/// Splitmix64, so that a seed always gives the same clicks.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    (z ^ (z >> 31)) % n
+}
+
+/// Zones at the very edge, names that look like our own keys, long and foreign names, empty lists.
+priv const ODD: str = """
+    version = 1
+
+    [layer.r1]
+    hold = "right_cmd"
+
+    [layer.r1.zone.r1]
+    kind = "slider"
+    rect = [0.996, 0.9995, 0.004, 0.0005]
+    controls = "volume"
+    step = 1.0
+    sensitivity = 0.01
+
+    [layer.r1.zone.none]
+    kind = "button"
+    rect = [0.0, 0.0, 1.0, 1.0]
+    fingers = 5
+    press = "firm"
+    action = { text = " " }
+
+    [layer.r1.zone."überall 🖐"]
+    kind = "draw"
+    rect = [0.333333333333, 0.1, 0.666666666667, 0.000001]
+
+    [layer.r1.shapes]
+    r1 = { macro = "end" }
+
+    [layer.empty]
+    hold = "fn+left_ctrl+left_cmd"
+
+    [app.r1]
+    bundle_id = "r1"
+
+    [app.r1.layer.r1]
+    remove = ["none"]
+
+    [macro.end]
+    timeout_ms = 1
+    steps = [{ wait_ms = 60000 }]
+    """
+
+priv const BY: [f64; 10] = [0.01, -0.01, 0.005, -0.005, 0.1, -0.1, 1.0, -1.0, 50.0, -50.0]
+priv const NUMBERS: [str; 14] = ["", "0", "-1", "1e300", "-1e300", "0.0000001", "nan", "inf", "100", "99.96", "0,4 %", "250 ms", "18446744073709551616", "🖐"]
+
+priv fn any_target(mut d: Dice, s: State) -> Target {
+    let zone: str = if s.this_layer() is .Some(l) && l.zones.len() > 0 { l.zones[d.below(l.zones.len())].name.clone() } else { "gone" }
+    match d.below(6) {
+        0 => .Zone,
+        4 => .Double,
+        5 => .Long,
+        1 => .Shape(if s.this_layer() is .Some(l) && l.shapes.len() > 0 { l.shapes[0].shape.clone() } else { "gone" }),
+        2 => .AppZone(move zone),
+        _ => .Step(d.below(4)),
+    }
+}
+
+priv fn any_field(mut d: Dice, s: State) -> Field {
+    match d.below(17) {
+        0 => .LayerName,
+        14 => .Limit([Knob.IdleLimit, .HoldLimit, .PalmSize, .PalmWidth, .MapDelay, .DoubleTime, .LongTime][d.below(7)]),
+        12 | 13 => .SlideKey { of: any_target(mut d, s), up: d.below(2) == 0 },
+        1 => .ZoneName,
+        15 | 16 => .Own { of: any_target(mut d, s), side: d.below(5) },
+        2 | 3 => .Rect(d.below(4)),
+        4 => .Step,
+        5 => .Sensitivity,
+        6 => .ActionText(any_target(mut d, s)),
+        7 => .ShapeName,
+        8 => .AppName,
+        9 => .MacroName,
+        10 => .MacroSeconds,
+        _ => .Wait(d.below(4)),
+    }
+}
+
+priv fn any_list(mut d: Dice, s: State) -> ListKind {
+    match d.below(20) {
+        0 => .Spot,
+        1 => .Hold,
+        2 => .Layer,
+        3 => .MoreShapes,
+        4 => .App,
+        5 => .Macro,
+        6 => .Kind(any_target(mut d, s)),
+        7 => .Pick(any_target(mut d, s)),
+        8 => .OpenApp(any_target(mut d, s)),
+        19 => .WindowPlace(any_target(mut d, s)),
+        9 => .AddApp,
+        10 => .AddPad,
+        11 => .Zone,
+        12 => .AddZone,
+        13 => .ZoneKind,
+        14 | 15 => .HoldKeys,
+        16 => .Control(any_target(mut d, s)),
+        17 => if s.this_layer() is .Some(l) && l.zones.len() > 0 { .Mode(l.zones[d.below(l.zones.len())].name.clone()) } else { .AddStep },
+        _ => .StepApp(d.below(8)),
+    }
+}
+
+/// One of all messages there are, with places that may be too high.
+priv fn any_msg(mut d: Dice, s: State) -> Msg {
+    let at = d.below(8)
+    let zone: str = if s.this_layer() is .Some(l) && l.zones.len() > 0 { l.zones[d.below(l.zones.len())].name.clone() } else { "gone" }
+    match d.below(70) {
+        // Within a list, if one is open.
+        66 | 67 => .OwnPlace(any_target(mut d, s)),
+        68 => .ActionKind { of: any_target(mut d, s), kind: 6 },
+        69 => .Far(s.nears),
+        60 => .MarkBy([1i64, -1, 9, 100][d.below(4)]),
+        61 => .Mark(d.below(20)),
+        62 => .ScrollBy([40.0f32, -40.0, 9000.0][d.below(3)]),
+        63 => .Letters { text: ["p", "å", "o"][d.below(3)].clone(), at_ns: 1 },
+        64 => .Filter(["", "r", "no such app", "com.example.two", "third"][d.below(5)].clone()),
+        65 => if d.below(2) == 0 { .TakeMarked } else { .CloseList },
+        0 => .Go([Page.Layers, .Shapes, .Apps, .Macros, .General, .Problems][d.below(6)]),
+        1 => .Menu { of: any_list(mut d, s) },
+        2 | 3 | 4 | 5 => .Typed { field: any_field(mut d, s), text: NUMBERS[d.below(NUMBERS.len())].clone() },
+        6 | 7 => .Enter,
+        8 => if d.below(2) == 0 { .Pause(s.typed) } else { .Focused { is_on: d.below(2) == 0, w: 860.0, h: 640.0 } },
+        9 => .Undo,
+        10 => .Closed([Win.Settings, .Viewer, .Welcome, .Overlay][d.below(4)]),
+        11 => .PickLayer(at),
+        12 => .AddLayer,
+        13 => .DeleteLayer,
+        14 => if d.below(2) == 0 { .HoldKey(bloodpad.core.MODIFIERS[d.below(bloodpad.core.MODIFIERS.len())]) } else { .SetHold([bloodpad.core.MODIFIERS[d.below(bloodpad.core.MODIFIERS.len())]]) },
+        15 | 16 => .PickZone(at),
+        17 => .AddZone(KINDS[d.below(3)]),
+        18 => .DeleteZone,
+        19 => .SetKind(KINDS[d.below(3)]),
+        20 => .Place(d.below(12)),
+        21 | 22 | 23 | 24 => .Nudge { field: any_field(mut d, s), by: BY[d.below(BY.len())] },
+        25 => .SetControl(CONTROLS[d.below(CONTROLS.len())]),
+        26 => .SetPress(PRESSES[d.below(3)]),
+        27 => .SetFingers(at),
+        28 => .Flip([Flip.Fine, .Reverse, .Ticks, .Scripts, .Overlay, .Map, .Blocks, .Login, .Cards, .Dock][d.below(10)]),
+        29 => .Turn { knob: [Knob.IdleLimit, .HoldLimit, .PalmSize, .PalmWidth, .MapDelay, .DoubleTime, .LongTime][d.below(7)], up: d.below(2) == 0 },
+        30 => .ActionKind { of: any_target(mut d, s), kind: d.below(13) },
+        31 => .ActionPick { of: any_target(mut d, s), at: d.below(60) },
+        32 => .AddShape(at),
+        33 => .DeleteShape("r1"),
+        34 => .Learn,
+        35 => [Msg.StopLearning, .DropSample, .SaveShape, .Calibrate, .StopCalibrating][d.below(5)].clone(),
+        36 => .ForgetShape("r1"),
+        37 => .PickApp(at),
+        38 => if d.below(2) == 0 { .AddApp { name: "Preview", bundle_id: "com.apple.Preview" } } else { .PickOpenApp { of: any_target(mut d, s), app: "r1" } },
+        39 => .DeleteApp,
+        40 => .AppMode { zone: move zone, mode: d.below(4) },
+        41 => .AppControl { zone: move zone, control: CONTROLS[d.below(CONTROLS.len())] },
+        42 => .PickMacro(at),
+        43 => .AddMacro,
+        44 => .DeleteMacro,
+        45 => .AddStep(d.below(4)),
+        46 => .DeleteStep(at),
+        47 => if d.below(2) == 0 { .RaiseStep(at) } else { .LowerStep(at) },
+        48 => .StepAppPick { at, bundle_id: "com.example.one" },
+        49 => .ActionKind { of: [Target.Double, .Long][d.below(2)].clone(), kind: d.below(13) },
+        50 => [Msg.ShowMore(true), .ShowMore(false), .ShowAdvanced(true), .ShowAdvanced(false)][d.below(4)].clone(),
+        51 => .RemoveTap([Target.Double, .Long][d.below(2)].clone()),
+        52 => .Record(any_field(mut d, s)),
+        53 => .Recorded(["", "cmd+z", "å", "left"][d.below(4)].clone()),
+        54 => .SetHaptics(STRENGTHS[d.below(4)]),
+        55 | 56 => .ShowReady,
+        57 => .PickHold(d.below(14)),
+        58 => .AddReady(d.below(5)),
+        _ => if d.below(8) == 0 { .ResetLayout } else { .SetSource(if d.below(6) == 0 { .Blood } else { .Toml }) },
+    }
+}
+
+/// As many as `config` allows of everything that has a row in a window.
+priv fn full_layout() -> str {
+    let out = "version = 1\n[layer.full]\nhold = \"right_cmd\"\n"
+    for i in 0..64u64 { out = "${out}[layer.full.zone.z$i]\nkind = \"button\"\nrect = [0.${i + 10}, 0.0, 0.01, 0.01]\naction = { keys = \"cmd+c\" }\n" }
+    out = "${out}[macro.full]\ntimeout_ms = 60000\nsteps = ["
+    for _ in 0..64u64 { out = "$out{ wait_ms = 1 }, " }
+    "$out]\n"
+}
+
+priv const CLICKS: u64 = 300
+
+priv fn click_through(seed: u64, layout: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return
+    }
+    assert (try std.sys.write_text(std.path.join(dir.path(), bloodpad.config.LAYOUT_TOML), layout)).is_ok()
+    if a_state(dir.path()) is .Some(s) {
+        // The odd file itself has to be fine, or this would test nothing.
+        assert (if s.problems.is_empty() { "" } else { s.problems[0].text() }) == ""
+        assert s.layout_text == layout
+        s.running = [RunningApp { name: "r1", bundle_id: "com.example.one" }, RunningApp { name: "Preview", bundle_id: "com.apple.Preview" }]
+        let d = Dice { state: seed }
+        let w = ui.Scene.open<Msg>(1024, SETTINGS_W, SETTINGS_H)
+        let sh = ui.FakeShell {}
+        for i in 0..CLICKS {
+            let m = any_msg(mut d, s)
+            let cmds = ui.Cmds.new<Msg>()
+            update(mut s, m, mut cmds)
+            s.live.layer = if s.this_layer() is .Some(l) { .Some(l.to_owned()) } else { .None }
+            // Drawing everything each time would take minutes.
+            if i % 6 == 0 {
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+                // And a real click somewhere.
+                let (x, y) = (d.below(860).to_f32(), d.below(640).to_f32())
+                w.input_with(mut s, .Down { x, y }, draw_settings, on_msg)
+                w.input_with(mut s, .Up { x, y }, draw_settings, on_msg)
+            }
+        }
+        assert (try bloodpad.config.read_layout(s.folder.read(bloodpad.config.LAYOUT_TOML) ?? "", bloodpad.config.LAYOUT_TOML)).is_ok()
+        assert (try bloodpad.config.read_settings(s.folder.read(bloodpad.config.SETTINGS_TOML) ?? "")).is_ok()
+        for window in [Win.Viewer, .Welcome, .Overlay] {
+            let other = ui.Scene.open<Msg>(256, 400.0, 600.0)
+            for card in [Card.Map, .Slide { name: "", control: .Volume }, .Note("")] {
+                s.overlay.card = .Some(card.clone())
+                let _ = other.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw(window, s, mut v) })
+            }
+        }
+    } else { assert false }
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+test "all controls on an odd layout" {
+    provide { std.sys.Host } { for seed in 0..8u64 { click_through(seed, ODD) } }
+}
+
+test "all controls on the largest layout" {
+    provide { std.sys.Host } { for seed in 100..102u64 { click_through(seed, full_layout()) } }
+}
+
+test "all controls on an empty layout" {
+    provide { std.sys.Host } { for seed in 200..204u64 { click_through(seed, "version = 1\n") } }
+}
+
+test "the odd layout is a valid one" {
+    let read = try bloodpad.config.read_layout(ODD, bloodpad.config.LAYOUT_TOML)
+    let problems = if read is .Err(e) { std.text.join([n.text() for n in e.problems], "; ") } else { "" }
+    assert problems == ""
+}

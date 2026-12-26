@@ -1,0 +1,113 @@
+/// The item in the menu bar.
+namespace bloodpad.app
+
+@derive(Copy, Eq, std.Show)
+pub enum Icon { Off, Plain, Active, Error }
+
+/// All that the menu shows. The menu only changes when this does.
+@derive(Eq, std.Show)
+pub struct MenuFacts { icon: Icon, status: str, layer: str, problem: str, is_on: bool, popups: bool, login: Login }
+
+pub fn State.menu_facts(s: State) -> MenuFacts {
+    let warning = s.warning()
+    let layer = if s.live.layer is .Some(l) { pretty(l.name) } else { "" }
+    MenuFacts {
+        icon: if !s.is_on { .Off } else if !layer.is_empty() { .Active } else if !warning.is_empty() { .Error } else { .Plain },
+        status: if !s.is_on { "Off" } else if s.health is .Running { "On" } else if s.health is .Starting { "Starting…" } else { "Not working" },
+        layer: if layer.is_empty() { "No pad open" } else { "Pad: $layer" },
+        problem: "${short(warning, 70)}${if s.older > 0 && warning == s.trouble { " (and ${s.older} more)" } else { "" }}",
+        is_on: s.is_on,
+        popups: s.settings.overlay,
+        login: s.login,
+    }
+}
+
+/// At most `most` characters.
+priv fn short(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { return "$out…" }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+pub struct Status {
+    priv bar: Obj, priv item: Obj, priv button: Obj, priv plain: Option<Obj>, priv active: Option<Obj>, priv error: Option<Obj>,
+    priv toggle: Obj, priv layer: Obj, priv problem: Obj, priv popups: Obj, priv login: Obj,
+    priv shown: Option<MenuFacts> = .None,
+}
+
+/// A picture of ours. A template has no colours of its own: macOS gives it the ones of the menu bar.
+priv fn picture(pdf: str, is_template: bool) -> Option<Obj> needs { Cocoa, std.mem.Arena } {
+    let c = try std.ffi.CStr.from_str(pdf)
+    if c is .Ok(bytes) {
+        let image = Cocoa.image(Cocoa.alloc(Cocoa.ns_image()), Cocoa.data(Cocoa.ns_data(), bytes, pdf.len()))
+        if image is .Some(i) { Cocoa.set_template(i, is_template) }
+        return image
+    }
+    .None
+}
+
+pub fn Status.add(app: Obj) -> Status needs { Cocoa, std.mem.Arena } {
+    let bar = Cocoa.status_bar(Cocoa.ns_status_bar())
+    let item = Cocoa.retain(Cocoa.new_status_item(bar, -1.0))
+    let menu = Cocoa.init(Cocoa.alloc(Cocoa.ns_menu()))
+    Cocoa.set_auto(menu, false)
+    let toggle = menu_item(menu, app, "Bloodpad is on", TOGGLE, "")
+    let layer = menu_item(menu, app, "", 0, "")
+    Cocoa.set_enabled(layer, false)
+    let problem = menu_item(menu, app, "", PROBLEM, "")
+    Cocoa.add(menu, Cocoa.separator(Cocoa.ns_menu_item()))
+    let _ = menu_item(menu, app, "Settings…", SETTINGS, ",")
+    let _ = menu_item(menu, app, "Live Viewer…", VIEWER, "")
+    let _ = menu_item(menu, app, "Permissions…", PERMISSIONS, "")
+    Cocoa.add(menu, Cocoa.separator(Cocoa.ns_menu_item()))
+    let popups = menu_item(menu, app, "Popups", POPUPS, "")
+    Cocoa.add(menu, Cocoa.separator(Cocoa.ns_menu_item()))
+    let _ = menu_item(menu, app, "Reload Files", RELOAD, "r")
+    let _ = menu_item(menu, app, "Open Config Folder", FOLDER, "")
+    let login = menu_item(menu, app, "Start at Login", LOGIN, "")
+    Cocoa.add(menu, Cocoa.separator(Cocoa.ns_menu_item()))
+    Cocoa.set_enabled(menu_item(menu, app, "Bloodpad ${version()}", 0, ""), false)
+    let _ = menu_item(menu, app, "Check for Updates…", UPDATES, "")
+    let _ = menu_item(menu, app, "Quit Bloodpad", QUIT, "q")
+    Cocoa.set_menu(item, menu)
+    Status {
+        bar, item, button: Cocoa.button(item), plain: picture(ICON_PLAIN, true), active: picture(ICON_ACTIVE, true), error: picture(ICON_ERROR, true), toggle, layer, problem, popups, login,
+    }
+}
+
+priv fn menu_item(menu: Obj, app: Obj, title: str, tag: i64, key: str) -> Obj needs { Cocoa, std.mem.Arena } {
+    let item = Cocoa.add_item(menu, ns(title), Cocoa.selector(c"onItem:"), ns(key))
+    Cocoa.set_tag(item, tag)
+    Cocoa.set_target(item, app)
+    item
+}
+
+pub fn Status.show(mut m: Status, f: MenuFacts) needs { Cocoa, std.mem.Arena } {
+    if m.shown is .Some(old) && old == f { return }
+    let image = match f.icon {
+        .Off | .Plain => m.plain,
+        .Active => m.active,
+        .Error => m.error,
+    }
+    if image is .Some(i) { Cocoa.set_image(m.button, i) }
+    Cocoa.set_dimmed(m.button, f.icon is .Off)
+    let label = if f.problem.is_empty() { "Bloodpad: ${f.status}" } else { "Bloodpad: ${f.status}. ${f.problem}" }
+    Cocoa.set_label(m.button, ns(label))
+    Cocoa.set_tip(m.button, ns(label))
+    Cocoa.set_state(m.toggle, if f.is_on { 1 } else { 0 })
+    Cocoa.set_title(m.layer, ns(f.layer))
+    Cocoa.set_title(m.problem, ns(f.problem))
+    Cocoa.set_hidden(m.problem, f.problem.is_empty())
+    Cocoa.set_state(m.popups, if f.popups { 1 } else { 0 })
+    Cocoa.set_hidden(m.login, f.login is .Unavailable)
+    // -1 is a dash: macOS waits for the user's OK.
+    Cocoa.set_state(m.login, if f.login is .On { 1 } else if f.login is .NeedsApproval { -1 } else { 0 })
+    m.shown = .Some(f.clone())
+}
+
+pub fn Status.remove(m: Status) needs { Cocoa } { Cocoa.remove_status_item(m.bar, m.item) }

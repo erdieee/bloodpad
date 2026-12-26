@@ -1,0 +1,423 @@
+/// What the overlay makes of touches, and what the menu says.
+namespace bloodpad.app
+
+priv fn at_ms(ms: u64) -> u64 { 1_000_000_000 + ms * MS }
+
+priv fn a_zone(name: str, kind: bloodpad.core.Kind) -> bloodpad.core.Zone {
+    let z = bloodpad.core.Zone { name: name.clone(), kind, rect: SPOTS[0] }
+    if kind is .Slider { z.controls = .Some(.Volume) }
+    if kind is .Button { z.action = .Some(.Media(.Next)) }
+    z
+}
+
+priv fn open_layer(mut n: Now) {
+    n.opened += 1
+    n.layer = .Some(bloodpad.core.Layer {
+        name: "media", hold: [.LeftOption], zones: [a_zone("volume", .Slider), a_zone("next", .Button), a_zone("draw_here", .Draw)],
+        shapes: [bloodpad.core.Shape { shape: "check", action: .OpenApp("Notes") }],
+    })
+}
+
+priv fn finger(zone: u64) -> bloodpad.session.Touch { touch(0.5, 0.5, 0.4, zone) }
+
+test "the map comes after its delay, only without a touch, and goes with the layer" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    o.follow(n, p, at_ms(0))
+    o.follow(n, p, at_ms(1490))
+    assert o.card is .None && o.is_busy(n)
+    o.follow(n, p, at_ms(1500))
+    assert o.card == .Some(.Map)
+    // It stays as long as the key is down.
+    o.follow(n, p, at_ms(5000))
+    assert o.card == .Some(.Map)
+    n.layer = .None
+    o.follow(n, p, at_ms(5016))
+    assert o.card is .None && !o.is_busy(n)
+    // A touch before that, and there is no map until the next time.
+    open_layer(mut n)
+    n.touches = [finger(2)]
+    o.follow(n, p, at_ms(6000))
+    n.touches = []
+    o.follow(n, p, at_ms(9000))
+    assert o.card is .None
+    // Switched off.
+    open_layer(mut n)
+    o.follow(n, bloodpad.config.Settings { map: false }, at_ms(10_000))
+    o.follow(n, bloodpad.config.Settings { map: false }, at_ms(12_000))
+    assert o.card is .None
+}
+
+test "the map stays away while the live viewer shows the same one, and the other cards don't" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    o.follow(n, p, at_ms(0), true)
+    o.follow(n, p, at_ms(3000), true)
+    assert o.card is .None
+    // The viewer closes and opens again while the key is down.
+    o.follow(n, p, at_ms(3016), false)
+    assert o.card == .Some(.Map)
+    o.follow(n, p, at_ms(3032), true)
+    assert o.card is .None
+    n.touches = [finger(1)]
+    o.follow(n, p, at_ms(3048), true)
+    assert o.card is .Some(.Press { done: false, .. })
+}
+
+test "quick taps on the hold key, and typing with it, show no card" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    for i in 0..20u64 {
+        open_layer(mut n)
+        for ms in [0u64, 60, 120, 400] {
+            o.follow(n, p, at_ms(i * 1000 + ms))
+            assert o.card is .None
+        }
+        n.layer = .None
+        o.follow(n, p, at_ms(i * 1000 + 416))
+        assert o.card is .None && !o.is_busy(n)
+    }
+    // Another key closed the layer, and the hold key stays down for long.
+    o.follow(n, p, at_ms(60_000))
+    assert o.card is .None
+}
+
+test "volume and brightness have a card only when they were set directly, scrolling and zooming always" {
+    let p = bloodpad.config.Settings {}
+    for (control, own_volume, own_brightness, has_card) in [
+        (bloodpad.core.Control.Volume, false, false, false), (.Volume, false, true, false), (.Volume, true, false, true),
+        (.Brightness, false, false, false), (.Brightness, true, false, false), (.Brightness, false, true, true),
+        (.Scroll, false, false, true), (.Zoom, false, false, true),
+    ] {
+        let n = Now { own_volume, own_brightness }
+        let o = Overlay {}
+        open_layer(mut n)
+        if n.layer is .Some(l) {
+            let own = l.clone()
+            own.zones[0].controls = .Some(control)
+            n.layer = .Some(move own)
+        }
+        n.touches = [finger(0)]
+        o.follow(n, p, at_ms(0))
+        n.slides += 1
+        o.follow(n, p, at_ms(16))
+        assert o.card is .Some(.Slide { .. }) == has_card && o.card is .None == !has_card
+        // And no map after it.
+        n.touches = []
+        o.follow(n, p, at_ms(5000))
+        assert o.card is .None
+    }
+}
+
+test "a second window opens beside the first, and never outside the screen" {
+    let area = ui.Rect.new(0.0, 0.0, 1920.0, 1040.0)
+    // Room on the right, then only on the left; the upper edges are level.
+    assert beside(ui.Rect.new(300.0, 200.0, 860.0, 640.0), area, VIEWER_W, VIEWER_H) == ui.app.Point { x: 1176.0, y: 200.0 }
+    assert beside(ui.Rect.new(900.0, 100.0, 860.0, 700.0), area, VIEWER_W, VIEWER_H) == ui.app.Point { x: 404.0, y: 160.0 }
+    // The settings beside the viewer.
+    assert beside(ui.Rect.new(1300.0, 200.0, 480.0, 640.0), area, SETTINGS_W, SETTINGS_H) == ui.app.Point { x: 364.0, y: 160.0 }
+    // No room in the 1512 points of a MacBook Pro: at the edge, and lower.
+    assert beside(ui.Rect.new(326.0, 150.0, 860.0, 640.0), ui.Rect.new(0.0, 0.0, 1512.0, 944.0), VIEWER_W, VIEWER_H) == ui.app.Point { x: 1032.0, y: 114.0 }
+    // Whatever the first window does, on any screen, also one left of or below the main one.
+    for screen in [area, ui.Rect.new(0.0, 80.0, 1280.0, 680.0), ui.Rect.new(-1440.0, -300.0, 1440.0, 860.0), ui.Rect.new(1920.0, 200.0, 1024.0, 700.0)] {
+        for (w, h, other_w, other_h) in [(VIEWER_W, VIEWER_H, SETTINGS_W, SETTINGS_H), (SETTINGS_W, SETTINGS_H, VIEWER_W, VIEWER_H), (VIEWER_W, VIEWER_H, screen.w, screen.h)] {
+            for i in 0..121u64 {
+                let (across, down) = ((i % 11).to_f32() / 10.0, (i / 11).to_f32() / 10.0)
+                // Also partly outside.
+                let other = ui.Rect.new(screen.x - 200.0 + across * (screen.w + 400.0 - other_w), screen.y - 100.0 + down * (screen.h + 200.0 - other_h), other_w, other_h)
+                let at = beside(other, screen, w, h)
+                assert at.x >= screen.x && at.x + w <= screen.x + screen.w && at.y >= screen.y && at.y + h <= screen.y + screen.h
+                assert at != ui.app.Point { x: other.x, y: other.y }
+            }
+        }
+    }
+    // Larger than the screen: the upper left corner is there.
+    assert beside(ui.Rect.new(0.0, 0.0, 700.0, 500.0), ui.Rect.new(0.0, 0.0, 700.0, 500.0), 860.0, 640.0) == ui.app.Point { x: 0.0, y: -140.0 }
+}
+
+test "slider, button and stroke show for a moment after they end" {
+    let n = Now { own_volume: true }
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    n.touches = [finger(0)]
+    o.follow(n, p, at_ms(0))
+    assert o.card == .Some(.Slide { name: "Volume", control: .Volume })
+    n.touches = []
+    n.layer = .None
+    o.follow(n, p, at_ms(800))
+    assert o.card is .Some(.Slide { .. })
+    o.follow(n, p, at_ms(1000))
+    assert o.card is .None
+    // The button does its work when the finger lifts.
+    open_layer(mut n)
+    n.touches = [finger(1)]
+    o.follow(n, p, at_ms(2000))
+    assert o.card is .Some(.Press { done: false, .. })
+    n.touches = []
+    n.presses += 1
+    n.pressed = .Some(1)
+    o.follow(n, p, at_ms(2016))
+    assert o.card == .Some(.Press { name: "Next", what: "Next track", done: true })
+    n.is_drawing = true
+    n.touches = [finger(2)]
+    o.follow(n, p, at_ms(2100))
+    assert o.card is .Some(.Stroke { label, .. }) && label.is_empty()
+    n.is_drawing = false
+    n.touches = []
+    n.shapes += 1
+    n.seen = .Some(.Recognized { name: "check", score: 0.9 })
+    o.follow(n, p, at_ms(2200))
+    assert o.card == .Some(.Stroke { label: "Check", what: "Open Notes", good: true })
+    o.follow(n, p, at_ms(3200))
+    assert o.card is .None
+}
+
+test "the card names what a double tap or a long press did" {
+    let p = bloodpad.config.Settings {}
+    for (how, what) in [(bloodpad.core.TapKind.Single, "Next track"), (.Double, "Open Notes"), (.Long, "Mute")] {
+        let n = Now { how }
+        let o = Overlay {}
+        open_layer(mut n)
+        if n.layer is .Some(l) {
+            let own = l.clone()
+            own.zones[1].double = .Some(.OpenApp("Notes"))
+            own.zones[1].long = .Some(.Media(.Mute))
+            n.layer = .Some(move own)
+        }
+        n.touches = [finger(1)]
+        o.follow(n, p, at_ms(0))
+        assert o.card == .Some(.Press { name: "Next", what: "Next track", done: false })
+        n.presses += 1
+        n.pressed = .Some(1)
+        if !(how is .Long) { n.touches = [] }
+        o.follow(n, p, at_ms(16))
+        assert o.card == .Some(.Press { name: "Next", what: what.clone(), done: true })
+        // After a long press the finger may rest on for as long as it likes.
+        for ms in [600u64, 1200, 1260, 1320] {
+            o.follow(n, p, at_ms(ms))
+            assert (if how is .Long { o.card == .Some(.Press { name: "Next", what: what.clone(), done: true }) } else { ms < 916 || o.card is .None })
+        }
+        n.touches = []
+        o.follow(n, p, at_ms(1500))
+        assert o.card is .None
+    }
+}
+
+test "a tap that only counts when the key goes up is named too" {
+    let p = bloodpad.config.Settings {}
+    let n = Now {}
+    let o = Overlay {}
+    open_layer(mut n)
+    n.touches = [finger(1)]
+    o.follow(n, p, at_ms(0))
+    n.touches = []
+    o.follow(n, p, at_ms(100))
+    assert o.card is .None
+    n.layer = .None
+    n.presses += 1
+    n.pressed = .Some(1)
+    o.follow(n, p, at_ms(150))
+    assert o.card == .Some(.Press { name: "Next", what: "Next track", done: true })
+    o.follow(n, p, at_ms(1100))
+    assert o.card is .None
+    // A pad that opened and closed before anybody looked has no name here, and must not get the one of the pad before.
+    n.opened += 1
+    n.presses += 1
+    o.follow(n, p, at_ms(2000))
+    assert o.card is .None
+}
+
+test "a slider that presses keys shows both, and the last one" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    if n.layer is .Some(l) {
+        let own = l.clone()
+        own.zones[0].controls = .Some(.Keys)
+        own.zones[0].up = .Some("cmd+shift+z")
+        own.zones[0].down = .Some("cmd+z")
+        n.layer = .Some(move own)
+    }
+    n.touches = [finger(0)]
+    o.follow(n, p, at_ms(0))
+    assert o.card == .Some(.Slide { name: "Volume", control: .Keys, keys: "⌘Z  ⇧⌘Z" })
+    for (steps, key) in [(2i64, "⇧⌘Z"), (1, "⌘Z"), (-1, "⌘Z"), (0, "⇧⌘Z")] {
+        n.slides += 1
+        n.slide = .Some(bloodpad.session.Slide { zone: 0, control: .Keys, steps, step: 0.05 })
+        o.follow(n, p, at_ms(16))
+        assert o.card == .Some(.Slide { name: "Volume", control: .Keys, keys: "⌘Z  ⇧⌘Z", key: key.clone() })
+    }
+}
+
+test "a finger in a corner shows the button first, then the slider it moves" {
+    let n = Now { own_volume: true }
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    n.touches = [finger(1)]
+    o.follow(n, p, at_ms(0))
+    assert o.card is .Some(.Press { done: false, .. })
+    n.touches = [finger(0)]
+    o.follow(n, p, at_ms(8))
+    assert o.card == .Some(.Slide { name: "Volume", control: .Volume })
+}
+
+priv fn at_place(kind: bloodpad.core.Kind, x: f64, y: f64, w: f64, h: f64) -> bloodpad.core.Zone {
+    bloodpad.core.Zone { rect: bloodpad.core.Rect { x, y, w, h }, ..a_zone("z", kind) }
+}
+
+test "buttons are drawn over sliders, and a slider's name goes where no button is" {
+    let zones = [
+        at_place(.Button, 0.0, 0.0, 0.25, 0.25), at_place(.Slider, 0.0, 0.0, 0.125, 1.0), at_place(.Button, 0.75, 0.0, 0.25, 0.25),
+        at_place(.Draw, 0.25, 0.25, 0.5, 0.75), at_place(.Slider, 0.0, 0.0, 0.5, 0.25), at_place(.Slider, 0.75, 0.0, 0.25, 0.25),
+    ]
+    assert drawn_order(zones) == [1, 3, 4, 5, 0, 2]
+    assert clear_part(zones, 1) == bloodpad.core.Rect { x: 0.0, y: 0.25, w: 0.125, h: 0.75 }
+    // A button only touches the canvas, and is never cut itself.
+    assert clear_part(zones, 3) == zones[3].rect && clear_part(zones, 0) == zones[0].rect
+    assert clear_part(zones, 4) == bloodpad.core.Rect { x: 0.25, y: 0.0, w: 0.25, h: 0.25 }
+    // Nothing is left of the last one, so it keeps all of it.
+    assert clear_part(zones, 5) == zones[5].rect
+}
+
+priv fn is_near(a: bloodpad.core.Rect, x: f64, y: f64, w: f64, h: f64) -> bool {
+    (a.x - x).abs() + (a.y - y).abs() + (a.w - w).abs() + (a.h - h).abs() < 0.000001
+}
+
+test "a slider's name finds the largest free place, whatever the order of the buttons" {
+    let slider = at_place(.Slider, 0.0, 0.0, 1.0, 0.2)
+    let (small, wide) = (at_place(.Button, 0.6, 0.0, 0.1, 0.2), at_place(.Button, 0.0, 0.0, 0.6, 0.2))
+    for zones in [[slider.clone(), small.clone(), wide.clone()], [slider.clone(), wide.clone(), small.clone()]] { assert is_near(clear_part(zones, 0), 0.7, 0.0, 0.3, 0.2) }
+    // Two equal places beside a button: the left one.
+    assert is_near(clear_part([slider.clone(), at_place(.Button, 0.4, 0.0, 0.2, 0.2)], 0), 0.0, 0.0, 0.4, 0.2)
+    // Between and below buttons that are not in one row, in every order.
+    let place = at_place(.Draw, 0.0, 0.0, 1.0, 1.0)
+    let buttons = [at_place(.Button, 0.0, 0.0, 0.3, 0.6), at_place(.Button, 0.7, 0.0, 0.3, 0.2), at_place(.Button, 0.3, 0.9, 0.7, 0.1)]
+    for order in [[0u64, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let zones: Vec<bloodpad.core.Zone> = [place.clone()]
+        for i in order { zones.push(buttons[i].clone()) }
+        assert is_near(clear_part(zones, 0), 0.3, 0.2, 0.7, 0.7)
+        // Everything beside the buttons is in exactly one part.
+        let parts = free_parts(zones, 0)
+        let area = 0.0
+        for p in parts {
+            area += p.w * p.h
+            for z in zones { if z.kind is .Button { assert !overlaps(p, z.rect) } }
+            assert [q for q in parts if overlaps(p, q)].len() == 1
+        }
+        assert (area - (1.0 - 0.18 - 0.06 - 0.07)).abs() < 0.000001
+    }
+}
+
+test "a note stays although a layer opens, and nothing lasts for ever" {
+    let n = Now {}
+    let o = Overlay {}
+    o.note("Scripts are off", at_ms(0))
+    open_layer(mut n)
+    o.follow(n, bloodpad.config.Settings {}, at_ms(700))
+    assert o.card is .Some(.Note(_))
+    n.layer = .None
+    o.follow(n, bloodpad.config.Settings {}, at_ms(2600))
+    assert o.card is .None
+}
+
+test "names and numbers are written as people do" {
+    assert label("play_pause") == "Play / pause" && label("next") == "Next" && pretty("play_pause") == "Play pause" && plain("Play pause ") == "play_pause" && plain("") == ""
+    assert percent(0.05) == "5 %" && percent(0.125) == "12.5 %"
+    assert typed_number(" 12,5 % ") == .Some(12.5) && typed_number("1e999") is .None && typed_number("") is .None && typed_number("400 ms") == .Some(400.0)
+    assert rounded_percent(0.914) == 91 && rounded_percent(-0.2) == 0 && rounded_percent(std.f64.NAN) == 0 && rounded_percent(1.0e18) == 100
+    assert hold_text([.LeftOption, .Fn]) == "Left ⌥ + fn"
+    assert short("abcdef", 3) == "abc…" && short("abc", 3) == "abc"
+}
+
+test "arguments" {
+    assert parse_args([]) == .Some(.App)
+    assert parse_args(["--demo", "--idle", "--seconds", "5"]) == .Some(.Demo(Demo { idle: true, seconds: 5 }))
+    // The fingers play alone, but not next to a window, unless they are asked to.
+    for (args, plays) in [
+        ("--demo", true), ("--demo --welcome", true), ("--demo --settings", false), ("--demo --viewer", false),
+        ("--demo --settings --viewer --play", true), ("--demo --play", true), ("--demo --idle", false),
+    ] {
+        assert parse_args(args.split_whitespace()) is .Some(.Demo(d)) && d.is_playing() == plays
+    }
+    assert parse_args(["--demo", "--idle", "--play"]) is .None && parse_args(["--play"]) is .None
+    assert parse_args(["--demo", "--seconds", "61"]) is .None && parse_args(["--demo", "--seconds"]) is .None
+    assert parse_args(["--remove-login-item"]) == .Some(.RemoveLogin) && parse_args(["--remove-login-item", "x"]) is .None
+    assert !removed_words(.On, .On).1 && !removed_words(.On, .NeedsApproval).1 && removed_words(.On, .Off).1 && removed_words(.Off, .Off).1
+    assert parse_args(["--help"]) is .None && parse_args(["--pictures", "a"]) is .None
+}
+
+test "without popups nothing ever has a card, and without cards only the map and what went wrong" {
+    let none = bloodpad.config.Settings { overlay: false }
+    let quiet = bloodpad.config.Settings { cards: false }
+    for x in [none, quiet] {
+        let n = Now {}
+        let o = Overlay {}
+        open_layer(mut n)
+        o.follow(n, x, at_ms(0))
+        o.follow(n, x, at_ms(2000))
+        assert o.card == (if x.overlay { .Some(.Map) } else { Option<Card>.None })
+        for zone in [0u64, 1, 2] {
+            n.touches = [finger(zone)]
+            n.is_drawing = zone == 2
+            o.follow(n, x, at_ms(2016 + zone * 32))
+            assert o.card is .None
+        }
+        n.touches = []
+        n.is_drawing = false
+        n.presses += 1
+        n.pressed = .Some(1)
+        n.shapes += 1
+        n.seen = .Some(.Recognized { name: "check", score: 0.9 })
+        o.follow(n, x, at_ms(2200))
+        assert o.card is .None
+        // A note from before the switch goes at once.
+        o.note("Something", at_ms(2300))
+        o.follow(n, x, at_ms(2316))
+        assert (o.card is .Some(.Note(_))) == x.overlay
+    }
+}
+
+test "a card names the pad that was pressed, also when another one is open by now" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    o.follow(n, p, at_ms(0))
+    let first = n.layer.clone()
+    // Pressed, closed, and the next one opened between two looks.
+    n.opened += 1
+    n.layer = .Some(bloodpad.core.Layer { name: "other", hold: [.Fn], zones: [a_zone("volume", .Slider), a_zone("mute", .Button)], shapes: [] })
+    n.presses += 1
+    n.pressed = .Some(1)
+    n.pressed_in = first
+    o.follow(n, p, at_ms(16))
+    assert o.card is .Some(.Press { name, done: true, .. }) && name == "Next"
+    // And a pad that opened in the same look has its own.
+    n.opened += 1
+    n.presses += 1
+    n.pressed_in = n.layer.clone()
+    o.follow(n, p, at_ms(32))
+    assert o.card is .Some(.Press { name, done: true, .. }) && name == "Mute"
+}
+
+test "the card of an action that opens an app knows which one" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    n.shapes += 1
+    n.seen = .Some(.Recognized { name: "check", score: 0.9 })
+    o.follow(n, p, at_ms(0))
+    assert o.app == "Notes"
+    n.touches = [finger(1)]
+    o.follow(n, p, at_ms(1500))
+    assert o.card is .Some(.Press { .. }) && o.app == ""
+}

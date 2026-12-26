@@ -1,0 +1,166 @@
+/// The page of hold keys and zones.
+namespace bloodpad.app
+
+priv fn layers_top(mut v: ui.View<Msg>, s: State, l: Look) {
+    title(mut v, l, "title", "Zones")
+    v.space()
+    layer_select(mut v, s, l)
+    if s.this_layer() is .Some(layer) {
+        let keys = hold_text(layer.hold.clone())
+        opener(mut v, s, l, "hold", .HoldKeys, if keys.is_empty() { "No key" } else { keys }, .None, .Key, 240.0)
+    }
+    adder(mut v, s, l, "add", .AddPad, "Add pad")
+}
+
+priv fn layers_page(mut v: ui.View<Msg>, s: State, l: Look) {
+    let .Some(layer) = s.this_layer() else {
+        body(mut v, l, "none", "There is no pad yet. A pad opens while you hold its key, and says what each part of the trackpad does.")
+        return
+    }
+    v.row("zones", ui.Box { justify: .Center }) { mut v => pad(mut v, l, "pad", layer.zones.view_of(), s.zone, PAD_W, [], [], .Some(pick_zone)) }
+    v.row("which", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if layer.zones.len() > 0 { select(mut v, s, l, "zone", .Zone, "Choose a zone…", 240.0) }
+        v.space()
+        adder(mut v, s, l, "add", .AddZone, "Add zone")
+    }
+    group(mut v, l, "zone") { mut v =>
+        if s.this_zone() is .Some(z) { zone_editor(mut v, s, l, z.to_owned()) }
+        more_door(mut v, s, l, "")
+        if s.more && s.this_zone() is .Some(z) { zone_details(mut v, s, l, z.to_owned()) }
+    }
+    if s.more {
+        heading(mut v, l, "pad-title", "This pad")
+        group(mut v, l, "pad-facts") { mut v =>
+            line(mut v, l, "name", .Name, "Name", "", VALUE) { mut v => edit(mut v, s, l, "field", "Name of the pad", .LayerName, pretty(layer.name), 220.0) }
+            if s.shown().layers.len() > 1 {
+                rule(mut v, l, "r1")
+                line(mut v, l, "end", .Trash, "Delete this pad", "", SOLID) { mut v => risky(mut v, l, "delete", "Delete", "Delete ${pretty(layer.name)}", .DeleteLayer) }
+            }
+        }
+    }
+}
+
+/// The picture of the pad on its page. Fits the narrowest window.
+priv const PAD_W: f32 = 460.0
+
+priv fn pick_zone(i: u64) -> Msg { .PickZone(i) }
+
+priv fn zone_words(z: bloodpad.core.Zone) -> str {
+    match z.kind {
+        .Slider => if z.controls is .Some(.Keys) { slide_signs(z) } else if z.controls is .Some(c) { control_name(c) } else { "" },
+        .Button => if z.action is .Some(a) { action_words(a) } else { "" },
+        .Draw => "Shapes",
+    }
+}
+
+/// The app that a tap on this zone opens, as the layout has it, or "".
+priv fn opens_app(z: bloodpad.core.Zone) -> str { if z.kind is .Button && z.action is .Some(.OpenApp(v)) { v.clone() } else { "" } }
+
+/// `zone_words` with the usual name of an app, where the layout has its bundle id.
+priv fn zone_line_words(s: State, z: bloodpad.core.Zone) -> str {
+    let app = opens_app(z)
+    if app.is_empty() { zone_words(z) } else { "Open ${s.app_name(app)}" }
+}
+
+/// What everybody needs: the name, and what it does.
+priv fn zone_editor(mut v: ui.View<Msg>, s: State, l: Look, z: bloodpad.core.Zone) {
+    line(mut v, l, "name", .Name, "Name", "", VALUE) { mut v => edit(mut v, s, l, "field", "Name of the zone", .ZoneName, pretty(z.name), 220.0) }
+    rule(mut v, l, "r1")
+    match z.kind {
+        .Slider => {
+            line(mut v, l, "controls", if z.controls is .Some(c) { control_glyph(c) } else { .Slider }, "Slide to change", "", VALUE) { mut v => select(mut v, s, l, "choice", .Control(.Zone), "", 200.0) }
+            rule(mut v, l, "r2")
+            if z.controls is .Some(.Keys) {
+                slide_keys(mut v, s, l, z, .Zone)
+                rule(mut v, l, "r3")
+            }
+        },
+        .Button => {
+            action_line(mut v, s, l, "single", .Tap, "Tap", .Zone)
+            rule(mut v, l, "r2")
+            if !(z.press is .Firm) {
+                action_line(mut v, s, l, "double", .DoubleTap, "Double tap", .Double)
+                rule(mut v, l, "r3")
+                action_line(mut v, s, l, "long", .LongTap, "Press and hold", .Long)
+                rule(mut v, l, "r4")
+            }
+        },
+        .Draw => {
+            let n = if s.this_layer() is .Some(x) { x.shapes.len() } else { 0 }
+            door(mut v, l, "shapes", .Shapes, "Shapes", if n == 1 { "1 shape" } else { "$n shapes" }, .Next, .Go(.Shapes))
+            rule(mut v, l, "r2")
+        },
+    }
+}
+
+/// What is set once, if ever.
+priv fn zone_details(mut v: ui.View<Msg>, s: State, l: Look, z: bloodpad.core.Zone) {
+    rule(mut v, l, "m1")
+    line(mut v, l, "kind", .Button, "Kind", "", VALUE) { mut v => select(mut v, s, l, "choice", .ZoneKind, "", 200.0) }
+    rule(mut v, l, "m2")
+    line(mut v, l, "place", .Place, "Position", "", VALUE) { mut v => select(mut v, s, l, "spot", .Spot, "Own position", 200.0) }
+    v.row("numbers", ui.Box { gap: 4.0, pad: ui.Insets { left: 28.0, bottom: 6.0 } }) { mut v =>
+        side(mut v, s, l, "Left", 0, z.rect.x)
+        v.space()
+        side(mut v, s, l, "Top", 1, z.rect.y)
+        v.space()
+        side(mut v, s, l, "Width", 2, z.rect.w)
+        v.space()
+        side(mut v, s, l, "Height", 3, z.rect.h)
+    }
+    rule(mut v, l, "m3")
+    match z.kind {
+        .Slider => slider_details(mut v, s, l, z),
+        .Button => {
+            let is_alone = !has_more_taps(z)
+            line(mut v, l, "press", .Firm, "Press", if is_alone { "" } else { FIRM_ALONE }, SOLID) { mut v =>
+                choice(mut v, l, "choice", if is_alone { PRESS_NAMES[..] } else { PRESS_NAMES[..2] }, PRESSES.find_index({ p => p == z.press }), |i| .SetPress(PRESSES[i]))
+            }
+            rule(mut v, l, "m4")
+        },
+        .Draw => {},
+    }
+    if !(z.kind is .Draw) {
+        line(mut v, l, "fingers", .Fingers, "Fingers", "", SOLID) { mut v => choice(mut v, l, "choice", ["1", "2", "3", "4", "5"], .Some(z.fingers.saturating_sub(1)), |i| .SetFingers(i + 1)) }
+        rule(mut v, l, "m5")
+    }
+    line(mut v, l, "end", .Trash, "Delete this zone", "", SOLID) { mut v => risky(mut v, l, "delete", "Delete", "Delete ${label(z.name)}", .DeleteZone) }
+}
+
+priv fn slide_glyph(is_wide: bool, up: bool) -> Glyph { if is_wide { if up { .Right } else { .Left } } else if up { .Up } else { .Down } }
+
+/// The two keys of a slider that presses some, with the directions it really has.
+priv fn slide_keys(mut v: ui.View<Msg>, s: State, l: Look, z: bloodpad.core.Zone, of: Target) {
+    let (more, less) = if is_wide(z.rect) { ("Slide right", "Slide left") } else { ("Slide up", "Slide down") }
+    for up in [true, false] {
+        let name = if up != z.reverse { more } else { less }
+        let field: Field = .SlideKey { of: of.clone(), up }
+        // macOS takes these for the menu before the window gets them.
+        let help = if s.recording == .Some(field.clone()) { "Esc stops. Don't press cmd with q, w, h or m here: type those." } else { "" }
+        if !up { rule(mut v, l, "between") }
+        line(mut v, l, if up { "key-up" } else { "key-down" }, slide_glyph(is_wide(z.rect), up != z.reverse), name, help, VALUE) { mut v =>
+            key_field(mut v, s, l, "field", name, field.clone(), (if up { z.up.clone() } else { z.down.clone() }) ?? "")
+        }
+    }
+}
+
+priv fn side(mut v: ui.View<Msg>, s: State, l: Look, name: str, at: u64, value: f64) {
+    v.row(name, ui.Box { w: .Hug, align: .Center }) { mut v =>
+        tag(mut v, l, "name", name)
+        edit(mut v, s, l, "field", name, .Rect(at), percent(value), 62.0, .Some(Steps { less: .Nudge { field: .Rect(at), by: -0.01 }, more: .Nudge { field: .Rect(at), by: 0.01 } }))
+    }
+}
+
+priv fn slider_details(mut v: ui.View<Msg>, s: State, l: Look, z: bloodpad.core.Zone) {
+    let has_keys = z.controls is .Some(.Keys)
+    line(mut v, l, "step", .Steps, if has_keys { "Way for one press" } else { "Size of one step" }, "", VALUE) { mut v => stepper(mut v, s, l, "field", "Step", .Step, percent(z.step), 0.005, 80.0) }
+    rule(mut v, l, "s1")
+    line(mut v, l, "sensitivity", .Speed, "Sensitivity", "", VALUE) { mut v => stepper(mut v, s, l, "field", "Sensitivity", .Sensitivity, "${number(z.sensitivity, 2)} ×", 0.1, 80.0) }
+    rule(mut v, l, "s2")
+    line(mut v, l, "fine", .Slow, "Smaller steps while you move slowly", "", SOLID) { mut v => toggle(mut v, l, "switch", "Smaller steps while you move slowly", z.fine, .Flip(.Fine)) }
+    rule(mut v, l, "s3")
+    line(mut v, l, "reverse", .Turned, "Other direction", "", SOLID) { mut v => toggle(mut v, l, "switch", "Other direction", z.reverse, .Flip(.Reverse)) }
+    rule(mut v, l, "s4")
+    line(mut v, l, "ticks", .Ticks, "Feel each step", "", SOLID) { mut v => toggle(mut v, l, "switch", "Feel each step", z.ticks, .Flip(.Ticks)) }
+    rule(mut v, l, "s5")
+}

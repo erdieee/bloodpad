@@ -1,0 +1,303 @@
+/// The AppKit calls that pkg/ui does not have, and the one class this app defines: a subclass of NSApplication.
+/// Main thread only, but for `MainQueue`.
+namespace bloodpad.app
+
+/// Any Objective-C object. What is kept here lives as long as the app.
+@repr(transparent)
+@derive(Copy)
+pub struct Obj { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct Class { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct Sel { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+pub extern service Cocoa {
+    @c_symbol("bp_app_on_item")
+    fn on_item_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("bp_app_on_front")
+    fn on_front_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("bp_app_on_desk")
+    fn on_desk_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("bp_app_terminate")
+    fn terminate_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("bp_app_set_policy")
+    fn set_policy_cb() -> std.ffi.CFn<fn(Obj, Sel, i64) -> bool>
+    @c_symbol("bp_app_on_reopen")
+    fn on_reopen_cb() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>
+
+    fn new_class(parent: Class, name: std.ffi.CStr, extra: u64) -> Option<Class> = "objc_allocateClassPair"
+    fn class_named(name: std.ffi.CStr) -> Class = "objc_getClass"
+    fn register_class(class: Class) = "objc_registerClassPair"
+    fn add_action(class: Class, sel: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_policy(class: Class, sel: Sel, imp: std.ffi.CFn<fn(Obj, Sel, i64) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_event(class: Class, sel: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    /// With policy 0, OBJC_ASSOCIATION_ASSIGN, the value is only stored, so it can be a number.
+    fn set_number(o: Obj, key: Sel, value: u64, policy: u64) = "objc_setAssociatedObject"
+    fn number(o: Obj, key: Sel) -> u64 = "objc_getAssociatedObject"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+
+    @objc_class("NSAlert") fn ns_alert() -> Class
+    @objc_class("NSAppleEventManager") fn ns_events() -> Class
+    @objc_class("NSApplication") fn ns_application() -> Class
+    @objc_class("NSBundle") fn ns_bundle() -> Class
+    @objc_class("NSData") fn ns_data() -> Class
+    @objc_class("NSEvent") fn ns_event() -> Class
+    @objc_class("NSImage") fn ns_image() -> Class
+    @objc_class("NSMenu") fn ns_menu() -> Class
+    @objc_class("NSMenuItem") fn ns_menu_item() -> Class
+    @objc_class("NSNotificationCenter") fn ns_center() -> Class
+    @objc_class("NSStatusBar") fn ns_status_bar() -> Class
+    @objc_class("NSString") fn ns_string() -> Class
+    @objc_class("NSURL") fn ns_url() -> Class
+    @objc_class("NSWorkspace") fn ns_workspace() -> Class
+    @objc_class("SMAppService") fn login_service() -> Class
+
+    @objc("alloc") fn alloc(class: Class) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("stringWithUTF8String:") fn string(class: Class, text: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<str>
+    @objc("count") fn count(array: Obj) -> u64
+    @objc("objectAtIndex:") fn at(array: Obj, index: u64) -> Obj
+
+    @objc("sharedApplication") fn shared_app(class: Class) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @objc_super("setActivationPolicy:") fn super_set_policy(app: Obj, class: Class, policy: i64) -> bool
+    @objc("finishLaunching") fn finish_launching(app: Obj)
+    @objc("setApplicationIconImage:") fn set_app_icon(app: Obj, image: Obj)
+    @objc("windows") fn windows(app: Obj) -> Obj
+    @objc("isMiniaturized") fn is_small(window: Obj) -> bool
+    @objc("deminiaturize:") fn enlarge(window: Obj, sender: Option<Obj>)
+    @objc("sharedAppleEventManager") fn events(class: Class) -> Obj
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") fn handle_event(manager: Obj, target: Obj, sel: Sel, class: u32, id: u32)
+    @objc("hide:") fn hide(app: Obj, sender: Option<Obj>)
+    @objc("effectiveAppearance") fn appearance(app: Obj) -> Obj
+    @objc("name") fn name(appearance: Obj) -> Obj
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn event(class: Class, kind: u64, move at: Spot, flags: u64, time: f64, window: i64, context: u64, subtype: i16, data1: i64, data2: i64) -> Obj
+    @objc("postEvent:atStart:") fn post_event(app: Obj, event: Obj, at_start: bool)
+
+    @objc("systemStatusBar") fn status_bar(class: Class) -> Obj
+    @objc("statusItemWithLength:") fn new_status_item(bar: Obj, length: f64) -> Obj
+    @objc("removeStatusItem:") fn remove_status_item(bar: Obj, item: Obj)
+    @objc("button") fn button(status_item: Obj) -> Obj
+    @objc("dataWithBytes:length:") fn data(class: Class, bytes: std.ffi.CStr, len: u64) -> Obj
+    @objc("initWithData:") fn image(o: Obj, data: Obj) -> Option<Obj>
+    @objc("setTemplate:") fn set_template(image: Obj, on: bool)
+    @objc("setImage:") fn set_image(button: Obj, image: Obj)
+    @objc("setAppearsDisabled:") fn set_dimmed(button: Obj, on: bool)
+    @objc("setAccessibilityLabel:") fn set_label(button: Obj, label: Obj)
+    @objc("setToolTip:") fn set_tip(button: Obj, tip: Obj)
+    @objc("setMenu:") fn set_menu(status_item: Obj, menu: Obj)
+    @objc("setAutoenablesItems:") fn set_auto(menu: Obj, on: bool)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add_item(menu: Obj, title: Obj, action: Sel, key: Obj) -> Obj
+    @objc("addItem:") fn add(menu: Obj, item: Obj)
+    @objc("separatorItem") fn separator(class: Class) -> Obj
+    @objc("setTarget:") fn set_target(item: Obj, target: Obj)
+    @objc("setTag:") fn set_tag(item: Obj, tag: i64)
+    @objc("tag") fn tag(item: Obj) -> i64
+    @objc("setState:") fn set_state(item: Obj, state: i64)
+    @objc("setTitle:") fn set_title(item: Obj, title: Obj)
+    @objc("setEnabled:") fn set_enabled(item: Obj, on: bool)
+    @objc("setHidden:") fn set_hidden(item: Obj, on: bool)
+
+    @objc("setMessageText:") fn set_message(alert: Obj, text: Obj)
+    @objc("setInformativeText:") fn set_details(alert: Obj, text: Obj)
+    @objc("runModal") fn run_modal(alert: Obj) -> i64
+
+    @objc("sharedWorkspace") fn workspace(class: Class) -> Obj
+    @objc("notificationCenter") fn workspace_center(workspace: Obj) -> Obj
+    @objc("defaultCenter") fn default_center(class: Class) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(center: Obj, observer: Obj, selector: Sel, name: Obj, object: Option<Obj>)
+    @objc("frontmostApplication") fn front_app(workspace: Obj) -> Option<Obj>
+    @objc("runningApplications") fn running_apps(workspace: Obj) -> Obj
+    @objc("activationPolicy") fn policy(app: Obj) -> i64
+    @objc("bundleIdentifier") fn bundle_id(app: Obj) -> Option<Obj>
+    @objc("localizedName") fn app_name(app: Obj) -> Option<Obj>
+    @objc("bundleURL") fn bundle_url(app: Obj) -> Option<Obj>
+    @objc("path") fn path(url: Obj) -> Option<Obj>
+    @objc("openURL:") fn open_url(workspace: Obj, url: Obj) -> bool
+    @objc("selectFile:inFileViewerRootedAtPath:") fn reveal(workspace: Obj, file: Obj, root: Obj) -> bool
+    @objc("URLWithString:") fn url(class: Class, text: Obj) -> Option<Obj>
+    @objc("fileURLWithPath:") fn file_url(class: Class, path: Obj) -> Obj
+
+    @objc("mainBundle") fn main_bundle(class: Class) -> Obj
+    @objc("bundlePath") fn bundle_path(bundle: Obj) -> Obj
+    @objc("objectForInfoDictionaryKey:") fn info(bundle: Obj, key: Obj) -> Option<Obj>
+    @objc("mainAppService") fn login_item(class: Class) -> Obj
+    @objc("status") fn login_status(service: Obj) -> i64
+    @objc("registerAndReturnError:") fn login_register(service: Obj, error: u64) -> bool
+    @objc("unregisterAndReturnError:") fn login_unregister(service: Obj, error: u64) -> bool
+}
+
+/// Wakes the main thread from any other one, and ends the process when nothing else does.
+pub shareable extern service MainQueue {
+    @c_symbol("_dispatch_main_q")
+    fn queue() -> std.ffi.Ptr<u8>
+    fn send(queue: std.ffi.Ptr<u8>, app: Obj, work: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_async_f"
+    @c_symbol("bp_app_poke")
+    fn poke_cb() -> std.ffi.CFn<fn(Obj) -> ()>
+    fn exit_now(status: i32) = "_exit"
+}
+
+/// With an icon in the Dock, and without one.
+priv const REGULAR: i64 = 0
+priv const ACCESSORY: i64 = 1
+/// `kCoreEventClass` and `kAEReopenApplication`: a click on the icon in the Dock, or the app opened once more.
+priv const CORE_EVENT: u32 = 0x61657674
+priv const REOPEN_EVENT: u32 = 0x72617070
+/// NSEventTypeApplicationDefined
+priv const WAKE_EVENT: u64 = 15
+
+/// What a menu item's tag, and a bit of the app's pending ones, stand for.
+pub const TOGGLE: i64 = 1
+pub const PROBLEM: i64 = 2
+pub const RELOAD: i64 = 3
+pub const FOLDER: i64 = 4
+pub const SETTINGS: i64 = 5
+pub const VIEWER: i64 = 6
+pub const PERMISSIONS: i64 = 7
+pub const LOGIN: i64 = 8
+pub const QUIT: i64 = 9
+/// AppKit asked to end the app: log out, `quit` from AppleScript.
+pub const TERMINATE: i64 = 10
+/// Another app came to the front.
+pub const FRONT: i64 = 11
+/// The displays or the keyboard layout changed.
+pub const DESK: i64 = 12
+/// A task has news.
+pub const NEWS: i64 = 13
+pub const POPUPS: i64 = 14
+/// The icon in the Dock was clicked.
+pub const REOPEN: i64 = 15
+pub const UPDATES: i64 = 16
+
+pub fn has(bits: u64, tag: i64) -> bool { bits & (1u64 << tag.to_u64()) != 0 }
+
+/// `text` for AppKit. Nothing at all when it can't be a C string.
+priv fn ns(text: str) -> Obj needs { Cocoa, std.mem.Arena } {
+    if (try std.ffi.CStr.from_str(text)) is .Ok(c) && Cocoa.string(Cocoa.ns_string(), c) is .Some(o) { return o }
+    Cocoa.init(Cocoa.alloc(Cocoa.ns_string()))
+}
+
+priv fn text_of(o: Option<Obj>) -> str needs { Cocoa } { if o is .Some(x) { Cocoa.utf8(x) ?? "" } else { "" } }
+
+/// Sets bit `tag` in the app object, and wakes the event loop, in case the action did not come from an event.
+priv fn note(app: Obj, tag: i64) needs { Cocoa } {
+    if tag < 1 || tag > 63 { return }
+    let key = Cocoa.selector(c"bpPending")
+    Cocoa.set_number(app, key, Cocoa.number(app, key) | (1u64 << tag.to_u64()), 0)
+    let wake = Cocoa.event(Cocoa.ns_event(), WAKE_EVENT, Spot {}, 0, 0.0, 0, 0, 0, 0, 0)
+    Cocoa.post_event(app, wake, false)
+}
+
+/// The bits set since the last call.
+pub fn take_pending(app: Obj) -> u64 needs { Cocoa } {
+    let key = Cocoa.selector(c"bpPending")
+    let bits = Cocoa.number(app, key)
+    if bits != 0 { Cocoa.set_number(app, key, 0, 0) }
+    bits
+}
+
+@c_fn("bp_app_on_item")
+pub fn on_item(this: Obj, _cmd: Sel, sender: Option<Obj>) { provide { Cocoa } { if sender is .Some(item) { note(this, Cocoa.tag(item)) } } }
+
+@c_fn("bp_app_on_front")
+pub fn on_front(this: Obj, _cmd: Sel, _note: Option<Obj>) { provide { Cocoa } { note(this, FRONT) } }
+
+@c_fn("bp_app_on_desk")
+pub fn on_desk(this: Obj, _cmd: Sel, _note: Option<Obj>) { provide { Cocoa } { note(this, DESK) } }
+
+/// Instead of NSApplication's own, which would end in `exit()` and skip the release of the pointer and everything else.
+@c_fn("bp_app_terminate")
+pub fn on_terminate(this: Obj, _cmd: Sel, _sender: Option<Obj>) { provide { Cocoa } { note(this, TERMINATE) } }
+
+/// pkg/ui asks for a Dock icon when it opens its first window, which may be the overlay. Only `show_in_dock` decides.
+@c_fn("bp_app_set_policy")
+pub fn on_set_policy(this: Obj, _cmd: Sel, _policy: i64) -> bool {
+    provide { Cocoa } { Cocoa.super_set_policy(this, Cocoa.class_named(c"BPApp"), if Cocoa.number(this, Cocoa.selector(c"bpDock")) == 1 { REGULAR } else { ACCESSORY }) }
+}
+
+/// Instead of AppKit's own answer to a click in the Dock: that one would also bring back a window that lies in the Dock.
+@c_fn("bp_app_on_reopen")
+pub fn on_reopen(this: Obj, _cmd: Sel, _event: Obj, _reply: Obj) {
+    provide { Cocoa } {
+        let all = Cocoa.windows(this)
+        for i in 0..Cocoa.count(all) { if Cocoa.is_small(Cocoa.at(all, i)) { Cocoa.enlarge(Cocoa.at(all, i), .None) } }
+        note(this, REOPEN)
+    }
+}
+
+/// Puts the icon into the Dock and into Cmd+Tab, or takes it away. Never makes this app the active one.
+pub fn show_in_dock(app: Obj, on: bool) needs { Cocoa, std.mem.Arena } {
+    Cocoa.set_number(app, Cocoa.selector(c"bpDock"), if on { 1 } else { 0 }, 0)
+    let _ = Cocoa.set_policy(app, if on { REGULAR } else { ACCESSORY })
+    // A program without a bundle has no icon of its own.
+    if on && !in_bundle() && picture(ICON_APP, false) is .Some(image) {
+        Cocoa.set_app_icon(app, image)
+        Cocoa.release(image)
+    }
+}
+
+/// Has the app told when its icon in the Dock is clicked. AppKit may take this back when it starts up, which pkg/ui makes it do again with its first window.
+pub fn observe_dock(app: Obj) needs { Cocoa } { Cocoa.handle_event(Cocoa.events(Cocoa.ns_events()), app, Cocoa.selector(c"onReopen:reply:"), CORE_EVENT, REOPEN_EVENT) }
+
+/// Runs on the main thread, also while a menu is open.
+@c_fn("bp_app_poke")
+pub fn on_poke(app: Obj) { provide { Cocoa } { note(app, NEWS) } }
+
+/// From any thread: the main loop looks for news soon.
+pub fn poke(app: Obj) needs { MainQueue } { MainQueue.send(MainQueue.queue(), app, MainQueue.poke_cb()) }
+
+/// Registers BPApp, and makes it NSApp. Has to come before anything else that touches NSApplication.
+pub fn start_app() -> Option<Obj> needs { Cocoa } {
+    let .Some(class) = Cocoa.new_class(Cocoa.ns_application(), c"BPApp", 0) else { return .None }
+    let ok = Cocoa.add_action(class, Cocoa.selector(c"onItem:"), Cocoa.on_item_cb(), c"v@:@")
+        && Cocoa.add_action(class, Cocoa.selector(c"onFront:"), Cocoa.on_front_cb(), c"v@:@")
+        && Cocoa.add_action(class, Cocoa.selector(c"onDesk:"), Cocoa.on_desk_cb(), c"v@:@")
+        && Cocoa.add_action(class, Cocoa.selector(c"terminate:"), Cocoa.terminate_cb(), c"v@:@")
+        && Cocoa.add_event(class, Cocoa.selector(c"onReopen:reply:"), Cocoa.on_reopen_cb(), c"v@:@@")
+        && Cocoa.add_policy(class, Cocoa.selector(c"setActivationPolicy:"), Cocoa.set_policy_cb(), c"B@:q")
+    Cocoa.register_class(class)
+    if !ok { return .None }
+    let app = Cocoa.shared_app(class)
+    let _ = Cocoa.set_policy(app, ACCESSORY)
+    Cocoa.finish_launching(app)
+    .Some(app)
+}
+
+/// Has the app told when another app comes to the front, and when the displays or the keyboard layout change.
+pub fn observe_mac(app: Obj) needs { Cocoa, std.mem.Arena } {
+    Cocoa.observe(Cocoa.workspace_center(Cocoa.workspace(Cocoa.ns_workspace())), app, Cocoa.selector(c"onFront:"), ns("NSWorkspaceDidActivateApplicationNotification"), .None)
+    let center = Cocoa.default_center(Cocoa.ns_center())
+    for name in ["NSApplicationDidChangeScreenParametersNotification", "NSTextInputContextKeyboardSelectionDidChangeNotification"] {
+        Cocoa.observe(center, app, Cocoa.selector(c"onDesk:"), ns(name), .None)
+    }
+}
+
+pub fn is_dark(app: Obj) -> bool needs { Cocoa } { text_of(.Some(Cocoa.name(Cocoa.appearance(app)))).contains("Dark") }
+
+/// Shows a message and waits for its button.
+pub fn alert(title: str, details: str) needs { Cocoa, std.mem.Arena } {
+    let a = Cocoa.init(Cocoa.alloc(Cocoa.ns_alert()))
+    Cocoa.set_message(a, ns(title))
+    Cocoa.set_details(a, ns(details))
+    let _ = Cocoa.run_modal(a)
+}
+
+/// From the app bundle; a bare program has none.
+pub fn version() -> str needs { Cocoa, std.mem.Arena } {
+    let v = text_of(Cocoa.info(Cocoa.main_bundle(Cocoa.ns_bundle()), ns("CFBundleShortVersionString")))
+    if v.is_empty() { "without a bundle" } else { v }
+}

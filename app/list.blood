@@ -1,0 +1,448 @@
+/// The one list of the settings window: what is in it, how one moves through it, and where it floats. It is drawn above the page, so nothing
+/// below it moves or gets a click.
+namespace bloodpad.app
+
+/// What a list is for. Only one is open at a time.
+@derive(Eq, std.Show)
+pub enum ListKind {
+    /// The pads, the zones of one, and what can be added to them.
+    AddPad,
+    Zone,
+    AddZone,
+    ZoneKind,
+    Spot,
+    /// The keys that open the pad.
+    HoldKeys,
+    /// What a slider changes: `of` is `Zone` or `AppZone`.
+    Control { of: Target },
+    /// What an app does with a zone.
+    Mode { zone: str },
+    AddStep,
+    /// The keys for the next ready-made pad.
+    Hold,
+    Layer,
+    MoreShapes,
+    /// An app that has zones of its own already.
+    App,
+    Macro,
+    /// What kind of action, and which media key, window place or macro.
+    Kind { of: Target },
+    Pick { of: Target },
+    /// Has a field, too: where an action puts the window.
+    WindowPlace { of: Target },
+    /// These three have a field, and hold the apps on this Mac: the one that an action opens, one that gets zones of its own, and the one that
+    /// a step of a macro waits for.
+    OpenApp { of: Target },
+    AddApp,
+    StepApp { at: u64 },
+}
+
+pub fn ListKind.is_of_apps(k: ListKind) -> bool { k is .OpenApp(_) | .AddApp | .StepApp(_) }
+
+/// Whether one types into it, to see only what fits.
+pub fn ListKind.has_field(k: ListKind) -> bool { k.is_of_apps() || k is .WindowPlace(_) }
+
+/// Where the field of a list is, in a window of this size.
+@derive(Copy, Eq, std.Show)
+pub struct Anchor { priv x: f32, priv y: f32, priv w: f32, priv h: f32, priv window_w: f32, priv window_h: f32 }
+
+pub fn Anchor.new(field: ui.Rect, window: ui.Size) -> Anchor { Anchor { x: field.x, y: field.y, w: field.w, h: field.h, window_w: window.w, window_h: window.h } }
+
+pub fn Anchor.field(a: Anchor) -> ui.Rect { ui.Rect { x: a.x, y: a.y, w: a.w, h: a.h } }
+
+pub fn Anchor.window(a: Anchor) -> ui.Size { ui.Size { w: a.window_w, h: a.window_h } }
+
+@derive(Eq)
+pub struct OpenList {
+    pub of: ListKind,
+    /// `None` when it was opened by VoiceOver, which doesn't tell. Then the list is in the middle.
+    pub at: Option<Anchor> = .None,
+    pub from: ui.Id = ui.NO_KEY,
+    /// The entry that Return takes.
+    pub mark: Option<u64> = .None,
+    /// How far it is scrolled, in points.
+    pub way: f32 = 0.0,
+    /// What is in its field.
+    pub typed: str = "",
+    /// The letters typed quickly after each other in a list without a field, and when the last one came.
+    priv letters: str = "",
+    priv lettered_at: u64 = 0,
+}
+
+/// One line of a list. `app` is the path of the app whose picture it has, "" for the plain one. A head is only a title for what follows.
+@derive(Eq)
+pub struct Entry { pub label: str, pub detail: str = "", pub app: Option<str> = .None, pub sign: Option<Glyph> = .None, pub is_on: bool = false, pub is_head: bool = false, pub does: Msg }
+
+/// More makes no sense in a field for a name.
+priv const LONGEST_TYPED: u64 = 100
+priv const LETTERS_NS: u64 = 1_000_000_000
+
+/// Everything that a list offers. `typed` counts only for a list with a field.
+pub fn State.entries(s: State, of: ListKind, typed: str = "") -> Vec<Entry> {
+    match of {
+        .Spot => lines(SPOT_NAMES, if s.this_zone() is .Some(z) { SPOTS.find_index({ r => r == z.rect }) } else { .None }, |i| .Place(i)),
+        .Hold => {
+            let free = s.free_holds()
+            let names = [hold_text(k) for k in free]
+            lines(names.view_of(), if s.next_hold() is .Some(now) { free.find_index({ k => is_same_hold(k, now) }) } else { .None }, |i| .PickHold(i))
+        },
+        .AddPad => [
+            Entry { label: "Ready-made pads…", sign: .Some(.Apps), does: .ShowReady },
+            Entry { label: "Empty pad", sign: .Some(.Plus), does: .AddLayer },
+        ],
+        .Zone => {
+            let .Some(layer) = s.this_layer() else { return [] }
+            let out: Vec<Entry> = []
+            for i in 0..layer.zones.len() {
+                let z = layer.zones[i].clone()
+                let what = zone_line_words(s, z)
+                out.push(Entry { label: label(z.name), detail: if std.text.lower(what) == std.text.lower(label(z.name)) { "" } else { what }, sign: .Some(zone_glyph(z)), is_on: s.zone == .Some(i), does: .PickZone(i) })
+            }
+            out
+        },
+        .AddZone => [
+            Entry { label: "Slider", detail: "Slide to change something", sign: .Some(.Slider), does: .AddZone(.Slider) },
+            Entry { label: "Button", detail: "Tap to do something", sign: .Some(.Tap), does: .AddZone(.Button) },
+            Entry { label: "Drawing", detail: "Draw shapes", sign: .Some(.Shapes), does: .AddZone(.Draw) },
+        ],
+        .ZoneKind => lines(KIND_NAMES, if s.this_zone() is .Some(z) { KINDS.find_index({ k => k == z.kind }) } else { .None }, |i| .SetKind(KINDS[i])),
+        .HoldKeys => s.hold_entries(),
+        .Control(target) => {
+            let now = s.control_of(target)
+            let out: Vec<Entry> = []
+            for c in CONTROLS {
+                let does: Msg = if target is .AppZone(zone) { .AppControl { zone: zone.clone(), control: c } } else { .SetControl(c) }
+                out.push(Entry { label: if c is .Keys { "Press keys" } else { control_name(c) }, sign: .Some(control_glyph(c)), is_on: now == .Some(c), does })
+            }
+            out
+        },
+        .Mode(zone) => {
+            let .Some(layer) = s.this_layer() else { return [] }
+            let .Some(at) = layer.zones.find_index({ z => z.name == zone }) else { return [] }
+            let mode = s.app_mode(zone)
+            let out = [Entry { label: MODE_NAMES[0].clone(), detail: zone_line_words(s, layer.zones[at]), is_on: mode == 0, does: .AppMode { zone: zone.clone(), mode: 0 } }]
+            // A drawing zone has nothing of its own to change.
+            if !(layer.zones[at].kind is .Draw) { out.push(Entry { label: MODE_NAMES[1].clone(), is_on: mode == 1, does: .AppMode { zone: zone.clone(), mode: 1 } }) }
+            out.push(Entry { label: MODE_NAMES[2].clone(), is_on: mode == 2, does: .AppMode { zone: zone.clone(), mode: 2 } })
+            out
+        },
+        .AddStep => [
+            Entry { label: "Do something", sign: .Some(.Tap), does: .AddStep(0) },
+            Entry { label: "Wait", sign: .Some(.Clock), does: .AddStep(1) },
+            Entry { label: "Do something only in one app", sign: .Some(.Apps), does: .AddStep(2) },
+        ],
+        .Layer => {
+            let names = ["${pretty(x.name)}  ·  ${hold_text(x.hold)}" for x in s.shown().layers]
+            lines(names.view_of(), .Some(s.layer), |i| .PickLayer(i))
+        },
+        .MoreShapes => {
+            let names = [pretty(n) for n in s.free_shapes()]
+            lines(names.view_of(), .None, |i| .AddShape(i))
+        },
+        .App => {
+            let out: Vec<Entry> = []
+            for i in 0..s.shown().apps.len() {
+                let a = s.shown().apps[i].clone()
+                out.push(Entry { label: a.name, app: .Some(s.app_path(a.bundle_id)), is_on: i == s.app, does: .PickApp(i) })
+            }
+            out
+        },
+        .Macro => {
+            let names = [pretty(m.name) for m in s.shown().macros]
+            lines(names.view_of(), .Some(s.r#macro), |i| .PickMacro(i))
+        },
+        .Kind(target) => {
+            let now = s.action_of(target)
+            let all = lines(ACTION_NAMES, if now is .Some(a) { action_kind(a) } else { .None }, |i| .ActionKind { of: target.clone(), kind: i })
+            // A single tap always does something.
+            if !(target is .Double | .Long) { return all }
+            let out = [Entry { label: NOTHING, is_on: now is .None, does: if now is .None { .CloseList } else { .RemoveTap(target.clone()) } }]
+            for e in all { out.push(e.clone()) }
+            out
+        },
+        .Pick(target) => {
+            match s.action_of(target) {
+                .Some(.Media(k)) => lines(MEDIA_NAMES, MEDIA.find_index({ x => x == k }), |i| .ActionPick { of: target.clone(), at: i }),
+                .Some(.Macro(m)) => {
+                    let names = [pretty(x.name) for x in s.shown().macros]
+                    lines(names.view_of(), s.shown().macros.find_index({ x => x.name == m }), |i| .ActionPick { of: target.clone(), at: i })
+                },
+                _ => [],
+            }
+        },
+        .WindowPlace(target) => s.place_entries(target, typed),
+        .OpenApp(_) | .AddApp | .StepApp(_) => s.app_entries(of, typed),
+    }
+}
+
+priv fn lines(names: [str], at: Option<u64>, does: |u64| -> Msg) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..names.len() { out.push(Entry { label: names[i].clone(), is_on: at == .Some(i), does: does(i) }) }
+    out
+}
+
+pub const NOTHING: str = "Nothing"
+pub const MODE_NAMES: [str; 3] = ["As everywhere", "Different", "Off"]
+
+/// One key instead of the ones there are, and below that, others to hold together with them.
+priv fn State.hold_entries(s: State) -> Vec<Entry> {
+    let .Some(layer) = s.this_layer() else { return [] }
+    let hold = layer.hold.clone()
+    let out: Vec<Entry> = []
+    for m in bloodpad.core.MODIFIERS {
+        let keys: Vec<bloodpad.core.Modifier> = [m]
+        let taken = s.shown().layers.find_index({ x => x.name != layer.name && is_same_hold(x.hold, keys) })
+        out.push(Entry {
+            label: key_name(m), detail: if taken is .Some(at) { "Opens ${pretty(s.shown().layers[at].name)}" } else { "" }, is_on: is_same_hold(hold, keys), does: .SetHold(keys.clone()),
+        })
+    }
+    out.push(Entry { label: "Only together with", is_head: true, does: .CloseList })
+    for m in bloodpad.core.MODIFIERS {
+        if hold.len() == 1 && hold.contains(m) { continue }
+        out.push(Entry { label: "+ ${key_name(m)}", is_on: hold.contains(m), does: .HoldKey(m) })
+    }
+    out
+}
+
+/// What a slider changes now, or what the chosen app makes of it.
+pub fn State.control_of(s: State, of: Target) -> Option<bloodpad.core.Control> {
+    if of is .AppZone(zone) {
+        let layer = s.this_layer()?
+        let at = layer.zones.find_index({ z => z.name == zone })?
+        return if s.app_zone(zone).controls is .Some(c) { .Some(c) } else { layer.zones[at].controls }
+    }
+    s.this_zone()?.controls
+}
+
+/// The path that belongs to a name or a bundle id, or "".
+pub fn State.app_path(s: State, called: str) -> str { if s.app_file(called) is .Some(a) { a.path.clone() } else { "" } }
+
+/// The app that is chosen already in a list of apps, as the layout has it.
+fn State.app_in(s: State, of: ListKind) -> str {
+    match of {
+        .OpenApp(target) => if s.action_of(target) is .Some(.OpenApp(v)) { v.clone() } else { "" },
+        .StepApp(at) => if s.this_macro() is .Some(m) && m.steps.get_view(at) is .Some(.IfApp { app, .. }) { app.clone() } else { "" },
+        _ => "",
+    }
+}
+
+/// The apps whose name fits what is typed: the best fits first, then the ones that are open. At the end what was typed itself, if it may be an app that
+/// isn't here.
+priv fn State.app_entries(s: State, of: ListKind, typed: str) -> Vec<Entry> {
+    let want = std.text.lower(typed.trim())
+    let all = s.apps.clone()
+    for r in s.running { if !all.any({ a => a.path == r.path || a.bundle_id == r.bundle_id }) { all.push(r.file()) } }
+    let now = s.app_file(s.app_in(of))
+    let shared = shared_names(all)
+    let found: Vec<(str, Entry)> = []
+    let has_same = false
+    for a in all {
+        let low = std.text.lower(a.name)
+        let rank: u64 = if low.starts_with(want) || std.text.lower(a.bundle_id) == want { 0 } else if low.contains(" $want") { 1 } else if low.contains(want) { 2 } else { continue }
+        let is_shared = shared.contains(low)
+        let .Some(does) = pick_app(of, a, is_shared) else { continue }
+        let is_open = s.running.any({ r => r.bundle_id == a.bundle_id || r.path == a.path })
+        if low == want { has_same = true }
+        let detail: str = if is_shared { short_folder(a.path) } else if is_open { "Open now" } else { "" }
+        found.push(("$rank${if is_open { "0" } else { "1" }}$low\t${a.path}", Entry { label: a.name.clone(), detail, app: .Some(a.path.clone()), is_on: now is .Some(x) && x == a, does }))
+    }
+    found.sort_by({ (a: (str, Entry), b: (str, Entry)) -> std.Ordering => a.0.cmp(b.0) })
+    let out = [e.1.clone() for e in found]
+    if !want.is_empty() && !has_same && pick_text(of, typed.trim()) is .Some(does) {
+        out.push(Entry { label: "Use “${typed.trim()}”", app: .Some(""), does })
+    }
+    out
+}
+
+/// The names that more than one of them has, in small letters.
+priv fn shared_names(all: Vec<AppFile>) -> Vec<str> {
+    let names = [std.text.lower(a.name) for a in all]
+    names.sort()
+    [names[i].clone() for i in 1..names.len() if names[i] == names[i - 1]]
+}
+
+/// What choosing this app does. `None` when a layout has no way to name it there.
+priv fn pick_app(of: ListKind, a: AppFile, is_shared: bool) -> Option<Msg> {
+    if of is .OpenApp(target) {
+        let name = a.open_name(is_shared)
+        return if name.is_empty() { .None } else { .Some(.PickOpenApp { of: target.clone(), app: name }) }
+    }
+    if a.bundle_id.is_empty() { return .None }
+    if of is .StepApp(at) { .Some(.StepAppPick { at, bundle_id: a.bundle_id.clone() }) } else { .Some(.AddApp { name: a.name.clone(), bundle_id: a.bundle_id.clone() }) }
+}
+
+/// The same for an app that isn't here. Only opening one works with a name; the others need its bundle id.
+priv fn pick_text(of: ListKind, text: str) -> Option<Msg> {
+    if of is .OpenApp(target) { return .Some(.PickOpenApp { of: target.clone(), app: text.clone() }) }
+    if !bloodpad.actions.may_be_bundle_id(text) { return .None }
+    if of is .StepApp(at) { return .Some(.StepAppPick { at, bundle_id: text.clone() }) }
+    let name = text.clone()
+    for part in text.split(".") { if !part.is_empty() { name = part.clone() } }
+    .Some(.AddApp { name, bundle_id: text.clone() })
+}
+
+/// The folder of an app, to tell two with the same name apart.
+priv fn short_folder(path: str) -> str {
+    let parent = try std.path.parent(path)
+    let .Ok(folder) = move parent else { return "" }
+    if !folder.starts_with("/Users/") { return folder }
+    let rest = folder["/Users/".len()..]
+    if first_of(rest, "/") is .Some(at) { "~${rest[at..]}" } else { folder }
+}
+
+fn State.open_list(mut s: State, of: ListKind, at: Option<Anchor>, from: ui.Id) {
+    if of.is_of_apps() { s.errands.push(.FindApps) }
+    let o = OpenList { of: of.clone(), at, from }
+    o.mark = s.entries(of).find_index({ e => e.is_on })
+    o.show_mark(s.entries(of).len())
+    s.list = .Some(move o)
+}
+
+/// What Return does in the open list.
+fn State.marked(s: State) -> Option<Msg> {
+    let .Some(o) = s.list else { return .None }
+    let all = s.entries(o.of, o.typed)
+    if o.mark is .Some(i) && i < all.len() { .Some(all[i].does.clone()) } else { .None }
+}
+
+/// The app that is marked in the open list, so that it can be marked again when the list changes.
+fn State.marked_app(s: State) -> Option<(str, str)> {
+    let .Some(o) = s.list else { return .None }
+    let all = s.entries(o.of, o.typed)
+    if o.mark is .Some(i) && i < all.len() && all[i].app is .Some(path) { .Some((path.clone(), all[i].label.clone())) } else { .None }
+}
+
+/// Marks the app with this path and name, if it is in the open list: what is typed, and an app somewhere else, have no path. Else the first one when something is typed, and the chosen one when not.
+fn State.mark_app(mut s: State, marked: Option<(str, str)>) {
+    let taken = std.mem.replace(mut s.list, .None)
+    let .Some(o) = move taken else { return }
+    if o.of.is_of_apps() {
+        let all = s.entries(o.of, o.typed)
+        o.mark = if marked is .Some(m) { all.find_index({ e => e.app == .Some(m.0.clone()) && (!m.0.is_empty() || e.label == m.1) }) } else { .None }
+        if o.mark is .Some(_) { o.scroll_to(o.way, all.len()) } else {
+            o.mark = if o.typed.trim().is_empty() { all.find_index({ e => e.is_on }) } else if all.is_empty() { .None } else { .Some(0) }
+            o.show_mark(all.len())
+        }
+    }
+    s.list = .Some(move o)
+}
+
+/// Everything that only moves within the open list.
+fn State.move_in_list(mut s: State, msg: Msg) {
+    let taken = std.mem.replace(mut s.list, .None)
+    let .Some(o) = move taken else { return }
+    let all = s.entries(o.of, o.typed)
+    match msg {
+        .Mark(i) => if i < all.len() && !all[i].is_head { o.mark = .Some(i) },
+        .MarkBy(rows) => if all.len() > 0 {
+            let last = all.len().to_i64() - 1
+            let from: i64 = if o.mark is .Some(i) { i.to_i64() } else if rows > 0 { -1 } else { last + 1 }
+            let to = std.num.clamp(from.saturating_add(rows), 0, last)
+            // Never a title: rather the next one, or at the start the one below it.
+            if all[to.to_u64()].is_head { to = if (rows < 0 && to > 0) || to == last { to - 1 } else { to + 1 } }
+            if to >= 0 && to <= last {
+                o.mark = .Some(to.to_u64())
+                o.show_mark(all.len())
+                // The title of the first ones shows with them.
+                if to == 1 && all[0].is_head { o.way = 0.0 }
+            }
+        },
+        .ScrollBy(points) => if points.is_finite() { o.scroll_to(o.way + points, all.len()) },
+        .Letters { text, at_ns } => {
+            let is_new = at_ns > o.lettered_at.saturating_add(LETTERS_NS)
+            o.lettered_at = at_ns
+            let low = std.text.lower(text)
+            o.letters = if is_new { low.clone() } else { "${o.letters}$low" }
+            let found = first_with(all, o.letters)
+            if found is .None {
+                // Not a longer word, then: the start of another one.
+                o.letters = low
+                found = first_with(all, o.letters)
+            }
+            if found is .Some(i) {
+                o.mark = .Some(i)
+                o.show_mark(all.len())
+            }
+        },
+        .Filter(text) => {
+            o.typed = first_chars(text, LONGEST_TYPED)
+            let fits = s.entries(o.of, o.typed)
+            o.mark = if o.typed.trim().is_empty() { fits.find_index({ e => e.is_on }) } else { fits.find_index({ e => !e.is_head }) }
+            o.way = 0.0
+            o.show_mark(fits.len())
+        },
+        _ => {},
+    }
+    s.list = .Some(move o)
+}
+
+priv fn first_with(all: Vec<Entry>, letters: str) -> Option<u64> { if letters.is_empty() { .None } else { all.find_index({ e => !e.is_head && std.text.lower(e.label).starts_with(letters) }) } }
+
+priv fn first_chars(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == most { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// How high an entry is, how many show at once (half a one says that there are more), and what is around them.
+priv const ROW_H: f32 = 28.0
+priv const ROWS_SHOWN: f32 = 9.5
+/// The places for windows are many, in small groups.
+priv const PLACES_SHOWN: f32 = 15.5
+priv const LIST_PAD: f32 = 5.0
+priv const FIELD_ROOM: f32 = CONTROL_H + 5.0
+/// How near the list gets to the edge of the window, and to its field.
+priv const LIST_MARGIN: f32 = 8.0
+priv const LIST_GAP: f32 = 4.0
+/// Where the window's size isn't known.
+priv const USUAL_WINDOW: ui.Size = ui.Size { w: SETTINGS_W, h: SETTINGS_H }
+
+/// The height of a list with `count` entries, with everything around them.
+priv fn list_height(of: ListKind, count: u64) -> f32 {
+    let rows = if of.is_of_apps() { ROWS_SHOWN } else if of.has_field() { PLACES_SHOWN } else { std.num.min(std.num.max(count, 1).to_f32(), ROWS_SHOWN) }
+    rows * ROW_H + 2.0 * LIST_PAD + (if of.has_field() { FIELD_ROOM } else { 0.0 })
+}
+
+/// Below the field, or above it when there is no room, or where there is more of it. Always inside the window. A list with a field of its own lies
+/// on the field it came from.
+pub fn place_list(at: Option<Anchor>, window: ui.Size, want: ui.Size, has_field: bool) -> ui.Rect {
+    let w = std.num.min(want.w, std.num.max(window.w - 2.0 * LIST_MARGIN, 0.0))
+    let most = std.num.max(window.h - 2.0 * LIST_MARGIN, 0.0)
+    let h = std.num.min(want.h, most)
+    let right = std.num.max(window.w - LIST_MARGIN - w, LIST_MARGIN)
+    let bottom = std.num.max(window.h - LIST_MARGIN - h, LIST_MARGIN)
+    let .Some(from) = at else { return ui.Rect { x: (window.w - w) / 2.0, y: (window.h - h) / 2.0, w, h } }
+    let field = from.field()
+    if has_field { return ui.Rect { x: std.num.clamp(field.x - LIST_PAD, LIST_MARGIN, right), y: std.num.clamp(field.y - LIST_PAD, LIST_MARGIN, bottom), w, h } }
+    let x = std.num.clamp(field.x, LIST_MARGIN, right)
+    let under = field.y + field.h + LIST_GAP
+    let below = std.num.clamp(window.h - LIST_MARGIN - under, 0.0, most)
+    let above = std.num.clamp(field.y - LIST_GAP - LIST_MARGIN, 0.0, most)
+    if h <= below || below >= above { return ui.Rect { x, y: std.num.clamp(under, LIST_MARGIN, std.num.max(window.h - LIST_MARGIN - std.num.min(h, below), LIST_MARGIN)), w, h: std.num.min(h, below) } }
+    let fits = std.num.min(h, above)
+    ui.Rect { x, y: std.num.min(field.y - LIST_GAP, window.h - LIST_MARGIN) - fits, w, h: fits }
+}
+
+/// The room that the entries have.
+priv fn OpenList.rows_height(o: OpenList, count: u64) -> f32 {
+    let window = if o.at is .Some(a) { a.window() } else { USUAL_WINDOW }
+    let h = place_list(o.at, window, ui.Size { w: 100.0, h: list_height(o.of, count) }, o.of.has_field()).h
+    std.num.max(h - 2.0 * LIST_PAD - (if o.of.has_field() { FIELD_ROOM } else { 0.0 }), 0.0)
+}
+
+fn OpenList.scroll_to(mut o: OpenList, way: f32, count: u64) {
+    o.way = std.num.clamp(way, 0.0, std.num.max(count.to_f32() * ROW_H - o.rows_height(count), 0.0))
+}
+
+/// Scrolls just as far as the marked entry needs.
+fn OpenList.show_mark(mut o: OpenList, count: u64) {
+    let .Some(i) = o.mark else { return }
+    let top = i.to_f32() * ROW_H
+    let room = o.rows_height(count)
+    o.scroll_to(if top < o.way { top } else if top + ROW_H > o.way + room { top + ROW_H - room } else { o.way }, count)
+}

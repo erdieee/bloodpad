@@ -1,0 +1,403 @@
+/// Everything that runs beside the windows: files, engine, actions. Each has tasks of its own, and none of them ever
+/// waits for a window. In the other direction there are only bounded channels and short locks.
+namespace bloodpad.app
+
+/// What the tasks tell the main thread.
+pub enum News {
+    File(bloodpad.config.Event),
+    Done(bloodpad.actions.Outcome),
+    Health(Health),
+    /// Clicks are not blocked although the user wants it.
+    NotBlocking(str),
+    /// The apps on this Mac.
+    Apps(Vec<AppFile>),
+}
+
+/// What the engine shall work with. The main thread writes it, the engine's task reads it when it starts.
+priv struct Wanted {
+    layout: bloodpad.core.Layout,
+    settings: bloodpad.config.Settings,
+    learned: Vec<bloodpad.core.LearnedShape>,
+    front_app: str = "",
+    is_on: bool = true,
+}
+
+/// Has to be closed with `Works.close` after `Works.run` has returned.
+pub struct Works {
+    pub runner: bloodpad.actions.Runner,
+    pub live: Shared<bloodpad.config.Live>,
+    /// The app in front, for config.blood.
+    pub front_app: Shared<Mutex<str>>,
+    /// What a function of config.blood wants done goes here, as what a zone wants done.
+    pub orders: std.sync.Channel<bloodpad.session.Order>,
+    /// The other end of each new session.
+    pub remotes: std.sync.Channel<bloodpad.session.Remote>,
+    pub news: std.sync.Channel<News>,
+    /// How the last button was pressed: a place in `TAP_KINDS`. The session's picture doesn't have it.
+    priv last_tap: Shared<Atomic<u64>>,
+    priv wanted: Mutex<Wanted>,
+    /// Ringing one wakes the task that waits for it: the main thread's, the engine's, and the one that ends the process.
+    priv main_bell: std.sync.Channel<u8>,
+    priv engine_bell: std.sync.Channel<u8>,
+    priv quit_bell: std.sync.Channel<u8>,
+    /// Somebody wants to know which apps there are.
+    priv apps_bell: std.sync.Channel<u8>,
+    priv home: str,
+    priv stopping: Atomic<bool>,
+    /// The engine shall start again.
+    priv again: Atomic<bool>,
+    /// Nothing is done with what comes from the trackpad.
+    priv learning: Atomic<bool>,
+    /// Off, or the panic shortcut was used: nothing is done until `Works.resume`.
+    priv halted: Atomic<bool>,
+    /// The panic shortcut was used, and the main thread doesn't know yet.
+    priv panicked: Atomic<bool>,
+    /// How long to wait after a failure before the engine starts again.
+    pub retry_ns: u64,
+    /// The main thread ended, and so did everything else.
+    priv all_gone: std.sync.WaitFlag,
+}
+
+priv const TAP_KINDS: [bloodpad.core.TapKind; 3] = [.Single, .Double, .Long]
+priv const MOST_NEWS: u64 = 64
+priv const SECOND: u64 = 1_000_000_000
+/// How long quitting may take. Then the process ends as it is; macOS frees the pointer by itself.
+pub const MOST_QUIT_NS: u64 = 4_500_000_000
+
+pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.Surroundings) -> Works {
+    Works {
+        runner: bloodpad.actions.Runner.new(bloodpad.actions.Options { scripts: s.settings.scripts }, home),
+        home: home.clone(),
+        live: Shared.new(bloodpad.config.Live.new(s.folder.clone(), cache, move around)),
+        front_app: Shared.new_mutex(""),
+        orders: bloodpad.session.order_queue(),
+        remotes: std.sync.Channel.new<bloodpad.session.Remote>(4),
+        news: std.sync.Channel.new<News>(MOST_NEWS),
+        last_tap: Shared.new(Atomic.new<u64>(0)),
+        wanted: Mutex.new(Wanted { layout: s.in_force.clone(), settings: s.settings.clone(), learned: s.learned.clone() }),
+        main_bell: std.sync.Channel.new<u8>(1),
+        engine_bell: std.sync.Channel.new<u8>(1),
+        quit_bell: std.sync.Channel.new<u8>(1),
+        apps_bell: std.sync.Channel.new<u8>(1),
+        stopping: Atomic.new<bool>(false),
+        again: Atomic.new<bool>(false),
+        learning: Atomic.new<bool>(false),
+        halted: Atomic.new<bool>(false),
+        panicked: Atomic.new<bool>(false),
+        retry_ns: 5 * SECOND,
+        all_gone: std.sync.WaitFlag.new(),
+    }
+}
+
+pub fn Works.close(move w: Works) {
+    let Works { runner, live, front_app, orders, remotes, news, last_tap, wanted, main_bell, engine_bell, quit_bell, apps_bell, home: _, stopping: _, again: _, learning: _, halted: _, panicked: _, retry_ns: _, all_gone } = move w
+    bloodpad.actions.Runner.close(move runner)
+    release_live(move live)
+    Shared.release_mutex(move front_app)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.close_drain(move remotes) { move r => bloodpad.session.Remote.close(move r) }
+    std.sync.Channel.release(move news)
+    Shared.release(move last_tap)
+    let _ = Mutex.into_inner(move wanted)
+    std.sync.Channel.release(move main_bell)
+    std.sync.Channel.release(move engine_bell)
+    std.sync.Channel.release(move quit_bell)
+    std.sync.Channel.release(move apps_bell)
+    std.sync.WaitFlag.close(move all_gone)
+}
+
+priv fn release_live(move live: Shared<bloodpad.config.Live>) { live.release_with { move l => bloodpad.config.Live.close(move l) } }
+
+priv fn release_text(move text: Shared<Mutex<str>>) { Shared.release_mutex(move text) }
+
+priv fn release_orders(move orders: std.sync.Sink<bloodpad.session.Order>) { std.sync.Sink.release(move orders) }
+
+/// A full bell rings already.
+priv fn ring(bell: std.sync.Channel<u8>) { let _ = bell.try_send(1) }
+
+pub fn Works.is_stopping(w: Works) -> bool { w.stopping.load(.SeqCst) }
+
+/// Tells the main thread. News that nobody took for a long time gets lost.
+pub fn Works.tell(w: Works, move news: News) {
+    let _ = w.news.try_send(move news)
+    ring(w.main_bell)
+}
+
+/// Ends what runs, drops what waits, and does nothing more until `Works.resume`. Waits for nothing.
+pub fn Works.halt(w: Works) {
+    w.halted.store(true, .SeqCst)
+    w.runner.cancel_all()
+}
+
+pub fn Works.resume(w: Works) { w.halted.store(false, .SeqCst) }
+
+/// The panic shortcut was used. Called by the engine's task, because an open menu holds up the main thread.
+pub fn Works.panic(w: Works) {
+    w.halt()
+    w.panicked.store(true, .SeqCst)
+    ring(w.main_bell)
+}
+
+/// Whether there was a panic since the last look. Main thread only.
+pub fn Works.take_panic(w: Works) -> bool {
+    if !w.panicked.load(.SeqCst) { return false }
+    // Whatever was wanted before the user could know of the panic doesn't start the engine again.
+    w.again.store(false, .SeqCst)
+    w.panicked.store(false, .SeqCst)
+    true
+}
+
+/// Whether the engine shall start again after a panic. Not while the main thread still has to hear of it.
+fn Works.is_wanted_again(w: Works) -> bool { !w.panicked.load(.SeqCst) && w.again.load(.SeqCst) }
+
+/// Runs the engine and hands its other end to the main thread, until `Works.is_stopping`.
+pub shareable service Engine {
+    fn run(w: Works)
+}
+
+/// Two things that a task may do to the whole app.
+pub shareable service Alarm {
+    /// The main thread looks for news soon.
+    fn wake()
+    /// Ends the process at once.
+    fn exit_now()
+}
+
+pub layer Alarm.Live(app: Obj): Alarm needs { MainQueue } {
+    fn wake() { poke(app) }
+    fn exit_now() { MainQueue.exit_now(0) }
+}
+
+/// Starts all tasks, runs `main` on this thread, and ends all of them. Ends the process if one of them hangs.
+@inline
+pub fn Works.run(w: Works, main: () -> ()) needs {
+    Alarm, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    scope {
+        let guard = fork { run_guard(w) }
+        let waker = fork { run_waker(w) }
+        let runner = fork { w.runner.run() }
+        let outcomes = fork { run_outcomes(w) }
+        let orders = fork { run_orders(w) }
+        let files = fork { run_files(w) }
+        let events = fork { run_events(w) }
+        let apps = fork { run_apps(w) }
+        let engine = fork { Engine.run(w) }
+        main()
+        // From here on the guard counts the time.
+        w.stopping.store(true, .SeqCst)
+        ring(w.quit_bell)
+        ring(w.engine_bell)
+        stop_files(w)
+        // First the engine: it gives the pointer back.
+        engine.join_ok()
+        std.sync.Channel.close(w.orders)
+        orders.join_ok()
+        // If macOS doesn't answer an action, the guard ends the process.
+        let _ = w.runner.stop(3 * SECOND)
+        runner.join_ok()
+        outcomes.join_ok()
+        files.join_ok()
+        events.join_ok()
+        std.sync.Channel.close(w.apps_bell)
+        apps.join_ok()
+        std.sync.Channel.close(w.main_bell)
+        waker.join_ok()
+        std.sync.WaitFlag.notify_all(w.all_gone)
+        guard.join_ok()
+    }
+}
+
+priv fn stop_files(w: Works) { w.live.with { l => l.stop() } }
+
+/// Ends the process when quitting takes too long.
+priv fn run_guard(w: Works) needs { Alarm } {
+    let _ = try w.quit_bell.recv()
+    if !w.all_gone.wait_timeout(MOST_QUIT_NS) { Alarm.exit_now() }
+}
+
+priv fn run_waker(w: Works) needs { Alarm } {
+    while (try w.main_bell.recv()) is .Ok(_) { Alarm.wake() }
+}
+
+priv fn run_outcomes(w: Works) {
+    while !w.is_stopping() {
+        if w.runner.next_outcome(SECOND) is .Some(o) { w.tell(.Done(o.clone())) }
+    }
+}
+
+priv fn run_files(w: Works) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } { w.live.with { l => l.run() } }
+
+/// Asks for the apps on this Mac. They come as news.
+pub fn Works.find_apps(w: Works) { ring(w.apps_bell) }
+
+/// Reads folders, which may take a while: neither the main thread nor the touch task waits for it.
+priv fn run_apps(w: Works) needs { std.sys.Fs } {
+    while (try w.apps_bell.recv()) is .Ok(_) {
+        if w.is_stopping() { return }
+        let found = find_apps(w.home, { => w.is_stopping() })
+        if !w.is_stopping() { w.tell(.Apps(move found)) }
+    }
+}
+
+priv fn run_events(w: Works) {
+    while !w.is_stopping() {
+        if next_event(w) is .Some(e) { w.tell(.File(e.clone())) }
+    }
+}
+
+priv fn next_event(w: Works) -> Option<bloodpad.config.Event> { w.live.with { l => l.wait(SECOND) } }
+
+/// Hands on what the zones want done, and when a hold ended. While something is learned, nothing is done.
+priv fn run_orders(w: Works) needs { std.sys.Clock } {
+    while (try w.orders.recv()) is .Ok(order) {
+        if order is .HoldEnded { .. } {
+            w.runner.end_slides()
+            continue
+        }
+        if w.learning.load(.SeqCst) || w.halted.load(.SeqCst) { continue }
+        match order {
+            .Act { action, .. } => { let _ = w.runner.submit(action.clone()) },
+            .Slide { control, steps, step, .. } => w.runner.slide(control, steps, step),
+            .SlideKeys { zone, up, down, steps, .. } => w.runner.slide_keys(zone, up, down, steps),
+            .HoldEnded { .. } => {},
+        }
+        // It may have been halted just before this one was handed over.
+        if w.halted.load(.SeqCst) { w.runner.cancel_all() }
+    }
+}
+
+pub fn Works.set_learning(w: Works, on: bool) { w.learning.store(on, .SeqCst) }
+
+/// What the engine shall work with from now on.
+priv fn Wanted.setup(x: Wanted) -> bloodpad.session.Setup {
+    bloodpad.session.Setup {
+        layout: x.layout.clone(), settings: x.settings.engine(bloodpad.core.Settings {}), learned: x.learned.clone(), haptics: x.settings.haptics,
+    }
+}
+
+fn Works.setup(w: Works) -> bloodpad.session.Setup { w.wanted.with { mut x => x.setup() } }
+
+/// Waits until something rings for the engine, at most `ns`.
+fn Works.nap(w: Works, ns: u64) { let _ = w.engine_bell.recv_timeout(ns) }
+
+/// The main thread's end of the engine: the last session there is.
+pub struct Link { priv remote: Option<bloodpad.session.Remote>, priv picture: bloodpad.session.Picture }
+
+pub fn Link.new() -> Link { Link { remote: .None, picture: bloodpad.session.Picture.new() } }
+
+pub fn Link.close(move l: Link) {
+    let Link { remote, picture: _ } = move l
+    if move remote is .Some(r) { r.close() }
+}
+
+/// Takes over a new session, if there is one. True then.
+pub fn Link.renew(mut l: Link, w: Works) -> bool {
+    let is_new = false
+    loop {
+        match w.remotes.try_recv() {
+            .Ok(r) => {
+                let old = std.mem.replace(mut l.remote, .Some(move r))
+                if move old is .Some(o) { o.close() }
+                l.picture = bloodpad.session.Picture.new()
+                is_new = true
+            },
+            .Err(_) => break,
+        }
+    }
+    is_new
+}
+
+pub fn Link.look(mut l: Link, mut n: Now) -> bool { if l.remote is .Some(r) { n.look(r, mut l.picture) } else { false } }
+
+/// Gives engine and actions the state as it is now. After every change of layout, settings, shapes or on and off.
+pub fn Works.apply(w: Works, l: Link, s: State) {
+    if !s.is_on && !w.halted.load(.SeqCst) { w.halt() }
+    w.runner.set_options(bloodpad.actions.Options { scripts: s.settings.scripts })
+    w.runner.set_macros(s.in_force.macros.clone())
+    let needs_start = w.wanted.with { mut x =>
+        let turned_on = s.is_on && !x.is_on
+        let blocks = s.settings.blocks_input != x.settings.blocks_input
+        x.layout = s.in_force.clone()
+        x.settings = s.settings.clone()
+        x.learned = s.learned.clone()
+        x.is_on = s.is_on
+        // After a panic only the user starts it again.
+        (blocks && !(s.health is .Panic)) || (turned_on && s.health is .Panic | .Failed(_))
+    }
+    if l.remote is .Some(r) {
+        r.set_on(s.is_on)
+        r.replace(w.setup())
+    }
+    if needs_start { w.again.store(true, .SeqCst) }
+    ring(w.engine_bell)
+}
+
+/// Another app is in front.
+pub fn Works.set_front(w: Works, l: Link, id: str) {
+    w.wanted.with { mut x => x.front_app = id.clone() }
+    w.front_app.with_mutex { mut f => f = id.clone() }
+    if l.remote is .Some(r) { r.front_app(id) }
+}
+
+/// How the button was pressed that the picture shows. Ask after looking at the picture: the touch task writes this first.
+pub fn Works.last_tap_kind(w: Works) -> bloodpad.core.TapKind { TAP_KINDS[std.num.min(w.last_tap.with({ a => a.load(.SeqCst) }), TAP_KINDS.len() - 1)] }
+
+fn Works.new_sink(w: Works) -> AppSink { AppSink { orders: w.orders.sink(), bell: w.main_bell.sink(), last_tap: w.last_tap.share() } }
+
+/// A session for the engine, and its other end on the way to the main thread.
+pub fn Works.connect(w: Works) -> bloodpad.session.Session<AppSink> {
+    let (session, remote) = bloodpad.session.connect(w.setup(), w.new_sink())
+    let (is_on, front) = w.wanted.with { mut x => (x.is_on, x.front_app.clone()) }
+    remote.set_on(is_on)
+    remote.front_app(front)
+    match w.remotes.try_send(move remote) {
+        .Ok(_) => {},
+        .Err(.Full(r)) | .Err(.Closed(r)) => bloodpad.session.Remote.close(move r),
+    }
+    ring(w.main_bell)
+    session
+}
+
+/// Runs on the touch task: only `try_send` here.
+pub struct AppSink { priv orders: std.sync.Sink<bloodpad.session.Order>, priv bell: std.sync.Sink<u8>, priv last_tap: Shared<Atomic<u64>> }
+
+impl bloodpad.session.OrderSink for AppSink {
+    fn offer(mut s: Self, move order: bloodpad.session.Order) -> bool { s.orders.try_send(move order) is .Ok(_) }
+    fn saw(mut s: Self, at_ns: u64, engine: bloodpad.core.Engine, output: bloodpad.core.Output) {
+        if output is .Pressed { how, .. } {
+            let kind = TAP_KINDS.find_index({ k => k == how }) ?? 0
+            s.last_tap.with { a => a.store(kind, .SeqCst) }
+        }
+        if output is .LayerOpened(_) | .LayerClosed { .. } { let _ = s.bell.try_send(1) }
+    }
+    fn close(move s: Self) {
+        let AppSink { orders, bell, last_tap } = move s
+        Shared.release(move last_tap)
+        std.sync.Sink.release(move orders)
+        std.sync.Sink.release(move bell)
+    }
+}
+
+/// Runs a function of config.blood on a worker of `bloodpad.actions`. What it answers is queued as if a zone had asked for it.
+pub layer ConfigCalls(move files: Shared<bloodpad.config.Live>, move front: Shared<Mutex<str>>, move out: std.sync.Sink<bloodpad.session.Order>): bloodpad.actions.Callbacks needs { std.sys.Clock } {
+    let live: Shared<bloodpad.config.Live> = move files
+    defer release_live(move live)
+    let front_app: Shared<Mutex<str>> = move front
+    defer release_text(move front_app)
+    let orders: std.sync.Sink<bloodpad.session.Order> = move out
+    defer release_orders(move orders)
+    fn call(id: str) fails { bloodpad.actions.Trouble } {
+        match call_config(live, id, front_app.with_mutex({ mut f => f.clone() })) {
+            .Err(e) => fail bloodpad.actions.Trouble.failed(first_problem(e)),
+            .Ok(actions) => for a in actions {
+                let order = bloodpad.session.Order.Act { action: a.clone(), cause: .Button(id.clone()), at_ns: std.sys.Clock.now() }
+                if orders.try_send(move order) is .Err(_) { fail bloodpad.actions.Trouble.failed("too many actions are waiting") }
+            },
+        }
+    }
+}
+
+priv fn call_config(live: Shared<bloodpad.config.Live>, id: str, front: str) -> Result<Vec<bloodpad.core.Action>, bloodpad.config.Refused> needs { std.sys.Clock } {
+    live.with { l => try l.call(id, front) }
+}

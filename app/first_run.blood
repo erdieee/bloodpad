@@ -1,0 +1,9 @@
+/// Whether the first-run screen was closed once: then an empty file with a telling name is there. All choices are in settings.toml.
+namespace bloodpad.app
+
+pub const FIRST_RUN_DONE: str = "first-run-done"
+
+pub fn is_first_run(folder: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists(std.path.join(folder, FIRST_RUN_DONE)) ?? false) }
+
+/// False when the file could not be written; then the screen comes again.
+fn end_first_run(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.write_text(std.path.join(folder, FIRST_RUN_DONE), "")).is_ok() }

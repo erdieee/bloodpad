@@ -1,0 +1,75 @@
+/// The overlay: one dark card that never takes a click.
+namespace bloodpad.app
+
+pub const OVERLAY_W: f32 = 340.0
+pub const OVERLAY_H: f32 = 214.0
+
+/// The overlay is dark in light mode too: it lies on whatever is on the screen.
+priv fn card_style<M>(mut v: ui.View<M>, l: Look) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161213, 0.94)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffff, 0.1)), color: .Some(l.text) })
+}
+
+pub fn draw_overlay(s: State, mut v: ui.View<Msg>) {
+    let l = Look.of(true)
+    v.col("root", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
+        let .Some(card) = s.overlay.card else { return }
+        let st = card_style(mut v, l)
+        let pad_in = ui.Insets.xy(18.0, 14.0)
+        let app = s.overlay.app.clone()
+        match card {
+            .Slide { name, control, keys, key } => v.col("card", ui.Box { style: st, w: .Fixed(260.0), pad: pad_in, gap: 9.0 }) { mut v =>
+                let level = s.live.level(control)
+                v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    glyph(mut v, "sign", control_glyph(control), 18.0, l.text)
+                    v.text("name", name, v.style(ink(14.0, ui.FACE_SEMIBOLD, l.text)))
+                    v.space()
+                    if !key.is_empty() { v.text("key", key, v.style(ink(14.0, ui.FACE_SEMIBOLD, l.text))) }
+                    if level is .Some(x) { v.text("value", "${rounded_percent(x)} %", v.style(ink(14.0, ui.FACE_TABULAR_MONO, l.text))) }
+                }
+                if level is .Some(x) { bar(mut v, l, 224.0, x) } else { v.text("what", if keys.is_empty() { control_name(control) } else { keys }, v.style(ink(12.0, ui.FACE_REGULAR, l.muted))) }
+            },
+            .Press { name, what, done } => v.row("card", ui.Box { style: st, w: .Hug, max_w: 320.0, pad: pad_in, gap: 10.0, align: .Center }) { mut v =>
+                if app.is_empty() {
+                    glyph(mut v, "sign", s.overlay.place ?? (if done { .Done } else { .Tap }), if s.overlay.place is .Some(_) { 24.0 } else { 20.0 }, if done { l.accent } else { l.text })
+                } else { app_icon(mut v, l, "sign", s.app_path(app), 28.0) }
+                v.col("words", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("name", name, v.style(ink(14.0, ui.FACE_SEMIBOLD, l.text)))
+                    if !what.is_empty() { v.text("what", if app.is_empty() { what } else { "Open ${s.app_name(app)}" }, v.style(ink(12.0, ui.FACE_REGULAR, l.muted))) }
+                }
+            },
+            .Stroke { label, what, good } => v.col("card", ui.Box { style: st, w: .Fixed(220.0), pad: pad_in, gap: 6.0, align: .Center }) { mut v =>
+                let size = ui.Size { w: 184.0, h: pad_height(184.0) }
+                v.canvas_static("stroke", size, { mut c =>
+                    let color = if label.is_empty() || good { l.accent } else { l.subtle }
+                    paint_stroke(mut c, s.live.stroke.view_of(), size.w, size.h, 4.0, ui.canvas.StrokeStyle { width: 5.0, ink: color, caps: ui.CAP_ROUND })
+                })
+                v.decorative()
+                if !label.is_empty() { v.text("label", label, v.style(ink(14.0, ui.FACE_SEMIBOLD, l.text))) }
+                if !what.is_empty() {
+                    v.row("does", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        if !app.is_empty() { app_icon(mut v, l, "app", s.app_path(app), 18.0) } else if s.overlay.place is .Some(g) { glyph(mut v, "place", g, 18.0, l.muted) }
+                        v.text("what", if app.is_empty() { what } else { "Open ${s.app_name(app)}" }, v.style(ink(12.0, ui.FACE_REGULAR, l.muted)))
+                    }
+                }
+            },
+            .Map => if s.live.layer is .Some(layer) {
+                v.col("card", ui.Box { style: st, w: .Fixed(256.0), pad: ui.Insets.all(12.0), gap: 8.0 }) { mut v =>
+                    // With a single layer, its name would tell nothing.
+                    if s.in_force.layers.len() > 1 { v.text("name", pretty(layer.name), v.style(ink(12.0, ui.FACE_SEMIBOLD, l.muted))) }
+                    pad(mut v, l, "pad", layer.zones.view_of(), .None, 232.0, [], [], .None)
+                }
+            },
+            .Note(text) => v.row("card", ui.Box { style: st, w: .Fixed(320.0), pad: pad_in }) { mut v =>
+                v.text_box("text", text, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(l.text) }))
+            },
+        }
+    }
+}
+
+priv fn bar<M>(mut v: ui.View<M>, l: Look, width: f32, part: f64) {
+    v.stack("bar", ui.Box { w: .Fixed(width), h: .Fixed(8.0) }) { mut v =>
+        v.rect("track", ui.Box { w: .Fixed(width), h: .Fixed(8.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.from_rgb(0xffffff, 0.16)) }) })
+        let filled = std.num.clamp(part.to_f32(), 0.0, 1.0) * width
+        if filled >= 1.0 { v.rect("fill", ui.Box { w: .Fixed(std.num.max(filled, 8.0)), h: .Fixed(8.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.accent) }) }) }
+    }
+}

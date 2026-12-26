@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" role="img" aria-labelledby="t"><title id="t">Bloodpad</title>
+<style>
+.d,.w{fill:none;stroke-linecap:round;stroke-linejoin:round}
+.d{stroke:#e0213a;stroke-width:72}
+.w{stroke:#fff1e6;stroke-width:27}
+@media (prefers-reduced-motion:no-preference){
+.d{stroke-dasharray:1 2;animation:d 1.5s linear 0.5s both,s 0.01s linear 0.5s both}
+.f{animation:f 1.5s linear 0.5s both}
+.t{transform-origin:388px 434px;animation:t 0.35s ease-out 0.1s both}
+.w path{stroke-dasharray:1 2}
+.w path:nth-child(1){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.1s both}.w path:nth-child(2){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.19s both}.w path:nth-child(3){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.28s both}.w path:nth-child(4){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.37s both}.w path:nth-child(5){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.46s both}.w path:nth-child(6){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.55s both}.w path:nth-child(7){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.64s both}.w path:nth-child(8){animation:w 0.55s cubic-bezier(.3,0,.2,1) 2.73s both}
+}
+@keyframes s{from{opacity:0}}
+@keyframes t{from{opacity:0;transform:scale(1.7)}}
+@keyframes w{0%{stroke-dashoffset:1;opacity:0}12%{opacity:1}100%{stroke-dashoffset:0;opacity:1}}
+@keyframes d{0%{stroke-dashoffset:1.000}2.5%{stroke-dashoffset:0.998}5%{stroke-dashoffset:0.993}7.5%{stroke-dashoffset:0.984}10%{stroke-dashoffset:0.972}12.5%{stroke-dashoffset:0.957}15%{stroke-dashoffset:0.939}17.5%{stroke-dashoffset:0.919}20%{stroke-dashoffset:0.896}22.5%{stroke-dashoffset:0.871}25%{stroke-dashoffset:0.844}27.5%{stroke-dashoffset:0.815}30%{stroke-dashoffset:0.784}32.5%{stroke-dashoffset:0.752}35%{stroke-dashoffset:0.718}37.5%{stroke-dashoffset:0.684}40%{stroke-dashoffset:0.648}42.5%{stroke-dashoffset:0.612}45%{stroke-dashoffset:0.575}47.5%{stroke-dashoffset:0.537}50%{stroke-dashoffset:0.500}52.5%{stroke-dashoffset:0.463}55%{stroke-dashoffset:0.425}57.5%{stroke-dashoffset:0.388}60%{stroke-dashoffset:0.352}62.5%{stroke-dashoffset:0.316}65%{stroke-dashoffset:0.282}67.5%{stroke-dashoffset:0.248}70%{stroke-dashoffset:0.216}72.5%{stroke-dashoffset:0.185}75%{stroke-dashoffset:0.156}77.5%{stroke-dashoffset:0.129}80%{stroke-dashoffset:0.104}82.5%{stroke-dashoffset:0.081}85%{stroke-dashoffset:0.061}87.5%{stroke-dashoffset:0.043}90%{stroke-dashoffset:0.028}92.5%{stroke-dashoffset:0.016}95%{stroke-dashoffset:0.007}97.5%{stroke-dashoffset:0.002}100%{stroke-dashoffset:0.000}}
+@keyframes f{0%{transform:translate(124px,-198px)}2.5%{transform:translate(125.2px,-196.1px)}5%{transform:translate(128.7px,-190.5px)}7.5%{transform:translate(134.4px,-181.3px)}10%{transform:translate(142.2px,-168.8px)}12.5%{transform:translate(152px,-153.3px)}15%{transform:translate(163.6px,-134.8px)}17.5%{transform:translate(176.8px,-113.5px)}20%{transform:translate(191.7px,-89.7px)}22.5%{transform:translate(208.1px,-63.6px)}25%{transform:translate(225.7px,-35.3px)}27.5%{transform:translate(244.6px,-5.1px)}30%{transform:translate(264.7px,26.9px)}32.5%{transform:translate(285.6px,60.4px)}35%{transform:translate(305.1px,96.6px)}37.5%{transform:translate(317px,137.4px)}40%{transform:translate(319.8px,180.9px)}42.5%{transform:translate(312.6px,224.9px)}45%{transform:translate(295.4px,266.7px)}47.5%{transform:translate(268.7px,303.8px)}50%{transform:translate(234px,333.8px)}52.5%{transform:translate(193.3px,355px)}55%{transform:translate(149px,366px)}57.5%{transform:translate(103.7px,366.6px)}60%{transform:translate(60.3px,356.9px)}62.5%{transform:translate(20.8px,338.3px)}65%{transform:translate(-12.6px,312.1px)}67.5%{transform:translate(-38.9px,280.5px)}70%{transform:translate(-57.5px,245.7px)}72.5%{transform:translate(-68.3px,209.6px)}75%{transform:translate(-72px,174.2px)}77.5%{transform:translate(-69.6px,141px)}80%{transform:translate(-62.4px,111px)}82.5%{transform:translate(-51.9px,85.1px)}85%{transform:translate(-39.5px,63.3px)}87.5%{transform:translate(-27.9px,44.8px)}90%{transform:translate(-18.2px,29.2px)}92.5%{transform:translate(-10.4px,16.7px)}95%{transform:translate(-4.7px,7.6px)}97.5%{transform:translate(-1.2px,1.9px)}100%{transform:translate(0px,0px)}}
+</style>
+<rect x="1" y="1" width="1198" height="338" rx="40" fill="#1d0c10" stroke="#4a2029" stroke-width="2"/>
+<g transform="translate(25 -10.7) scale(0.36)">
+<path class="d" pathLength="1" d="M512 236L679 503A196 196 0 1 1 345 503L388 434"/>
+<g class="f"><circle class="t" cx="388" cy="434" r="74" fill="#fff1e6"/></g>
+</g>
+<g class="w" transform="translate(354.8 218) scale(0.66)">
+<path pathLength="1" d="M0 0V-170H40a39 39 0 0 1 0 78H0H48a46 46 0 0 1 0 92Z" transform="translate(0 0)"/>
+<path pathLength="1" d="M0 -170V0" transform="translate(146 0)"/>
+<path pathLength="1" d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0" transform="translate(198 0)"/>
+<path pathLength="1" d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0" transform="translate(350 0)"/>
+<path pathLength="1" d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0M108 -170V0" transform="translate(502 0)"/>
+<path pathLength="1" d="M0 -54a54 54 0 1 1 108 0a54 54 0 1 1 -108 0M0 -108V62" transform="translate(670 0)"/>
+<path pathLength="1" d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0M108 -108V0" transform="translate(822 0)"/>
+<path pathLength="1" d="M108 -54a54 54 0 1 0 -108 0a54 54 0 1 0 108 0M108 -170V0" transform="translate(982 0)"/>
+</g></svg>

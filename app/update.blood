@@ -1,0 +1,882 @@
+/// What each message does.
+namespace bloodpad.app
+
+/// Where a new or existing zone can go.
+pub const SPOT_NAMES: [str; 9] = [
+    "Left edge", "Right edge", "Top edge", "Bottom edge", "Left half", "Right half", "Middle", "Top row, middle", "Whole trackpad",
+]
+pub const SPOTS: [bloodpad.core.Rect; 9] = [
+    bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.1, h: 1.0 }, bloodpad.core.Rect { x: 0.9, y: 0.0, w: 0.1, h: 1.0 },
+    bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.18 }, bloodpad.core.Rect { x: 0.0, y: 0.82, w: 1.0, h: 0.18 },
+    bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.5, h: 1.0 }, bloodpad.core.Rect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 },
+    bloodpad.core.Rect { x: 0.2, y: 0.2, w: 0.6, h: 0.6 }, bloodpad.core.Rect { x: 0.4, y: 0.0, w: 0.2, h: 0.18 },
+    bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+]
+
+/// How long nobody types before a field is saved.
+priv const PAUSE_MS: i64 = 900
+priv const FAR_MS: i64 = 80
+pub const MOST_FINGERS: u64 = bloodpad.core.MOST_FINGERS
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match msg {
+        .Typed { field, text, was } => {
+            if s.draft is .Some(d) && d.field != field { let _ = s.commit() }
+            s.recording = .None
+            s.draft = .Some(Draft { field: field.clone(), text: text.clone(), was: was.clone() })
+            s.typed += 1
+            cmds.after(std.time.millis(PAUSE_MS), .Pause(s.typed))
+            return
+        },
+        .Pause(count) => {
+            if count == s.typed { let _ = s.commit() }
+            return
+        },
+        .Enter => {
+            let _ = s.commit()
+            return
+        },
+        .Recorded(keys) => {
+            s.record(keys)
+            return
+        },
+        .Focused { is_on, w, h } => {
+            // The field of an open list is somewhere else now.
+            if s.settings_w != w || s.settings_now_h != h { s.list = .None }
+            s.settings_w = w
+            s.settings_now_h = h
+            // Keys that are pressed later are not meant for the field or the list any more.
+            if !is_on {
+                s.recording = .None
+                s.list = .None
+            }
+            return
+        },
+        .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) => {
+            s.move_in_list(msg)
+            return
+        },
+        .Near { field, on } => {
+            s.nears += 1
+            // The buttons beside a number are only there while it has the keyboard, and one of them may be where the keyboard goes now.
+            if on { s.near = .Some(field) } else if s.near == .Some(field) { cmds.after(std.time.millis(FAR_MS), .Far(s.nears)) }
+            return
+        },
+        .Far(count) => {
+            if count == s.nears { s.near = .None }
+            return
+        },
+        .TakeMarked => {
+            if s.marked() is .Some(m) { update(mut s, m, mut cmds) }
+            return
+        },
+        .Tick => return,
+        _ => {},
+    }
+    s.recording = .None
+    // Doing anything else also ends typing. What can't be saved is dropped, and the message stays.
+    let had_draft = s.draft is .Some(_)
+    let saved = s.commit()
+    let said = if had_draft && !saved { s.message.clone() } else { "" }
+    s.draft = .None
+    let open = std.mem.replace(mut s.list, .None)
+    s.message = ""
+    s.act(msg, open)
+    if s.message.is_empty() { s.message = said }
+    // The keys go to the list while it is open, and then back to its field.
+    if s.list is .Some(_) { cmds.focus(list_keys()) } else if open is .Some(o) && !(o.from == ui.NO_KEY) { cmds.focus(o.from) }
+}
+
+/// Everything but typing. `open` is the list that was open.
+fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs } {
+    match msg {
+        .Typed { .. } | .Pause(_) | .Enter | .Recorded(_) | .Focused { .. } | .Near { .. } | .Far(_) | .CloseList | .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) | .TakeMarked => {},
+        .Record(field) => s.recording = .Some(field.clone()),
+        .Go(page) => {
+            let _ = s.go(page)
+        },
+        .ShowMore(on) => s.more = on,
+        .ShowAdvanced(on) => {
+            let _ = s.go(.General)
+            s.advanced = on
+        },
+        .Menu { of, at, from } => if !(open is .Some(o) && o.of == of) { s.open_list(of, at, from) },
+        .Undo => s.undo_last(),
+        .Closed(window) => s.close(window),
+        .PickLayer(at) => {
+            s.layer = at
+            s.zone = .Some(0)
+            s.keep_choices()
+        },
+        .AddLayer => s.add_layer(),
+        .DeleteLayer => if s.this_layer() is .Some(l) {
+            let name = l.name.clone()
+            let after = try bloodpad.config.delete_layer(s.layout_text, name)
+            let _ = s.put_layout("delete pad ${pretty(name)}", .None, after)
+        },
+        .SetHold(keys) => if s.this_layer() is .Some(l) && !is_same_hold(l.hold, keys) {
+            let after = try bloodpad.config.set_hold(s.layout_text, l.name.clone(), keys)
+            let _ = s.put_layout("hold key", .None, after)
+        },
+        .HoldKey(key) => if s.this_layer() is .Some(l) {
+            let name = l.name.clone()
+            let on = !l.hold.contains(key)
+            let keys = [k for k in bloodpad.core.MODIFIERS if if k == key { on } else { l.hold.contains(k) }]
+            let after = try bloodpad.config.set_hold(s.layout_text, name, keys)
+            let _ = s.put_layout("hold key", .None, after)
+        },
+        .PickZone(at) => s.zone = .Some(at),
+        .AddZone(kind) => s.add_zone(kind),
+        .DeleteZone => if s.zone_at() is .Some(at) {
+            let after = try bloodpad.config.delete_zone(s.layout_text, at)
+            let _ = s.put_layout("delete ${pretty(at.zone)}", .None, after)
+        },
+        .SetKind(kind) => {
+            let macros = s.layout.macros.clone()
+            s.change_zone("kind", .None) { mut z =>
+                z.kind = kind
+                z.controls = if kind is .Slider { .Some(z.controls ?? .Volume) } else { .None }
+                if !(kind is .Slider) {
+                    z.up = .None
+                    z.down = .None
+                }
+                if kind is .Button { if z.action is .None { z.action = first_action(5, macros) } } else {
+                    z.action = .None
+                    z.double = .None
+                    z.long = .None
+                }
+            }
+        },
+        .Place(at) => if at < SPOTS.len() { s.change_zone("position", .None) { mut z => z.rect = SPOTS[at] } },
+        .Nudge { field, by } => s.nudge(field, by),
+        .SetControl(control) => s.change_zone("what it changes", .None) { mut z => set_control(mut z, control) },
+        .SetPress(press) => if press is .Firm && s.this_zone() is .Some(z) && has_more_taps(z) { s.message = FIRM_ALONE } else {
+            s.change_zone("press", .None) { mut z => z.press = press }
+        },
+        .SetFingers(count) => s.change_zone("fingers", .None) { mut z => z.fingers = std.num.clamp(count, 1, MOST_FINGERS) },
+        .Flip(what) => s.flip(what),
+        .Turn { knob, up } => s.turn(knob, up),
+        .ActionKind { of, kind } => if first_action(kind, s.layout.macros) is .Some(a) {
+            if s.action_of(of) is .Some(now) && action_kind(now) == .Some(kind) { return }
+            if of is .Double | .Long && s.this_zone() is .Some(z) && z.press is .Firm {
+                s.message = FIRM_ALONE
+                return
+            }
+            let _ = s.put_action(of, a, .None)
+        } else {
+            s.message = "Make a macro first, under Macros."
+        },
+        .ActionPick { of, at } => if s.action_of(of) is .Some(now) {
+            let new: bloodpad.core.Action = match now {
+                .Media(_) => .Media(MEDIA[std.num.min(at, MEDIA.len() - 1)]),
+                .Window(_) | .WindowAt { .. } => .Window(bloodpad.core.WINDOW_PLACES[std.num.min(at, bloodpad.core.WINDOW_PLACES.len() - 1)].name.clone()),
+                .Macro(_) if at < s.layout.macros.len() => .Macro(s.layout.macros[at].name.clone()),
+                _ => now.clone(),
+            }
+            let _ = s.put_action(of, new, .None)
+        },
+        .OwnPlace(of) => s.own_place(of),
+        .RemoveTap(of) => s.change_zone(if of is .Double { "double tap" } else { "press and hold" }, .None) { mut z => if of is .Double { z.double = .None } else { z.long = .None } },
+        .SetHaptics(haptics) => {
+            if s.put_settings("ticks of the trackpad", bloodpad.config.Settings { haptics, ..s.settings.clone() }) && !(haptics is .Off) { s.errands.push(.Feel(haptics)) }
+        },
+        .ShowReady => {
+            s.ready = bloodpad.config.ready_pads()
+            s.ready_hold = .None
+        },
+        .HideReady => s.ready = [],
+        .PickHold(at) => if s.free_holds().get_view(at) is .Some(keys) { s.ready_hold = .Some(keys.to_owned()) },
+        .AddReady(at) => s.add_ready(at),
+        .AddShape(at) => if (try s.free_shapes().get(at)) is .Ok(name) { s.use_shape(name) },
+        .DeleteShape(name) => if s.this_layer() is .Some(l) {
+            let spot = bloodpad.config.Spot { layer: l.name.clone() }
+            let after = try bloodpad.config.delete_shape(s.layout_text, spot, name)
+            let _ = s.put_layout("remove ${pretty(name)}", .None, after)
+        },
+        .Learn => s.lesson = .Some(Lesson { name: free_name("my_shape", s.shape_names()) }),
+        .StopLearning => s.lesson = .None,
+        .DropSample => s.change_lesson { mut l =>
+            let _ = try l.samples.pop()
+            l.warned = false
+        },
+        .SaveShape => s.save_shape(),
+        .ForgetShape(name) => {
+            if s.uses_shape(name) {
+                s.message = "${pretty(name)} is still used. Take it out of the pads first."
+            } else {
+                let _ = s.put_shapes("delete ${pretty(name)}", [x.clone() for x in s.learned if x.name != name])
+            }
+        },
+        .PickApp(at) => s.app = at,
+        .AddApp { name: called, bundle_id: id } => {
+            if s.layout.apps.find_index({ a => a.bundle_id == id }) is .Some(there) {
+                s.app = there
+                return
+            }
+            let name = free_name(called, [a.name.clone() for a in s.layout.apps])
+            let after = try bloodpad.config.add_app(s.layout_text, name, id)
+            if s.put_layout("add $name", .None, after) { s.app = s.layout.apps.find_index({ a => a.name == name }) ?? 0 }
+        },
+        .DeleteApp => if s.this_app() is .Some(a) {
+            let name = a.name.clone()
+            let after = try bloodpad.config.delete_app(s.layout_text, name)
+            let _ = s.put_layout("delete $name", .None, after)
+        },
+        .AppMode { zone, mode } => s.set_mode(zone, mode),
+        .AppControl { zone, control } => {
+            let c = s.app_zone(zone)
+            let base = if s.this_layer() is .Some(l) { [z.clone() for z in l.zones if z.name == zone] } else { [] }
+            if base.len() > 0 { let _ = s.change_app_zone(with_control(c, base[0], control), .None) }
+        },
+        .PickMacro(at) => s.r#macro = at,
+        .AddMacro => {
+            let name = free_name("new_macro", [m.name.clone() for m in s.layout.macros])
+            let new = bloodpad.core.Macro { name: name.clone(), timeout_ms: 5000, steps: [.Run(.OpenApp("Notes"))] }
+            let after = try bloodpad.config.put_macro(s.layout_text, new)
+            if s.put_layout("add macro", .None, after) { s.r#macro = s.layout.macros.find_index({ m => m.name == name }) ?? 0 }
+        },
+        .DeleteMacro => if s.this_macro() is .Some(m) {
+            let name = m.name.clone()
+            let after = try bloodpad.config.delete_macro(s.layout_text, name)
+            let _ = s.put_layout("delete ${pretty(name)}", .None, after)
+        },
+        .AddStep(kind) => s.change_macro("add step", .None) { mut m =>
+            m.steps.push(match kind {
+                1 => .Wait(400),
+                2 => .IfApp { app: "com.apple.Notes", action: .Keys("cmd+n") },
+                _ => .Run(.Keys("cmd+n")),
+            })
+        },
+        .DeleteStep(at) => {
+            if s.this_macro() is .Some(m) && m.steps.len() < 2 {
+                s.message = "A macro needs at least one step."
+                return
+            }
+            s.change_macro("delete step", .None) { mut m => if at < m.steps.len() { let _ = try m.steps.remove(at) } }
+        },
+        .RaiseStep(at) => s.change_macro("move step", .None) { mut m => if at > 0 && at < m.steps.len() { m.steps.swap(at - 1, at) } },
+        .LowerStep(at) => s.change_macro("move step", .None) { mut m => if at + 1 < m.steps.len() { m.steps.swap(at, at + 1) } },
+        .StepAppPick { at, bundle_id } => s.change_macro("app of a step", .None) { mut m => set_step_app(mut m, at, bundle_id) },
+        .PickOpenApp { of, app } => if s.action_of(of) is .Some(.OpenApp(now)) && now != app { let _ = s.put_action(of, .OpenApp(app.clone()), .None) },
+        .SetSource(source) => {
+            let _ = s.put_settings("layout source", bloodpad.config.Settings { source, ..s.settings.clone() })
+        },
+        .ResetLayout => match try s.folder.reset(bloodpad.config.LAYOUT_TOML) {
+            .Ok(copy) => {
+                let before = s.layout_text.clone()
+                s.read_layout()
+                s.remember("reset the layout", .None, .File { name: bloodpad.config.LAYOUT_TOML, before, after: s.layout_text.clone() })
+                s.errands.push(.Look)
+                s.message = "This is the example layout again. Your old one is in $copy."
+            },
+            .Err(e) => s.message = sentence(first_problem(e)),
+        },
+        .Calibrate => s.presses = .Some(Presses {}),
+        .StopCalibrating => s.presses = .None,
+        .Ask(what) => s.errands.push(.Ask(what)),
+        .OpenPrivacy(what) => s.errands.push(.OpenPrivacy(what)),
+        .Reopen => if s.can_reopen { s.quit(true) },
+        .Welcomed => s.close(.Welcome),
+        .OpenFolder => s.errands.push(.OpenFolder),
+        .OpenFile(file) => s.errands.push(.OpenFile(file.clone())),
+        .Reload => s.errands.push(.Reload),
+        .ShowViewer => s.viewer_open = true,
+        .ShowWelcome => s.welcome_open = true,
+        .Tick => {},
+    }
+}
+
+/// The only way to another page: what is typed is saved, and what was open or waiting on this one ends. "" or why something could not be saved.
+fn State.go(mut s: State, page: Page) -> str needs { std.sys.Fs } {
+    let unsaved = if s.commit() { "" } else { s.message.clone() }
+    s.draft = .None
+    s.recording = .None
+    s.list = .None
+    s.lesson = .None
+    s.presses = .None
+    s.ready = []
+    s.more = false
+    s.advanced = false
+    s.page = page
+    unsaved
+}
+
+fn State.close(mut s: State, window: Win) needs { std.sys.Fs } {
+    match window {
+        .Settings => {
+            s.settings_open = false
+            s.lesson = .None
+            s.presses = .None
+            s.ready = []
+            s.recording = .None
+            s.list = .None
+        },
+        .Viewer => s.viewer_open = false,
+        .Welcome => {
+            s.welcome_open = false
+            if !s.welcomed { s.welcomed = end_first_run(s.folder.path) }
+        },
+        .Overlay => {},
+    }
+}
+
+fn State.zone_at(s: State) -> Option<bloodpad.config.ZoneAt> {
+    let l = s.this_layer()?
+    let z = s.this_zone()?
+    .Some(bloodpad.config.ZoneAt { layer: l.name.clone(), zone: z.name.clone() })
+}
+
+/// Changes the chosen zone.
+fn State.change_zone(mut s: State, what: str, field: Option<Field>, change: (mut bloodpad.core.Zone) -> ()) needs { std.sys.Fs } {
+    let .Some(at) = s.zone_at() else { return }
+    let .Some(now) = s.this_zone() else { return }
+    let z = now.to_owned()
+    change(mut z)
+    let after = try bloodpad.config.change_zone(s.layout_text, at, z)
+    let _ = s.put_layout("$what of ${pretty(at.zone)}", field, after)
+}
+
+fn State.change_macro(mut s: State, what: str, field: Option<Field>, change: (mut bloodpad.core.Macro) -> ()) needs { std.sys.Fs } {
+    let .Some(now) = s.this_macro() else { return }
+    let m = now.to_owned()
+    change(mut m)
+    let after = try bloodpad.config.put_macro(s.layout_text, m)
+    let _ = s.put_layout(what, field, after)
+}
+
+fn State.change_lesson(mut s: State, change: (mut Lesson) -> ()) {
+    let taken = std.mem.replace(mut s.lesson, .None)
+    if move taken is .Some(l) {
+        change(mut l)
+        s.lesson = .Some(move l)
+    }
+}
+
+fn State.add_layer(mut s: State) needs { std.sys.Fs } {
+    let name = free_name("pad", [l.name.clone() for l in s.layout.layers])
+    // The first key that no layer uses alone. Not Left Ctrl, which makes a click a right click: that one only when the user chooses it.
+    let free = [k for k in [bloodpad.core.Modifier.RightOption, .RightCmd, .Fn, .RightShift, .RightCtrl, .LeftOption, .LeftShift, .LeftCmd]
+        if !s.layout.layers.any({ l => l.hold.len() == 1 && l.hold.contains(k) })]
+    if free.is_empty() {
+        s.message = "Nearly every key opens a pad already. Free one first."
+        return
+    }
+    let zone = bloodpad.core.Zone { name: "volume", kind: .Slider, rect: SPOTS[1], controls: .Some(.Volume) }
+    let after = try bloodpad.config.add_layer(s.layout_text, bloodpad.core.Layer { name: name.clone(), hold: [free[0]], zones: [zone], shapes: [] })
+    if s.put_layout("add pad", .None, after) {
+        s.layer = s.layout.layers.find_index({ l => l.name == name }) ?? 0
+        s.zone = .Some(0)
+    }
+}
+
+/// Keys that one can hold without being in the way of typing or of common shortcuts, the best first. Not Left Ctrl: a click with it is a right click.
+priv const EASY_HOLDS: [bloodpad.core.Modifier; 4] = [.RightOption, .RightCmd, .LeftOption, .Fn]
+priv const OTHER_HOLDS: [bloodpad.core.Modifier; 5] = [.RightCtrl, .RightShift, .LeftCtrl, .LeftShift, .LeftCmd]
+/// Two keys together, for when most single ones are taken.
+priv const PAIR_HOLDS: [(bloodpad.core.Modifier, bloodpad.core.Modifier); 4] = [(.Fn, .LeftOption), (.LeftCtrl, .LeftOption), (.LeftOption, .LeftCmd), (.RightCmd, .RightOption)]
+
+/// What no pad is opened with yet, the best first.
+pub fn State.free_holds(s: State) -> Vec<Vec<bloodpad.core.Modifier>> {
+    let out: Vec<Vec<bloodpad.core.Modifier>> = [[k] for k in EASY_HOLDS]
+    for k in OTHER_HOLDS { out.push([k]) }
+    for (a, b) in PAIR_HOLDS { out.push([a, b]) }
+    [keys.clone() for keys in out if !s.layout.layers.any({ l => is_same_hold(l.hold, keys) })]
+}
+
+priv fn is_same_hold(a: Vec<bloodpad.core.Modifier>, b: Vec<bloodpad.core.Modifier>) -> bool { a.len() == b.len() && !a.any({ k => !b.contains(k) }) }
+
+/// The keys that the next ready-made pad gets: the chosen ones, or the best easy one. `None` when the user has to choose.
+pub fn State.next_hold(s: State) -> Option<Vec<bloodpad.core.Modifier>> {
+    let free = s.free_holds()
+    if s.ready_hold is .Some(keys) && free.any({ f => is_same_hold(f, keys) }) { return .Some(keys.clone()) }
+    if free.len() > 0 && free[0].len() == 1 && EASY_HOLDS.any({ k => k == free[0][0] }) { .Some(free[0].clone()) } else { .None }
+}
+
+/// Adds a ready-made pad beside the others, as one change.
+fn State.add_ready(mut s: State, at: u64) needs { std.sys.Fs } {
+    let .Some(from) = s.ready.get_view(at) else { return }
+    let new = from.to_owned()
+    let .Some(hold) = s.next_hold() else {
+        s.message = "Choose the key to hold first."
+        return
+    }
+    new.name = free_name(new.name, [l.name.clone() for l in s.layout.layers])
+    new.hold = hold.clone()
+    let after = try bloodpad.config.add_layer(s.layout_text, new)
+    if !s.put_layout("add pad ${pretty(new.name)}", .None, after) { return }
+    s.layer = s.layout.layers.find_index({ l => l.name == new.name }) ?? 0
+    s.zone = .Some(0)
+    s.ready = []
+    s.message = "Added. Hold ${hold_text(hold)} to open it."
+}
+
+/// Whether a button does something else on a double tap or a long press.
+priv fn has_more_taps(z: bloodpad.core.Zone) -> bool { z.double is .Some(_) || z.long is .Some(_) }
+
+/// Why the two can't be combined: a firm press counts at once, while the finger is still down.
+priv const FIRM_ALONE: str = "A firm press can't be used together with double tap or press and hold."
+
+/// Whether sliding in it goes left and right. Else it goes up and down.
+pub fn is_wide(r: bloodpad.core.Rect) -> bool {
+    let s = bloodpad.core.Settings {}
+    r.w * s.pad_width_mm > r.h * s.pad_height_mm
+}
+
+/// The arrow keys that fit a slider of this shape: for a step up or right, and for one down or left.
+priv fn usual_keys(r: bloodpad.core.Rect) -> (str, str) { if is_wide(r) { ("right", "left") } else { ("up", "down") } }
+
+/// Pressing keys needs two of them, and other steps than the rest.
+priv fn set_control(mut z: bloodpad.core.Zone, to: bloodpad.core.Control) {
+    let had_keys = z.controls is .Some(.Keys)
+    z.controls = .Some(to)
+    if had_keys == (to is .Keys) { return }
+    let (up, down) = usual_keys(z.rect)
+    z.up = if had_keys { .None } else { .Some(up) }
+    z.down = if had_keys { .None } else { .Some(down) }
+    z.step = to.usual_step()
+    z.fine = to.usual_fine()
+}
+
+/// The same for what an app changes in the zone `base`.
+priv fn with_control(c: bloodpad.core.ZoneChange, base: bloodpad.core.Zone, to: bloodpad.core.Control) -> bloodpad.core.ZoneChange {
+    let now = c.over(base)
+    let changes = (now.controls is .Some(.Keys)) != (to is .Keys)
+    set_control(mut now, to)
+    let out = bloodpad.core.ZoneChange { controls: .Some(to), up: .None, down: .None, ..c.clone() }
+    if to is .Keys {
+        out.up = now.up.clone()
+        out.down = now.down.clone()
+    }
+    if changes {
+        out.step = .None
+        out.fine = .None
+    }
+    out
+}
+
+priv fn overlaps(a: bloodpad.core.Rect, b: bloodpad.core.Rect) -> bool {
+    a.x + 0.001 < b.x + b.w && b.x + 0.001 < a.x + a.w && a.y + 0.001 < b.y + b.h && b.y + 0.001 < a.y + a.h
+}
+
+fn State.add_zone(mut s: State, kind: bloodpad.core.Kind) needs { std.sys.Fs } {
+    let .Some(l) = s.this_layer() else { return }
+    let layer = l.name.clone()
+    let zones = l.zones.clone()
+    let name = free_name(if kind is .Slider { "slider" } else if kind is .Button { "button" } else { "drawing" }, [z.name.clone() for z in zones])
+    // Somewhere free, if there is such a place among the usual ones.
+    let order: [u64; 9] = if kind is .Draw { [6, 8, 4, 5, 0, 1, 2, 3, 7] } else if kind is .Slider { [0, 1, 3, 2, 4, 5, 6, 7, 8] } else { [7, 2, 3, 6, 0, 1, 4, 5, 8] }
+    let rect = SPOTS[order[0]]
+    for i in order {
+        if !zones.any({ z => overlaps(z.rect, SPOTS[i]) }) {
+            rect = SPOTS[i]
+            break
+        }
+    }
+    let new = bloodpad.core.Zone {
+        name: name.clone(), kind, rect, controls: if kind is .Slider { .Some(.Volume) } else { .None },
+        action: if kind is .Button { .Some(.Media(.PlayPause)) } else { .None },
+    }
+    let after = try bloodpad.config.add_zone(s.layout_text, layer, new)
+    if s.put_layout("add ${pretty(name)}", .None, after) {
+        if s.this_layer() is .Some(now) { s.zone = now.zones.find_index({ z => z.name == name }) }
+    }
+}
+
+fn State.nudge(mut s: State, field: Field, by: f64) needs { std.sys.Fs } {
+    match field {
+        .Rect(side) => s.change_zone("position", .Some(field.clone())) { mut z => set_side(mut z.rect, side, side_of(z.rect, side) + by) },
+        .Own { of, side } => s.nudge_own(of, side, by, field),
+        .Step => s.change_zone("step", .Some(field.clone())) { mut z => z.step = std.num.clamp(whole(z.step + by, 1000.0), 0.001, 1.0) },
+        .Sensitivity => s.change_zone("sensitivity", .Some(field.clone())) { mut z => z.sensitivity = std.num.clamp(whole(z.sensitivity + by, 100.0), 0.01, 100.0) },
+        .MacroSeconds => s.change_macro("time limit", .Some(field.clone())) { mut m =>
+            m.timeout_ms = std.num.clamp(m.timeout_ms.to_f64() + by * 1000.0, 1000.0, 60000.0).to_u64()
+        },
+        .Wait(at) => s.change_macro("wait", .Some(field.clone())) { mut m =>
+            if m.steps.get_view(at) is .Some(.Wait(ms)) { set_step(mut m, at, .Wait(std.num.clamp(ms.to_f64() + by, 50.0, 60000.0).to_u64())) }
+        },
+        _ => {},
+    }
+}
+
+/// `x` without digits that only come from adding: at most 1/`parts` is kept.
+priv fn whole(x: f64, parts: f64) -> f64 { (x * parts + 0.5).floor() / parts }
+
+priv fn side_of(r: bloodpad.core.Rect, side: u64) -> f64 {
+    match side {
+        0 => r.x,
+        1 => r.y,
+        2 => r.w,
+        _ => r.h,
+    }
+}
+
+/// Sets one number and keeps the zone on the trackpad.
+priv fn set_side(mut r: bloodpad.core.Rect, side: u64, to: f64) {
+    let v = whole(to, 1000.0)
+    match side {
+        0 => r.x = std.num.clamp(v, 0.0, room(r.w)),
+        1 => r.y = std.num.clamp(v, 0.0, room(r.h)),
+        2 => r.w = size_in(v, room(r.x)),
+        _ => r.h = size_in(v, room(r.y)),
+    }
+}
+
+/// What is left of the trackpad beside `taken`, rounded down so that the sum never gets too large.
+priv fn room(taken: f64) -> f64 { std.num.max((1.0 - taken) * 1000.0 + 0.000001, 0.0).floor() / 1000.0 }
+
+/// At least a hundredth, or all the room there is: a file written by hand may have less.
+priv fn size_in(v: f64, room: f64) -> f64 { std.num.clamp(v, std.num.min(0.01, room), room) }
+
+fn State.flip(mut s: State, what: Flip) needs { std.sys.Fs } {
+    match what {
+        .Fine => s.change_zone("fine steps", .None) { mut z => z.fine = !z.fine },
+        .Reverse => s.change_zone("direction", .None) { mut z => z.reverse = !z.reverse },
+        .Ticks => s.change_zone("ticks", .None) { mut z => z.ticks = !z.ticks },
+        .Scripts => { let _ = s.put_settings("scripts", bloodpad.config.Settings { scripts: !s.settings.scripts, ..s.settings.clone() }) },
+        .Overlay => { let _ = s.put_settings("popups", bloodpad.config.Settings { overlay: !s.settings.overlay, ..s.settings.clone() }) },
+        .Cards => { let _ = s.put_settings("cards", bloodpad.config.Settings { cards: !s.settings.cards, ..s.settings.clone() }) },
+        .Dock => { let _ = s.put_settings("Dock", bloodpad.config.Settings { dock: !s.settings.dock, ..s.settings.clone() }) },
+        .Map => { let _ = s.put_settings("zones while holding", bloodpad.config.Settings { map: !s.settings.map, ..s.settings.clone() }) },
+        .Blocks => { let _ = s.put_settings("click blocking", bloodpad.config.Settings { blocks_input: !s.settings.blocks_input, ..s.settings.clone() }) },
+        .Login => s.errands.push(.Login(!s.login.is_wanted())),
+    }
+}
+
+fn State.turn(mut s: State, knob: Knob, up: bool) needs { std.sys.Fs } {
+    let to = s.settings.clone()
+    match knob {
+        .IdleLimit => to.idle_limit_s = stepped(to.idle_limit_s, 1, 1, bloodpad.config.MOST_IDLE_S, up),
+        .HoldLimit => to.hold_limit_s = stepped(to.hold_limit_s, 5, 5, bloodpad.config.MOST_HOLD_S, up),
+        .PalmSize => to.palm_size = std.num.clamp(to.palm_size + (if up { 0.5 } else { -0.5 }), 0.5, 20.0),
+        .PalmWidth => to.palm_width = std.num.clamp(to.palm_width + (if up { 1.0 } else { -1.0 }), 5.0, 60.0),
+        .MapDelay => to.map_ms = stepped(to.map_ms, 100, bloodpad.config.LEAST_MAP_MS, bloodpad.config.MOST_MAP_MS, up),
+        .DoubleTime => to.double_ms = stepped(to.double_ms, 50, bloodpad.config.LEAST_DOUBLE_MS, bloodpad.config.MOST_DOUBLE_MS, up),
+        .LongTime => to.long_ms = stepped(to.long_ms, 100, bloodpad.config.LEAST_LONG_MS, bloodpad.config.MOST_LONG_MS, up),
+    }
+    let _ = s.put_settings("a limit", to)
+}
+
+priv fn stepped(now: u64, by: u64, low: u64, high: u64, up: bool) -> u64 {
+    std.num.clamp(if up { now.saturating_add(by) } else { now.saturating_sub(by) }, low, high)
+}
+
+/// The action at `t`, if there is one.
+pub fn State.action_of(s: State, t: Target) -> Option<bloodpad.core.Action> {
+    match t {
+        .Zone => if s.this_zone() is .Some(z) { z.action.clone() } else { .None },
+        .Double => if s.this_zone() is .Some(z) { z.double.clone() } else { .None },
+        .Long => if s.this_zone() is .Some(z) { z.long.clone() } else { .None },
+        .Shape(name) => {
+            let l = s.this_layer()?
+            let at = l.shapes.find_index({ x => x.shape == name })?
+            .Some(l.shapes[at].action.clone())
+        },
+        .AppZone(zone) => s.app_zone(zone).action,
+        .Step(at) => {
+            let m = s.this_macro()?
+            if at >= m.steps.len() { return .None }
+            let step = m.steps[at].clone()
+            match step {
+                .Run(a) => .Some(a.clone()),
+                .IfApp { action, .. } => .Some(action.clone()),
+                .Wait(_) => .None,
+            }
+        },
+    }
+}
+
+fn State.put_action(mut s: State, t: Target, a: bloodpad.core.Action, field: Option<Field>) -> bool needs { std.sys.Fs } {
+    match t {
+        .Zone => s.change_zone("action", field) { mut z => z.action = .Some(a.clone()) },
+        .Double => s.change_zone("double tap", field) { mut z => z.double = .Some(a.clone()) },
+        .Long => s.change_zone("press and hold", field) { mut z => z.long = .Some(a.clone()) },
+        .Shape(name) => if s.this_layer() is .Some(l) {
+            let spot = bloodpad.config.Spot { layer: l.name.clone() }
+            let after = try bloodpad.config.set_shape(s.layout_text, spot, name, a)
+            let _ = s.put_layout("action of ${pretty(name)}", field, after)
+        },
+        .AppZone(zone) => {
+            let _ = s.change_app_zone(bloodpad.core.ZoneChange { action: .Some(a.clone()), ..s.app_zone(zone) }, field)
+        },
+        .Step(at) => s.change_macro("step", field) { mut m =>
+            if at >= m.steps.len() { return }
+            let old = m.steps[at].clone()
+            let new: Option<bloodpad.core.Step> = match old {
+                .Run(_) => .Some(.Run(a.clone())),
+                .IfApp { app, .. } => .Some(.IfApp { app: app.clone(), action: a.clone() }),
+                .Wait(_) => .None,
+            }
+            if new is .Some(step) { m.steps[at] = step.clone() }
+        },
+    }
+    s.message.is_empty()
+}
+
+priv fn set_step(mut m: bloodpad.core.Macro, at: u64, step: bloodpad.core.Step) { if at < m.steps.len() { m.steps[at] = step.clone() } }
+
+priv fn set_step_app(mut m: bloodpad.core.Macro, at: u64, id: str) {
+    if m.steps.get_view(at) is .Some(.IfApp { action, .. }) { set_step(mut m, at, .IfApp { app: id.clone(), action: action.clone() }) }
+}
+
+/// What the chosen app changes in this zone; nothing, if it isn't written.
+pub fn State.app_zone(s: State, zone: str) -> bloodpad.core.ZoneChange {
+    if s.this_change() is .Some(c) && c.zones.find_index({ z => z.name == zone }) is .Some(i) { return c.zones[i].clone() }
+    bloodpad.core.ZoneChange { name: zone.clone() }
+}
+
+/// 0 is as everywhere, 1 is different, 2 is off.
+pub fn State.app_mode(s: State, zone: str) -> u64 {
+    let .Some(c) = s.this_change() else { return 0 }
+    if c.remove.contains(zone) { 2 } else if c.zones.any({ z => z.name == zone }) { 1 } else { 0 }
+}
+
+fn State.change_app_zone(mut s: State, c: bloodpad.core.ZoneChange, field: Option<Field>) -> bool needs { std.sys.Fs } {
+    let .Some(app) = s.this_app() else { return false }
+    let .Some(l) = s.this_layer() else { return false }
+    let after = try bloodpad.config.change_app_zone(s.layout_text, app.name.clone(), l.name.clone(), c)
+    s.put_layout("${pretty(c.name)} in ${app.name}", field, after)
+}
+
+fn State.set_mode(mut s: State, zone: str, mode: u64) needs { std.sys.Fs } {
+    let now = s.app_mode(zone)
+    if now == mode { return }
+    let .Some(app) = s.this_app() else { return }
+    let .Some(l) = s.this_layer() else { return }
+    let .Some(i) = l.zones.find_index({ z => z.name == zone }) else { return }
+    let base = l.zones[i].clone()
+    let at = bloodpad.config.ZoneAt { layer: l.name.clone(), zone: zone.clone() }
+    let app_name = app.name.clone()
+    let change = if mode == 1 {
+        bloodpad.core.ZoneChange { name: zone.clone(), controls: base.controls, up: base.up.clone(), down: base.down.clone(), action: base.action.clone() }
+    } else {
+        bloodpad.core.ZoneChange { name: zone.clone() }
+    }
+    let after = try {
+        // A zone can't be changed and off at the same time, not even in between.
+        if mode == 2 {
+            let text = bloodpad.config.change_app_zone(s.layout_text, app_name, at.layer, change)?
+            bloodpad.config.set_app_removed(text, app_name, at, true)?
+        } else {
+            let text = bloodpad.config.set_app_removed(s.layout_text, app_name, at, false)?
+            bloodpad.config.change_app_zone(text, app_name, at.layer, change)?
+        }
+    }
+    let _ = s.put_layout("${pretty(zone)} in $app_name", .None, after)
+}
+
+/// All shapes there are, built-in ones first.
+pub fn State.shape_names(s: State) -> Vec<str> {
+    let out = [n.clone() for n in bloodpad.core.BUILT_IN_SHAPES]
+    for x in s.learned { if !out.contains(x.name) { out.push(x.name.clone()) } }
+    out
+}
+
+/// The shapes that the chosen layer doesn't use yet.
+pub fn State.free_shapes(s: State) -> Vec<str> {
+    let .Some(l) = s.this_layer() else { return [] }
+    [n.clone() for n in s.shape_names() if !l.shapes.any({ x => x.shape == n })]
+}
+
+pub fn State.uses_shape(s: State, name: str) -> bool {
+    s.layout.layers.any({ l => l.shapes.any({ x => x.shape == name }) })
+        || s.layout.apps.any({ a => a.layers.any({ c => c.shapes.any({ x => x.shape == name }) }) })
+}
+
+fn State.use_shape(mut s: State, name: str) needs { std.sys.Fs } {
+    let .Some(l) = s.this_layer() else { return }
+    let spot = bloodpad.config.Spot { layer: l.name.clone() }
+    let after = try bloodpad.config.set_shape(s.layout_text, spot, name, .OpenApp("Safari"))
+    let _ = s.put_layout("add ${pretty(name)}", .None, after)
+}
+
+fn State.save_shape(mut s: State) needs { std.sys.Fs } {
+    let .Some(l) = s.lesson else { return }
+    let limits = bloodpad.core.ShapeLimits {}
+    let warned = l.warned
+    let problem = ""
+    match try bloodpad.core.LearnedShape.learn(l.name, l.samples.view_of(), bloodpad.core.SHAPE_ROTATION, limits) {
+        .Err(e) => problem = "${sentence(e.reason())}.",
+        .Ok(shape) => {
+            let set = bloodpad.core.ShapeSet.new(s.learned.view_of())
+            if bloodpad.core.BUILT_IN_SHAPES.any({ n => n == shape.name }) {
+                problem = "There is already a shape called ${pretty(shape.name)}. Choose another name."
+            } else if !warned && set.too_close(shape, limits) is .Some(close) {
+                problem = "This looks a lot like ${pretty(close.name)}, so the two may get mixed up. Draw something else, or save it anyway."
+            } else {
+                let shapes = [x.clone() for x in s.learned if x.name != shape.name]
+                shapes.push(shape.clone())
+                if s.put_shapes("learn ${pretty(shape.name)}", shapes) {
+                    s.lesson = .None
+                    if s.free_shapes().contains(shape.name) { s.use_shape(shape.name) }
+                }
+                return
+            }
+            s.change_lesson { mut l => l.warned = true }
+        },
+    }
+    s.change_lesson { mut l => l.problem = problem.clone() }
+}
+
+/// Watches the trackpad for what a lesson or the calibration waits for. `before` is how it was at the last look.
+pub fn State.watch(mut s: State, before_shapes: u64) needs { std.sys.Fs } {
+    if s.lesson is .Some(l) && s.live.shapes != before_shapes && l.samples.len() < bloodpad.core.SHAPE_SAMPLES {
+        let is_whole = !(s.live.seen is .Some(.NotWhole)) && !(s.live.seen is .Some(.TooShort))
+        let points = bloodpad.core.stroke_mm(s.live.stroke.view_of(), bloodpad.core.Settings {})
+        s.change_lesson { mut l =>
+            l.problem = if is_whole { "" } else { "That was too small, or not finished. Draw it again." }
+            if is_whole { l.samples.push(points.clone()) }
+        }
+    }
+    if s.presses is .Some(_) { s.watch_presses() }
+}
+
+fn State.watch_presses(mut s: State) needs { std.sys.Fs } {
+    let now: f64 = 0.0
+    for t in s.live.touches { if t.pressure > now { now = t.pressure } }
+    let taken = std.mem.replace(mut s.presses, .None)
+    let .Some(p) = move taken else { return }
+    if now > 0.0 {
+        p.peak = std.num.max(p.peak, now)
+        s.presses = .Some(move p)
+        return
+    }
+    if p.peak > 0.0 {
+        if p.light.len() < bloodpad.core.LEAST_PRESSES { p.light.push(p.peak) } else { p.firm.push(p.peak) }
+        p.peak = 0.0
+    }
+    if p.firm.len() < bloodpad.core.LEAST_PRESSES {
+        s.presses = .Some(move p)
+        return
+    }
+    match try bloodpad.core.FirmLevel.calibrate(p.light, p.firm) {
+        .Ok(level) => if s.put_settings("firm press", bloodpad.config.Settings { firm_on: whole(level.on, 1000.0), firm_off: whole(level.off, 1000.0), ..s.settings.clone() }) {
+            s.message = "Saved. A firm press is now anything above ${number(level.on, if level.on < 10.0 { 2 } else { 0 })}."
+        },
+        .Err(_) => s.presses = .Some(Presses { problem: "The light and the firm presses were too much alike. Try again, with a clear difference." }),
+    }
+}
+
+priv fn is_whole(n: f64) -> bool { n.floor() == n }
+
+/// The text a field shows: what is typed, or `saved`.
+pub fn State.text_in(s: State, field: Field, saved: str) -> str { if s.draft is .Some(d) && d.field == field { d.text.clone() } else { saved.clone() } }
+
+/// Saves what was typed. False when that isn't possible: then the field keeps it, and says why.
+fn State.commit(mut s: State) -> bool needs { std.sys.Fs } {
+    let taken = std.mem.replace(mut s.draft, .None)
+    let .Some(d) = move taken else { return true }
+    s.message = ""
+    let text: str = d.text.trim()
+    // What is shown is rounded, so saving it again would change the number.
+    if d.was is .Some(was) && was.trim() == text { return true }
+    let problem = s.save_field(d.field, text)
+    if problem.is_empty() { return true }
+    s.message = problem.clone()
+    s.draft = .Some(Draft { problem, ..d })
+    false
+}
+
+/// `text` as a number, with a comma or a point, and with or without "%", "s" or "mm" behind it.
+pub fn typed_number(text: str) -> Option<f64> {
+    let plain = text.replace(",", ".").replace("%", "").replace("ms", "").replace("mm", "").replace("s", "").replace("×", "").trim()
+    let x = try std.num.parse_f64(plain)
+    if x is .Ok(n) && n.is_finite() { .Some(n) } else { .None }
+}
+
+/// The name that a field shows with `pretty`.
+priv fn State.name_in(s: State, field: Field) -> Option<str> {
+    match field {
+        .LayerName => if s.this_layer() is .Some(l) { .Some(l.name.clone()) } else { .None },
+        .ZoneName => if s.this_zone() is .Some(z) { .Some(z.name.clone()) } else { .None },
+        .MacroName => if s.this_macro() is .Some(m) { .Some(m.name.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Takes the keys that a field waited for, as if they had been typed.
+fn State.record(mut s: State, keys: str) needs { std.sys.Fs } {
+    let field = std.mem.replace(mut s.recording, .None)
+    let .Some(f) = field else { return }
+    if keys.is_empty() { return }
+    s.draft = .Some(Draft { field: f, text: keys.clone() })
+    let _ = s.commit()
+}
+
+/// Saves one field. Gives back what is wrong, or "".
+fn State.save_field(mut s: State, field: Field, text: str) -> str needs { std.sys.Fs } {
+    let f: Option<Field> = .Some(field.clone())
+    let value = typed_number(text)
+    // Names are shown in a nicer way than they are saved. The same one again is no change.
+    if s.name_in(field) is .Some(now) && pretty(now) == text { return "" }
+    let needs_number = field is .Rect(_) | .Step | .Sensitivity | .MacroSeconds | .Wait(_) | .Limit(_) | .Own { .. }
+    if needs_number && value is .None { return "This has to be a number." }
+    let n = value ?? 0.0
+    match field {
+        .LayerName => if s.this_layer() is .Some(l) {
+            let after = try bloodpad.config.rename_layer(s.layout_text, l.name.clone(), plain(text))
+            let _ = s.put_layout("name of the pad", f, after)
+        },
+        .ZoneName => if s.zone_at() is .Some(at) {
+            let after = try bloodpad.config.rename_zone(s.layout_text, at, plain(text))
+            let _ = s.put_layout("name of the zone", f, after)
+        },
+        .Rect(side) => s.change_zone("position", f) { mut z => set_side(mut z.rect, side, n / 100.0) },
+        .Step => s.change_zone("step", f) { mut z => z.step = n / 100.0 },
+        .Sensitivity => s.change_zone("sensitivity", f) { mut z => z.sensitivity = n },
+        .ActionText(of) => {
+            if text.is_empty() { return "This can't be empty." }
+            if s.action_of(of) is .Some(.Keys(_)) && (try bloodpad.actions.parse_keys(text, s.keys)) is .Err(e) { return "${sentence(e.reason)}." }
+            if s.action_of(of) is .Some(a) { let _ = s.put_action(of, with_text(a, text), f) }
+        },
+        .Own { of, side } => {
+            let problem = s.set_own(of, side, n, field)
+            if !problem.is_empty() { return problem }
+        },
+        .SlideKey { of, up } => {
+            if text.is_empty() { return "This can't be empty." }
+            if (try bloodpad.actions.parse_keys(text, s.keys)) is .Err(e) { return "${sentence(e.reason)}." }
+            let keys: Option<str> = .Some(text.clone())
+            if of is .AppZone(zone) {
+                let c = s.app_zone(zone)
+                if up { c.up = keys } else { c.down = keys }
+                let _ = s.change_app_zone(c, f)
+            } else {
+                s.change_zone("keys", f) { mut z => if up { z.up = keys.clone() } else { z.down = keys.clone() } }
+            }
+        },
+        .ShapeName => {
+            let name = plain(text)
+            s.change_lesson { mut l =>
+                l.name = name.clone()
+                l.warned = false
+                l.problem = ""
+            }
+        },
+        .AppName => if s.this_app() is .Some(a) {
+            let after = try bloodpad.config.rename_app(s.layout_text, a.name.clone(), text)
+            let _ = s.put_layout("name of the app", f, after)
+        },
+        .MacroName => if s.this_macro() is .Some(m) {
+            let after = try bloodpad.config.rename_macro(s.layout_text, m.name.clone(), plain(text))
+            let _ = s.put_layout("name of the macro", f, after)
+        },
+        .MacroSeconds => s.change_macro("time limit", f) { mut m => m.timeout_ms = std.num.clamp(n * 1000.0, 0.0, 1000000.0).to_u64() },
+        .Limit(knob) => {
+            if knob is .IdleLimit | .HoldLimit && !is_whole(n) { return "Only whole seconds, please." }
+            let to = s.settings.clone()
+            let ms = std.num.clamp(n * 1000.0 + 0.5, 0.0, 1000000.0).to_u64()
+            match knob {
+                .IdleLimit => to.idle_limit_s = ms / 1000,
+                .HoldLimit => to.hold_limit_s = ms / 1000,
+                .PalmSize => to.palm_size = n,
+                .PalmWidth => to.palm_width = n,
+                .MapDelay => to.map_ms = ms,
+                .DoubleTime => to.double_ms = ms,
+                .LongTime => to.long_ms = ms,
+            }
+            let _ = s.put_settings("a limit", to)
+        },
+        .Wait(at) => if !is_whole(n) { return "Only whole milliseconds, please." } else { s.change_macro("wait", f) { mut m => set_step(mut m, at, .Wait(std.num.clamp(n, 0.0, 1000000.0).to_u64())) } },
+    }
+    s.message.clone()
+}

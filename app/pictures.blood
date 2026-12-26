@@ -1,0 +1,402 @@
+/// Draws the windows into PNG files, without showing any: for the README, and to look at the design.
+namespace bloodpad.app
+
+priv struct Scene { name: str, window: Win, dark: bool }
+
+priv const SCENES: [Scene; 81] = [
+    Scene { name: "zones", window: .Settings, dark: true },
+    Scene { name: "zones-light", window: .Settings, dark: false },
+    Scene { name: "zones-button", window: .Settings, dark: true },
+    Scene { name: "zones-more", window: .Settings, dark: true },
+    Scene { name: "zones-more-light", window: .Settings, dark: false },
+    Scene { name: "zones-narrow", window: .Settings, dark: true },
+    Scene { name: "zones-narrow-light", window: .Settings, dark: false },
+    Scene { name: "zones-small", window: .Settings, dark: true },
+    Scene { name: "zones-small-light", window: .Settings, dark: false },
+    Scene { name: "ready-small", window: .Settings, dark: true },
+    Scene { name: "shapes-small", window: .Settings, dark: true },
+    Scene { name: "apps-small", window: .Settings, dark: true },
+    Scene { name: "macros-small", window: .Settings, dark: true },
+    Scene { name: "general-small", window: .Settings, dark: true },
+    Scene { name: "places-small", window: .Settings, dark: true },
+    Scene { name: "zones-wide", window: .Settings, dark: true },
+    Scene { name: "hold-keys", window: .Settings, dark: true },
+    Scene { name: "hold-keys-light", window: .Settings, dark: false },
+    Scene { name: "zone-list", window: .Settings, dark: true },
+    Scene { name: "advanced", window: .Settings, dark: true },
+    Scene { name: "advanced-light", window: .Settings, dark: false },
+    Scene { name: "apps-light", window: .Settings, dark: false },
+    Scene { name: "shapes-light", window: .Settings, dark: false },
+    Scene { name: "general-narrow", window: .Settings, dark: true },
+    Scene { name: "macros-more", window: .Settings, dark: true },
+    Scene { name: "zones-error", window: .Settings, dark: true },
+    Scene { name: "zones-keys", window: .Settings, dark: true },
+    Scene { name: "zones-keys-light", window: .Settings, dark: false },
+    Scene { name: "zones-record", window: .Settings, dark: true },
+    Scene { name: "zones-taps", window: .Settings, dark: true },
+    Scene { name: "zones-taps-light", window: .Settings, dark: false },
+    Scene { name: "ready", window: .Settings, dark: true },
+    Scene { name: "ready-light", window: .Settings, dark: false },
+    Scene { name: "ready-choose", window: .Settings, dark: true },
+    Scene { name: "ready-added", window: .Settings, dark: true },
+    Scene { name: "list-edge", window: .Settings, dark: true },
+    Scene { name: "list-edge-light", window: .Settings, dark: false },
+    Scene { name: "app-list", window: .Settings, dark: true },
+    Scene { name: "app-list-open", window: .Settings, dark: true },
+    Scene { name: "app-list-light", window: .Settings, dark: false },
+    Scene { name: "app-missing", window: .Settings, dark: true },
+    Scene { name: "places", window: .Settings, dark: true },
+    Scene { name: "places-light", window: .Settings, dark: false },
+    Scene { name: "places-end", window: .Settings, dark: true },
+    Scene { name: "places-third", window: .Settings, dark: true },
+    Scene { name: "own-place", window: .Settings, dark: true },
+    Scene { name: "own-place-light", window: .Settings, dark: false },
+    Scene { name: "own-place-error", window: .Settings, dark: true },
+    Scene { name: "macro-place", window: .Settings, dark: true },
+    Scene { name: "ready-thirds", window: .Settings, dark: true },
+    Scene { name: "shapes", window: .Settings, dark: true },
+    Scene { name: "learn", window: .Settings, dark: true },
+    Scene { name: "learn-light", window: .Settings, dark: false },
+    Scene { name: "apps", window: .Settings, dark: true },
+    Scene { name: "macros", window: .Settings, dark: true },
+    Scene { name: "macros-light", window: .Settings, dark: false },
+    Scene { name: "macro-side", window: .Settings, dark: true },
+    Scene { name: "macro-side-light", window: .Settings, dark: false },
+    Scene { name: "general", window: .Settings, dark: true },
+    Scene { name: "general-light", window: .Settings, dark: false },
+    Scene { name: "general-quiet", window: .Settings, dark: true },
+    Scene { name: "macro-app", window: .Settings, dark: true },
+    Scene { name: "problems", window: .Settings, dark: true },
+    Scene { name: "viewer", window: .Viewer, dark: true },
+    Scene { name: "viewer-light", window: .Viewer, dark: false },
+    Scene { name: "welcome", window: .Welcome, dark: true },
+    Scene { name: "welcome-light", window: .Welcome, dark: false },
+    Scene { name: "welcome-first", window: .Welcome, dark: true },
+    Scene { name: "welcome-first-light", window: .Welcome, dark: false },
+    Scene { name: "overlay-volume", window: .Overlay, dark: true },
+    Scene { name: "overlay-button", window: .Overlay, dark: true },
+    Scene { name: "overlay-long", window: .Overlay, dark: true },
+    Scene { name: "overlay-app", window: .Overlay, dark: true },
+    Scene { name: "overlay-place", window: .Overlay, dark: true },
+    Scene { name: "overlay-thirds-map", window: .Overlay, dark: true },
+    Scene { name: "overlay-keys", window: .Overlay, dark: true },
+    Scene { name: "overlay-ready-map", window: .Overlay, dark: true },
+    Scene { name: "overlay-stroke", window: .Overlay, dark: true },
+    Scene { name: "overlay-unknown", window: .Overlay, dark: true },
+    Scene { name: "overlay-map", window: .Overlay, dark: true },
+    Scene { name: "overlay-note", window: .Overlay, dark: true },
+]
+
+/// Points of a check mark, as fractions of the trackpad.
+priv fn check_mark() -> Vec<bloodpad.core.Point> {
+    let out: Vec<bloodpad.core.Point> = []
+    for i in 0..12 { out.push(bloodpad.core.Point { x: 0.34 + i.to_f64() * 0.009, y: 0.52 + i.to_f64() * 0.017 }) }
+    for i in 0..24 { out.push(bloodpad.core.Point { x: 0.44 + i.to_f64() * 0.0095, y: 0.71 - i.to_f64() * 0.02 }) }
+    out
+}
+
+priv fn touch(x: f64, y: f64, pressure: f64, zone: u64) -> bloodpad.session.Touch {
+    bloodpad.session.Touch { at: bloodpad.core.Point { x, y }, pressure, zone: .Some(zone), is_firm: pressure > 157.0, is_palm: false }
+}
+
+priv fn zone_of(s: State, kind: bloodpad.core.Kind) -> u64 { if s.this_layer() is .Some(l) { l.zones.find_index({ z => z.kind == kind }) ?? 0 } else { 0 } }
+
+/// Chooses the button of the pad, and lets a tap on it do this.
+priv fn State.give_button(mut s: State, a: bloodpad.core.Action) {
+    let at = zone_of(s, .Button)
+    s.zone = .Some(at)
+    for l in mut s.layout.layers { if at < l.zones.len() && l.zones[at].kind is .Button { l.zones[at].action = .Some(a.clone()) } }
+}
+
+/// As if this ready-made pad had been added.
+priv fn State.show_ready(mut s: State, at: u64) {
+    let pads = bloodpad.config.ready_pads()
+    if at < pads.len() {
+        s.layout.layers.push(pads[at].clone())
+        s.layer = s.layout.layers.len() - 1
+        s.zone = .Some(0)
+    }
+}
+
+/// Apps that every Mac has, so that a picture never shows what somebody installed.
+priv fn mac_apps() -> Vec<AppFile> {
+    let out = [AppFile { name: "Safari", bundle_id: "com.apple.Safari", path: "/System/Cryptexes/App/System/Applications/Safari.app" }]
+    for (name, id) in [
+        ("App Store", "AppStore"), ("Books", "iBooksX"), ("Calculator", "calculator"), ("Calendar", "iCal"), ("Clock", "clock"), ("Contacts", "AddressBook"), ("FaceTime", "FaceTime"),
+        ("Mail", "mail"), ("Maps", "Maps"), ("Messages", "MobileSMS"), ("Music", "Music"), ("Notes", "Notes"), ("Photos", "Photos"), ("Podcasts", "podcasts"), ("Preview", "Preview"),
+        ("Reminders", "reminders"), ("Shortcuts", "shortcuts"), ("Stickies", "Stickies"), ("System Settings", "systempreferences"), ("TextEdit", "TextEdit"), ("Weather", "weather"),
+    ] { out.push(AppFile { name: name.clone(), bundle_id: "com.apple.$id", path: "/System/Applications/$name.app" }) }
+    out
+}
+
+/// Opens a list as a click on its field would, where the field is now.
+priv fn State.open_from(mut s: State, of: ListKind, field: ui.Id) {
+    let window = ui.Size { w: s.settings_width, h: s.settings_h }
+    let w = ui.Scene.open<Msg>(1024, window.w, window.h)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+    s.open_list(of, if w.rect_of(field) is .Some(r) { .Some(Anchor.new(r, window)) } else { .None }, field)
+}
+
+priv fn content() -> ui.Id { ui.key("root").child("main").child("page").child("middle").child("content") }
+
+/// The row with the name of the page.
+priv fn top() -> ui.Id { ui.key("root").child("main").child("top") }
+
+/// Puts `s` into the state that a picture shows.
+fn State.pose(mut s: State, name: str) {
+    s.live = Now { volume: .Some(0.62), brightness: .Some(0.8) }
+    if s.this_layer() is .Some(l) { s.live.layer = .Some(l.to_owned()) }
+    s.overlay_at = .Some(ui.app.Point { x: 0.0, y: 0.0 })
+    s.apps = mac_apps()
+    s.knows_apps = true
+    s.running = [RunningApp { name: "Music", bundle_id: "com.apple.Music" }, RunningApp { name: "Safari", bundle_id: "com.apple.Safari" }]
+    let slider = if s.this_layer() is .Some(l) { l.zones.find_index({ z => z.name == "volume" }) ?? 0 } else { 0 }
+    s.live.touches = [touch(0.95, 0.4, 90.0, slider)]
+    match name {
+        "zones-button" => s.zone = .Some(zone_of(s, .Button)),
+        "zones-error" => {
+            s.more = true
+            s.settings_h = 1000.0
+            s.draft = .Some(Draft { field: .Step, text: "a lot", problem: "This has to be a number." })
+            s.message = "This has to be a number."
+        },
+        "zones-keys" | "zones-keys-light" | "zones-record" => {
+            s.show_ready(3)
+            s.zone = .Some(0)
+            s.settings_h = 820.0
+            if name == "zones-record" { s.recording = .Some(.SlideKey { of: .Zone, up: true }) }
+        },
+        "zones-more" | "zones-more-light" => {
+            s.zone = .Some(slider)
+            s.more = true
+            s.settings_h = 1240.0
+            s.near = .Some(content().child("zone").child("sensitivity").child("field").child("value").child("text"))
+        },
+        "zones-narrow" | "zones-narrow-light" => {
+            s.zone = .Some(zone_of(s, .Button))
+            s.settings_width = 820.0
+            s.settings_h = 560.0
+        },
+        // As small as the window can get.
+        "zones-small" | "zones-small-light" | "ready-small" | "shapes-small" | "apps-small" | "macros-small" | "general-small" | "places-small" => {
+            s.settings_width = 820.0
+            s.settings_h = 460.0
+            match name {
+                "ready-small" => s.ready = bloodpad.config.ready_pads(),
+                "shapes-small" => s.page = .Shapes,
+                "apps-small" => s.page = .Apps,
+                "macros-small" => s.page = .Macros,
+                "general-small" => s.page = .General,
+                "places-small" => {
+                    s.give_button(.Window("first_third"))
+                    s.open_from(.WindowPlace(.Zone), content().child("zone").child("single").child("single-action").child("line").child("pick").child("action"))
+                },
+                _ => {},
+            }
+        },
+        "zones-wide" => {
+            s.settings_width = 1500.0
+            s.settings_h = 950.0
+        },
+        "hold-keys" | "hold-keys-light" => s.open_from(.HoldKeys, top().child("hold").child("action")),
+        "zone-list" => s.open_from(.Zone, content().child("which").child("zone").child("action")),
+        "general-narrow" => {
+            s.page = .General
+            s.settings_width = 820.0
+        },
+        "advanced" | "advanced-light" => {
+            s.page = .General
+            s.advanced = true
+            s.settings_h = 1240.0
+        },
+        "zones-taps" | "zones-taps-light" => {
+            s.zone = .Some(zone_of(s, .Button))
+            s.settings_h = 820.0
+            for l in mut s.layout.layers {
+                for z in mut l.zones {
+                    if z.kind is .Button {
+                        z.double = .Some(.Media(.Mute))
+                        z.long = .Some(.OpenApp("Music"))
+                    }
+                }
+            }
+        },
+        "ready" | "ready-light" => {
+            s.ready = bloodpad.config.ready_pads()
+            s.settings_h = 1240.0
+        },
+        "ready-choose" => {
+            s.ready = bloodpad.config.ready_pads()
+            for k in EASY_HOLDS { s.layout.layers.push(bloodpad.core.Layer { name: k.name(), hold: [k], zones: [], shapes: [] }) }
+            s.open_from(.Hold, top().child("choice").child("action"))
+        },
+        "ready-added" => {
+            s.show_ready(2)
+            s.message = "Added. Hold Right ⌥ to open it."
+        },
+        "list-edge" | "list-edge-light" => {
+            s.zone = .Some(zone_of(s, .Button))
+            s.settings_h = 720.0
+            s.open_from(.Kind(.Zone), content().child("zone").child("single").child("single-action").child("line").child("kind").child("action"))
+            s.move_in_list(.MarkBy(1))
+        },
+        "app-list" | "app-list-open" | "app-list-light" | "app-missing" => {
+            s.give_button(.OpenApp(if name == "app-missing" { "Winamp" } else { "Safari" }))
+            s.settings_h = 900.0
+            if name != "app-missing" {
+                s.open_from(.OpenApp(.Zone), content().child("zone").child("single").child("single-action").child("line").child("app").child("action"))
+                if name != "app-list-open" { s.move_in_list(.Filter("s")) }
+            }
+        },
+        "places" | "places-light" | "places-end" | "places-third" => {
+            s.give_button(.Window(if name == "places-end" { "mission_control" } else { "right_half" }))
+            s.open_from(.WindowPlace(.Zone), content().child("zone").child("single").child("single-action").child("line").child("pick").child("action"))
+            if name == "places-third" { s.move_in_list(.Filter("third")) }
+        },
+        "own-place" | "own-place-light" | "own-place-error" => {
+            s.give_button(.WindowAt { x: 0.0, y: 10.0, width: 60.0, height: 80.0 })
+            s.settings_h = 820.0
+            if name == "own-place-error" {
+                s.message = own_problem([50.0, 10.0, 60.0, 80.0], 0)
+                s.draft = .Some(Draft { field: .Own { of: .Zone, side: 0 }, text: "50", problem: s.message.clone() })
+            }
+        },
+        "macro-place" => {
+            s.page = .Macros
+            for m in mut s.layout.macros {
+                m.steps.push(.Run(.Window("bottom_centre_sixth")))
+                m.steps.push(.IfApp { app: "com.apple.Notes", action: .WindowAt { x: 25.0, y: 0.0, width: 50.0, height: 100.0 } })
+            }
+            s.settings_h = 820.0
+        },
+        "ready-thirds" => s.show_ready(4),
+        "overlay-place" => {
+            s.overlay.card = .Some(.Press { name: "Last third", what: "Window: Last third", done: true })
+            s.overlay.place = place_glyph(.Some(.Window("last_third")))
+        },
+        "overlay-thirds-map" => {
+            s.show_ready(4)
+            if s.this_layer() is .Some(l) { s.live.layer = .Some(l.to_owned()) }
+            s.overlay.card = .Some(.Map)
+        },
+        "macro-app" => {
+            s.page = .Macros
+            for m in mut s.layout.macros { m.steps.push(.IfApp { app: "com.apple.Notes", action: .Keys("cmd+n") }) }
+        },
+        "overlay-app" => {
+            s.overlay.card = .Some(.Press { name: "Browser", what: "Open Safari", done: true })
+            s.overlay.app = "Safari"
+        },
+        "overlay-long" => s.overlay.card = .Some(.Press { name: "Play / pause", what: "Open Music", done: true }),
+        "overlay-keys" => s.overlay.card = .Some(.Slide { name: "Undo / redo", control: .Keys, keys: "⌘Z  ⇧⌘Z", key: "⌘Z" }),
+        "overlay-ready-map" => {
+            s.show_ready(3)
+            if s.this_layer() is .Some(l) { s.live.layer = .Some(l.to_owned()) }
+            s.overlay.card = .Some(.Map)
+        },
+        "shapes" | "shapes-light" => s.page = .Shapes,
+        "learn" | "learn-light" => {
+            s.page = .Shapes
+            let one = bloodpad.core.stroke_mm(check_mark().view_of(), bloodpad.core.Settings {})
+            s.lesson = .Some(Lesson { samples: [one.clone(), one.clone()] })
+        },
+        "apps" | "apps-light" => s.page = .Apps,
+        "macros" | "macros-light" => s.page = .Macros,
+        // The example of the README.
+        "macro-side" | "macro-side-light" => {
+            s.page = .Macros
+            s.r#macro = 1
+        },
+        "macros-more" => {
+            s.page = .Macros
+            s.more = true
+        },
+        "general" | "general-light" | "general-quiet" => {
+            s.page = .General
+            s.settings.overlay = name != "general-quiet"
+            s.login = .Off
+        },
+        "problems" => {
+            s.page = .Problems
+            s.problems = [bloodpad.config.Note { file: "layout.toml", line: 14, col: 1, reason: "two zones are called \"volume\"" }]
+            s.hints = [bloodpad.config.Note { file: "layout.toml", line: 31, col: 1, reason: "scripts are off, so this action does nothing" }]
+            s.failures = ["Open Winamp: there is no app with this name", "Shell: scripts are off"]
+        },
+        "viewer" | "viewer-light" => {
+            s.live.stroke = check_mark()
+            s.live.touches.push(touch(0.67, 0.23, 70.0, zone_of(s, .Draw)))
+            s.live.seen = .Some(.Recognized { name: "check", score: 0.91 })
+            s.outcomes = [
+                bloodpad.actions.Outcome { action: "open_app Notes", how: .Ok, reason: "" }, bloodpad.actions.Outcome { action: "shell", how: .Refused, reason: "scripts are off" },
+            ]
+        },
+        "welcome" => {
+            s.can_control = false
+            s.can_reopen = true
+        },
+        "welcome-light" => {
+            s.live.opened = 1
+            s.can_listen = false
+            s.can_reopen = true
+        },
+        // As a new user sees it.
+        "welcome-first" | "welcome-first-light" => {
+            s.can_listen = false
+            s.can_control = false
+            s.can_reopen = true
+        },
+        "overlay-volume" => s.overlay.card = .Some(.Slide { name: "Volume", control: .Volume }),
+        "overlay-button" => s.overlay.card = .Some(.Press { name: "Play pause", what: "Play or pause", done: true }),
+        "overlay-stroke" => {
+            s.live.stroke = check_mark()
+            s.overlay.card = .Some(.Stroke { label: "Check", what: "Open Notes", good: true })
+        },
+        "overlay-unknown" => {
+            s.live.stroke = check_mark()
+            s.overlay.card = .Some(.Stroke { label: "Not clear. Caret?", what: "", good: false })
+        },
+        "overlay-map" => s.overlay.card = .Some(.Map),
+        "overlay-note" => s.overlay.card = .Some(.Note("Scripts are off. Turn them on in the settings.")),
+        _ => {},
+    }
+}
+
+/// Writes one PNG per scene into `to`. The layout comes from `from`. Gives back how many could not be made.
+pub fn draw_pictures(from: str, to: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let failed: u64 = 0
+    for scene in SCENES {
+        let opened = try bloodpad.config.Folder.open(from)
+        let folder = match move opened {
+            .Ok(f) => f,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(first_problem(e))
+                return SCENES.len()
+            },
+        }
+        let s = State.open(move folder)
+        s.dark = scene.dark
+        s.settings_open = scene.window is .Settings
+        s.viewer_open = scene.window is .Viewer
+        s.welcome_open = scene.window is .Welcome
+        s.overlay_open = scene.window is .Overlay
+        s.pose(scene.name)
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        // The second turn has the sizes that the first one measured.
+        for _ in 0..3 {
+            place_windows(mut s, mut r)
+            r.invalidate(scene.window)
+            r.wake_now()
+            let _ = r.next(mut s, shell, draw, { mut _s, move _msg, mut _cmds => {} })
+        }
+        let ok = false
+        let path = std.path.join(to, "${scene.name}.png")
+        let _ = r.with_window(scene.window) { mut w => ok = w.screenshot(path) }
+        r.close()
+        if !ok {
+            failed += 1
+            std.sys.Stdio.eprintln("no picture of ${scene.name}")
+        }
+    }
+    failed
+}

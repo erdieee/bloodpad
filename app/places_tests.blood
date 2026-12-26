@@ -1,0 +1,180 @@
+/// The places for windows in the settings: the list, their pictures, and a place with own numbers.
+namespace bloodpad.app
+
+priv fn on_button(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        send(mut s, .PickZone(zone_of(s, .Button)))
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+priv fn names(s: State, of: Target, typed: str) -> Vec<str> { [e.label.clone() for e in s.entries(.WindowPlace(of.clone()), typed) if !e.is_head] }
+
+priv fn heads(s: State, of: Target, typed: str) -> Vec<str> { [e.label.clone() for e in s.entries(.WindowPlace(of.clone()), typed) if e.is_head] }
+
+test "the list has every place once, in its group, each with a picture" {
+    provide { std.sys.Host } {
+        on_button { mut s =>
+            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            let all = s.entries(.WindowPlace(.Zone))
+            assert heads(s, .Zone, "") == ["Halves", "Quarters", "Thirds", "Fourths", "Sixths", "Size", "Move", "Window and tabs", "The whole Mac"]
+            assert all.len() == bloodpad.core.WINDOW_PLACES.len() + 1 + 9 && all[0].label == "Own place…"
+            assert all.all({ e => e.is_head || e.sign is .Some(_) })
+            assert [e.label.clone() for e in all if e.is_on] == ["Left half"]
+            // No picture stands for two places.
+            for i in 0..all.len() { for k in 0..i { assert all[i].is_head || all[k].is_head || all[i].sign != all[k].sign } }
+        }
+    }
+}
+
+test "typing shows only the places that fit, by name or by group" {
+    provide { std.sys.Host } {
+        on_button { mut s =>
+            let thirds = names(s, .Zone, "third")
+            for name in ["First third", "Centre third", "Last third", "First two thirds", "Centre two thirds", "Last two thirds"] { assert thirds.contains(name) }
+            assert !thirds.contains("Left half") && !thirds.contains("Larger")
+            assert names(s, .Zone, " Top  six") == ["Top left sixth", "Top centre sixth", "Top right sixth"] && heads(s, .Zone, "top six") == ["Sixths"]
+            assert names(s, .Zone, "halves").len() == 5
+            // Both spellings, also half typed, and the names of the layout file.
+            for text in ["center third", "centre third", "cent third"] { assert names(s, .Zone, text).contains("Centre third") }
+            for text in ["maximise", "maximize", "maxi"] { assert names(s, .Zone, text).contains("Full size") }
+            assert names(s, .Zone, "expose") == ["App Exposé"] && names(s, .Zone, "own").contains("Own place…")
+            assert s.entries(.WindowPlace(.Zone), "nowhere").is_empty()
+        }
+    }
+}
+
+test "typing and Return choose a place, and the arrows never stop at a title" {
+    provide { std.sys.Host } {
+        on_button { mut s =>
+            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            let d = Desk.new(mut s)
+            d.click_on(mut s, chooser("pick"))
+            assert s.list is .Some(o) && o.of == .WindowPlace(.Zone) && marked_label(s) == "Left half" && d.w.focused() == list_keys()
+            d.does(mut s, .Commit { text: "third" })
+            assert s.list is .Some(o) && o.typed == "third" && marked_label(s) == "First third"
+            for _ in 0..3u64 { d.key(mut s, .Up) }
+            assert marked_label(s) == "First third"
+            for _ in 0..40u64 {
+                d.key(mut s, .Down)
+                assert s.list is .Some(o) && o.mark is .Some(i) && !s.entries(o.of, o.typed)[i].is_head
+            }
+            for _ in 0..40u64 { d.key(mut s, .Up) }
+            d.key(mut s, .Down)
+            d.key(mut s, .Down)
+            d.key(mut s, .Enter)
+            assert s.list is .None && s.action_of(.Zone) == .Some(.Window("last_third")) && d.w.focused() == chooser("pick")
+            // Nothing fits: Return does nothing bad.
+            d.click_on(mut s, chooser("pick"))
+            d.does(mut s, .Commit { text: "nowhere" })
+            d.key(mut s, .Enter)
+            assert s.action_of(.Zone) == .Some(.Window("last_third"))
+        }
+    }
+}
+
+/// Where the four numbers are, below what a tap does.
+priv fn own_part(name: str) -> ui.Id { content().child("zone").child("single-note-place").child("place").child("numbers").child(if name == "Left" || name == "Top" { "start" } else { "size" }).child(name).child("field").child("text") }
+
+test "an own place begins where the window would be, and a wrong number never gets into the layout" {
+    provide { std.sys.Host } {
+        on_button { mut s =>
+            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            send(mut s, .ActionPick { of: .Zone, at: place_at("last_third") ?? 0 })
+            send(mut s, .OwnPlace(.Zone))
+            assert s.message == "" && s.action_of(.Zone) == .Some(.WindowAt { x: 66.67, y: 0.0, width: 33.33, height: 100.0 })
+            let good = s.layout_text.clone()
+            for (side, text, want) in [
+                (0u64, "80", "Left and width together can't be more than 100 %. Make the width smaller first."), (2, "50 %", "Left and width together can't be more than 100 %."),
+                (1, "5", "Top and height together can't be more than 100 %. Make the height smaller first."), (0, "-1", "This goes from 0 to 100 %."), (2, "0", "This goes from 1 to 100 %."),
+                (3, "101", "This goes from 1 to 100 %."), (3, "tall", "This has to be a number."), (3, "", "This has to be a number."),
+            ] {
+                type_in(mut s, .Own { of: .Zone, side }, text)
+                assert s.message == want && s.layout_text == good && s.draft is .Some(d) && d.problem == want
+                assert (try bloodpad.config.read_layout(s.folder.read(bloodpad.config.LAYOUT_TOML) ?? "", bloodpad.config.LAYOUT_TOML)).is_ok()
+            }
+            s.draft = .None
+            for (side, text) in [(2u64, "25,5 %"), (0, "12.25"), (3, "50"), (1, "50")] {
+                type_in(mut s, .Own { of: .Zone, side }, text)
+                assert s.message == ""
+            }
+            assert on_disk(s).layers[0].zones[s.zone ?? 0].action == .Some(.WindowAt { x: 12.25, y: 50.0, width: 25.5, height: 50.0 })
+            // The arrow keys stop at the edge of the screen.
+            for _ in 0..80u64 { send(mut s, .Nudge { field: .Own { of: .Zone, side: 0 }, by: 1.0 }) }
+            send(mut s, .Nudge { field: .Own { of: .Zone, side: 1 }, by: 1.0 })
+            assert s.message == "" && s.action_of(.Zone) == .Some(.WindowAt { x: 74.5, y: 50.0, width: 25.5, height: 50.0 })
+            for _ in 0..120u64 { send(mut s, .Nudge { field: .Own { of: .Zone, side: 2 }, by: -1.0 }) }
+            assert s.action_of(.Zone) is .Some(.WindowAt { width, .. }) && width == 1.0
+        }
+    }
+}
+
+test "an own place shows its picture and numbers, and gives way to another place again" {
+    provide { std.sys.Host } {
+        on_button { mut s =>
+            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            let d = Desk.new(mut s, TALL)
+            assert d.w.rect_of(own_part("Left")) is .None
+            d.click_on(mut s, chooser("pick"))
+            d.does(mut s, .Commit { text: "own" })
+            d.key(mut s, .Enter)
+            for name in OWN_NAMES { assert d.w.rect_of(own_part(name)) is .Some(_) }
+            assert s.entries(.WindowPlace(.Zone))[0].is_on && s.entries(.WindowPlace(.Zone))[0].label == OWN_PLACE
+            // The picture follows what is typed, as long as it is possible.
+            send(mut s, .Typed { field: .Own { of: .Zone, side: 2 }, text: "30" })
+            assert s.own_shown(.Zone) is .Some(.Area(r)) && r.w == 0.3
+            send(mut s, .Typed { field: .Own { of: .Zone, side: 2 }, text: "300" })
+            assert s.own_shown(.Zone) is .Some(.Area(r)) && r.w == 0.5
+            // "Window" once more keeps it; another place takes over.
+            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            assert s.action_of(.Zone) is .Some(.WindowAt { .. })
+            send(mut s, .ActionPick { of: .Zone, at: place_at("larger") ?? 0 })
+            assert s.action_of(.Zone) == .Some(.Window("larger"))
+            // One without a part of the screen begins in the middle.
+            send(mut s, .OwnPlace(.Zone))
+            assert s.action_of(.Zone) == .Some(.WindowAt { x: 10.0, y: 10.0, width: 80.0, height: 80.0 })
+        }
+    }
+}
+
+test "a place can be chosen wherever an action is" {
+    provide { std.sys.Host } {
+        on_button { mut s =>
+            let button = if s.this_zone() is .Some(z) { z.name.clone() } else { "" }
+            let shape = s.free_shapes()[0].clone()
+            send(mut s, .AddShape(0))
+            send(mut s, .AddMacro)
+            send(mut s, .AddStep(0))
+            send(mut s, .AddStep(2))
+            let ends = if s.this_macro() is .Some(m) { m.steps.len() } else { 0 }
+            send(mut s, .AddApp { name: "Preview", bundle_id: "com.apple.Preview" })
+            send(mut s, .AppMode { zone: button.clone(), mode: 1 })
+            for of in [Target.Zone, .Double, .Long, .Shape(shape), .Step(0), .Step(ends - 1), .AppZone(button)] {
+                send(mut s, .ActionKind { of: of.clone(), kind: 6 })
+                send(mut s, .Menu { of: .WindowPlace(of.clone()) })
+                send(mut s, .Filter("last third"))
+                send(mut s, .TakeMarked)
+                assert s.message == "" && s.action_of(of) == .Some(.Window("last_third"))
+                send(mut s, .OwnPlace(of.clone()))
+                type_in(mut s, .Own { of: of.clone(), side: 2 }, "20")
+                assert s.message == "" && s.action_of(of) == .Some(.WindowAt { x: 66.67, y: 0.0, width: 20.0, height: 100.0 })
+            }
+        }
+    }
+}
+
+test "a card and the list of zones show the place" {
+    let area = bloodpad.core.WINDOW_PLACES[place_at("left_half") ?? 0].area
+    assert area is .Some(r) && place_glyph(.Some(.Window("left_half"))) == .Some(.Area(r))
+    assert place_glyph(.Some(.Window("center_third"))) is .Some(.Area(_)) && place_glyph(.Some(.Media(.Mute))) is .None && place_glyph(.Some(.Window("nowhere"))) is .None
+    let z = bloodpad.core.Zone { name: "a", kind: .Button, rect: SPOTS[0], action: .Some(.Window("smaller")) }
+    assert zone_glyph(z) == .Smaller && zone_glyph(bloodpad.core.Zone { action: .Some(.Media(.Mute)), ..z.clone() }) == .Tap
+    let o = Overlay {}
+    o.take_action(.Some(.Window("smaller")))
+    assert o.place == .Some(.Smaller) && o.app == ""
+    o.take_action(.Some(.OpenApp("Safari")))
+    assert o.place is .None && o.app == "Safari"
+}

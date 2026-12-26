@@ -1,0 +1,491 @@
+/// What the windows show, and what happens in them. No AppKit here: everything can be tried in a test.
+namespace bloodpad.app
+
+@derive(Copy, Eq, std.Show)
+pub enum Win { Settings, Viewer, Welcome, Overlay }
+
+@derive(Copy, Eq, std.Show)
+pub enum Page { Layers, Shapes, Apps, Macros, General, Problems }
+
+/// Something with an action that can be edited.
+@derive(Eq, std.Show)
+pub enum Target {
+    /// The chosen zone: a single tap.
+    Zone,
+    /// A double tap and a long press on the chosen zone.
+    Double,
+    Long,
+    /// What a shape does in the chosen layer.
+    Shape { name: str },
+    /// What the chosen app changes in a zone.
+    AppZone { zone: str },
+    /// A step of the chosen macro.
+    Step { at: u64 },
+}
+
+/// A text field. What is typed is saved on Return, after a pause, or when something else is done.
+@derive(Eq, std.Show)
+pub enum Field {
+    LayerName,
+    ZoneName,
+    /// 0 to 3: left, top, width and height in percent.
+    Rect { side: u64 },
+    Step,
+    Sensitivity,
+    ActionText { of: Target },
+    /// A number of a window place of one's own, in percent: `side` as in `Rect`.
+    Own { of: Target, side: u64 },
+    /// What a slider presses up or right, or with `up` false down or left. `of` is `Zone` or `AppZone`.
+    SlideKey { of: Target, up: bool },
+    ShapeName,
+    AppName,
+    MacroName,
+    MacroSeconds,
+    Wait { at: u64 },
+    /// A number in the general settings.
+    Limit { of: Knob },
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Flip { Fine, Reverse, Ticks, Scripts, Overlay, Cards, Map, Blocks, Dock, Login }
+
+/// A number in the general settings that goes up and down in steps.
+@derive(Copy, Eq, std.Show)
+pub enum Knob { IdleLimit, HoldLimit, PalmSize, PalmWidth, MapDelay, DoubleTime, LongTime }
+
+@derive(Copy, Eq, std.Show)
+pub enum Permission { Listen, Control }
+
+@derive(Eq, std.Show)
+pub enum Msg {
+    Go { page: Page },
+    /// Opens this list, or closes it. `at` is where its field is in the window, and `from` the field itself, to go back to.
+    Menu { of: ListKind, at: Option<Anchor> = .None, from: ui.Id = ui.NO_KEY },
+    CloseList,
+    /// This entry of the open list is the one that Return takes.
+    Mark { at: u64 },
+    /// Goes up or down in the open list, or scrolls it by some points.
+    MarkBy { rows: i64 },
+    ScrollBy { points: f32 },
+    /// Letters typed while a list without a field is open.
+    Letters { text: str, at_ns: u64 },
+    /// What is in the field of the open list now.
+    Filter { text: str },
+    TakeMarked,
+    /// `was` is what the field shows when nothing is typed.
+    Typed { field: Field, text: str, was: Option<str> = .None },
+    Enter,
+    Pause { count: u64 },
+    Undo,
+    Closed { window: Win },
+    /// The settings window got or lost the keyboard, or has another size.
+    Focused { is_on: bool, w: f32, h: f32 },
+    /// A text field got or lost the keyboard.
+    Near { field: ui.Id, on: bool },
+    /// No other field got it since then: see `State.nears`.
+    Far { count: u64 },
+    /// Shows or hides what is needed less often on this page.
+    ShowMore { on: bool },
+    /// The part of the general settings that few people need.
+    ShowAdvanced { on: bool },
+    PickLayer { at: u64 },
+    AddLayer,
+    DeleteLayer,
+    HoldKey { key: bloodpad.core.Modifier },
+    /// Exactly these keys open the pad.
+    SetHold { keys: Vec<bloodpad.core.Modifier> },
+    PickZone { at: u64 },
+    AddZone { kind: bloodpad.core.Kind },
+    DeleteZone,
+    SetKind { kind: bloodpad.core.Kind },
+    Place { at: u64 },
+    /// Moves a number of the zone up or down.
+    Nudge { field: Field, by: f64 },
+    SetControl { control: bloodpad.core.Control },
+    SetPress { press: bloodpad.core.Press },
+    SetFingers { count: u64 },
+    Flip { what: Flip },
+    Turn { knob: Knob, up: bool },
+    /// `kind` is a place in `ACTION_NAMES`.
+    ActionKind { of: Target, kind: u64 },
+    /// The media key, window place or macro.
+    ActionPick { of: Target, at: u64 },
+    /// A window place with own numbers.
+    OwnPlace { of: Target },
+    /// Gives a button a double tap or a long press, or takes it away.
+    RemoveTap { of: Target },
+    /// Waits for keys, to write them into this field.
+    Record { field: Field },
+    /// `keys` as in the layout file. "" when the waiting ended without any.
+    Recorded { keys: str },
+    SetHaptics { strength: bloodpad.core.HapticStrength },
+    /// The list of ready-made pads.
+    ShowReady,
+    HideReady,
+    /// A place in `State.free_holds`.
+    PickHold { at: u64 },
+    AddReady { at: u64 },
+    AddShape { at: u64 },
+    DeleteShape { name: str },
+    Learn,
+    StopLearning,
+    DropSample,
+    SaveShape,
+    ForgetShape { name: str },
+    PickApp { at: u64 },
+    /// Gives an app zones of its own.
+    AddApp { name: str, bundle_id: str },
+    DeleteApp,
+    /// 0 is as everywhere, 1 is different, 2 is off.
+    AppMode { zone: str, mode: u64 },
+    AppControl { zone: str, control: bloodpad.core.Control },
+    PickMacro { at: u64 },
+    AddMacro,
+    DeleteMacro,
+    /// 0 does something, 1 waits, 2 does something only while an app is in front.
+    AddStep { kind: u64 },
+    DeleteStep { at: u64 },
+    RaiseStep { at: u64 },
+    LowerStep { at: u64 },
+    StepAppPick { at: u64, bundle_id: str },
+    /// The app that an action opens, as a layout file has it.
+    PickOpenApp { of: Target, app: str },
+    SetSource { source: bloodpad.config.Source },
+    ResetLayout,
+    Calibrate,
+    StopCalibrating,
+    Ask { what: Permission },
+    OpenPrivacy { what: Permission },
+    /// Quits and starts again.
+    Reopen,
+    Welcomed,
+    OpenFolder,
+    OpenFile { file: str },
+    Reload,
+    ShowViewer,
+    ShowWelcome,
+    /// Time to look around: see `State.shell`.
+    Tick,
+}
+
+/// Work outside this process that the main loop does after a message.
+@derive(Eq, std.Show)
+pub enum Errand {
+    /// A file was saved: `bloodpad.config` shall look at once.
+    Look,
+    Reload,
+    Ask { what: Permission },
+    OpenPrivacy { what: Permission },
+    OpenFolder,
+    OpenFile { file: str },
+    /// The page with the newest version, in the browser.
+    OpenReleases,
+    Login { on: bool },
+    /// One tick of the trackpad, to feel how strong it is.
+    Feel { strength: bloodpad.core.HapticStrength },
+    /// The engine has to know about a change.
+    Apply,
+    /// Read again which apps this Mac has.
+    FindApps,
+}
+
+@derive(Eq)
+pub struct Draft { pub field: Field, pub text: str, pub problem: str = "", pub was: Option<str> = .None }
+
+/// What one step of undo puts back.
+@derive(Eq)
+priv enum Before {
+    File { name: str, before: str, after: str },
+    Shapes { before: Vec<bloodpad.core.LearnedShape> },
+}
+
+@derive(Eq)
+priv struct Undo { what: str, field: Option<Field>, place: Place, before: Before }
+
+/// What was chosen when a field was changed: layer, zone, app and macro.
+@derive(Copy, Eq)
+priv struct Place { layer: u64, zone: Option<u64>, app: u64, r#macro: u64 }
+
+priv const MOST_UNDO: u64 = 50
+
+/// A new shape on its way.
+@derive(Eq)
+pub struct Lesson {
+    pub name: str = "my_shape",
+    pub samples: Vec<Vec<bloodpad.core.Point>> = [],
+    /// What is wrong with the samples or the name, or which shape is too close.
+    pub problem: str = "",
+    /// It was said that a shape is too close. Saving again does it anyway.
+    pub warned: bool = false,
+}
+
+/// Sample presses for the firm level: the highest pressure of each.
+@derive(Eq)
+pub struct Presses {
+    pub light: Vec<f64> = [],
+    pub firm: Vec<f64> = [],
+    /// The touch that is down now.
+    pub peak: f64 = 0.0,
+    pub problem: str = "",
+}
+
+/// How the pointer tasks are.
+@derive(Eq, std.Show)
+pub enum Health {
+    Starting,
+    Running,
+    /// Input Monitoring is missing.
+    NoAccess,
+    /// The panic shortcut was used.
+    Panic,
+    Failed { reason: str },
+}
+
+@derive(Eq)
+pub struct RunningApp { pub name: str, pub bundle_id: str, pub path: str = "" }
+
+/// `Unavailable`: only an installed app can start at login.
+@derive(Copy, Eq, std.Show)
+pub enum Login { Off, On, NeedsApproval, Unavailable }
+
+/// Whether a window that takes the keyboard is open or on its way.
+pub fn State.has_window(s: State) -> bool { s.settings_open || s.viewer_open || s.welcome_open }
+
+/// Whether the icon belongs in the Dock: with a window, so that it can be found again, or because the user wants it. While a pad is open it stays
+/// as it `is` now, so that nothing can come in the way of the hold.
+pub fn State.in_dock(s: State, is: bool) -> bool { if s.live.layer is .Some(_) { is } else { s.settings.dock || s.has_window() } }
+
+/// Ends the main loop with its next turn: Quit, log out, and `Msg.Reopen`. The last one that comes counts.
+fn State.quit(mut s: State, reopens: bool) {
+    s.ends_at = 1
+    s.reopens = reopens
+}
+
+/// Whether the user asked for it. macOS may still wait for an approval.
+pub fn Login.is_wanted(l: Login) -> bool { l is .On | .NeedsApproval }
+
+pub struct State {
+    pub folder: bloodpad.config.Folder,
+    /// The files as they are, and what they mean. The text of `layout` may be newer than `in_force`.
+    pub layout_text: str,
+    pub settings_text: str,
+    pub layout: bloodpad.core.Layout,
+    pub settings: bloodpad.config.Settings,
+    pub learned: Vec<bloodpad.core.LearnedShape>,
+    /// The first-run screen was closed once.
+    pub welcomed: bool,
+    pub problems: Vec<bloodpad.config.Note> = [],
+    pub hints: Vec<bloodpad.config.Note> = [],
+    /// What the engine works with, and the file it came from.
+    pub in_force: bloodpad.core.Layout,
+    pub source: bloodpad.config.Source = .Toml,
+    pub is_building: bool = false,
+
+    pub is_on: bool = true,
+    pub dark: bool = true,
+    pub settings_open: bool = false,
+    pub viewer_open: bool = false,
+    pub welcome_open: bool = false,
+    /// The welcome window shall come to the front, also when it is open already.
+    pub raises_welcome: bool = false,
+
+    pub page: Page = .Layers,
+    pub more: bool = false,
+    pub advanced: bool = false,
+    /// The text field that has the keyboard.
+    pub near: Option<ui.Id> = .None,
+    /// Counts what `Msg.Near` said.
+    nears: u64 = 0,
+    /// The list that is open.
+    pub list: Option<OpenList> = .None,
+    pub draft: Option<Draft> = .None,
+    pub typed: u64 = 0,
+    /// The field that waits for keys.
+    pub recording: Option<Field> = .None,
+    /// The last thing that went wrong here, or "".
+    pub message: str = "",
+    pub layer: u64 = 0,
+    pub zone: Option<u64> = .Some(0),
+    pub app: u64 = 0,
+    pub r#macro: u64 = 0,
+    /// The ready-made pads while their list is shown, else empty.
+    pub ready: Vec<bloodpad.core.Layer> = [],
+    /// The keys that were chosen for the next one.
+    pub ready_hold: Option<Vec<bloodpad.core.Modifier>> = .None,
+    pub lesson: Option<Lesson> = .None,
+    pub presses: Option<Presses> = .None,
+
+    pub can_listen: bool = true,
+    pub can_control: bool = true,
+    /// Whether Bloodpad can start itself again: only the installed app, never the demo.
+    pub can_reopen: bool = false,
+    pub login: Login = .Unavailable,
+    pub health: Health = .Starting,
+    pub running: Vec<RunningApp> = [],
+    /// The apps on this Mac, and whether anybody has looked yet.
+    pub apps: Vec<AppFile> = [],
+    pub knows_apps: bool = false,
+    /// The keyboard layout, to check shortcuts.
+    pub keys: bloodpad.actions.KeyMap,
+    /// The last actions, the newest first.
+    pub outcomes: Vec<bloodpad.actions.Outcome> = [],
+    /// The last action that failed, until one works.
+    pub trouble: str = "",
+    /// How many failed before it that nobody has read of yet.
+    pub older: u64 = 0,
+    /// What failed since Bloodpad was opened, the newest first.
+    pub failures: Vec<str> = [],
+
+    /// Not as usual only for pictures.
+    pub settings_width: f32 = SETTINGS_W,
+    pub settings_h: f32 = SETTINGS_H,
+    /// Its size when it last told.
+    priv settings_w: f32 = 0.0,
+    priv settings_now_h: f32 = 0.0,
+    /// Where these windows open.
+    pub settings_place: Opening = Opening {},
+    pub viewer_place: Opening = Opening {},
+
+    pub live: Now = Now {},
+    pub overlay: Overlay = Overlay {},
+    pub overlay_open: bool = false,
+    /// Its corner on the screen; `None` leaves it to macOS.
+    pub overlay_at: Option<ui.app.Point> = .None,
+    /// When permissions and running apps were last looked at.
+    pub looked_at: u64 = 0,
+    /// When the app ends by itself, or 0. For the demo.
+    pub ends_at: u64 = 0,
+    /// After the end, the app starts again.
+    pub reopens: bool = false,
+    pub errands: Vec<Errand> = [],
+    priv undo: Vec<Undo> = [],
+}
+
+/// Reads everything in `folder`.
+pub fn State.open(move folder: bloodpad.config.Folder) -> State needs { std.sys.Clock, std.sys.Fs } {
+    let l = folder.load()
+    let layout = l.layout.clone()
+    State {
+        layout_text: folder.read(bloodpad.config.LAYOUT_TOML) ?? "",
+        settings_text: folder.read(bloodpad.config.SETTINGS_TOML) ?? "",
+        welcomed: !is_first_run(folder.path),
+        folder,
+        keys: bloodpad.actions.KeyMap.us(),
+        in_force: layout,
+        layout: l.layout,
+        settings: l.settings,
+        learned: l.shapes,
+        problems: l.problems,
+        hints: l.hints,
+    }
+}
+
+/// Takes in what `bloodpad.config` found in the files.
+pub fn State.take(mut s: State, event: bloodpad.config.Event) needs { std.sys.Fs } {
+    match event {
+        .Layout { layout, source } => {
+            s.in_force = layout.clone()
+            s.source = source
+            s.read_layout()
+        },
+        // The event may be older than the last change made here, so the file counts. An empty one may be half saved.
+        .Settings(settings) => {
+            let had_scripts = s.settings.scripts
+            if !s.read_settings() || s.settings_text.is_empty() {
+                s.settings = settings.clone()
+                // Scripts only ever come on with a file that says so now.
+                s.settings.scripts = settings.scripts && had_scripts
+            }
+        },
+        .Shapes(shapes) => s.learned = shapes.clone(),
+        .Notes { problems, hints } => {
+            s.problems = problems.clone()
+            s.hints = hints.clone()
+            // A file that got broken or mended made no event of its own.
+            s.read_layout()
+        },
+        .Building(on) => s.is_building = on,
+    }
+}
+
+/// Reads settings.toml again. False if it can't be read or makes no sense; then the settings stay.
+fn State.read_settings(mut s: State) -> bool needs { std.sys.Fs } {
+    let Result.Ok(text) = try s.folder.read(bloodpad.config.SETTINGS_TOML) else { return false }
+    let read = try bloodpad.config.read_settings(text)
+    s.settings_text = text
+    if read is .Ok(settings) {
+        s.settings = settings.clone()
+        true
+    } else { false }
+}
+
+/// Reads layout.toml again, if it can be read.
+fn State.read_layout(mut s: State) needs { std.sys.Fs } {
+    let Result.Ok(text) = try s.folder.read(bloodpad.config.LAYOUT_TOML) else { return }
+    if text == s.layout_text { return }
+    let read = try bloodpad.config.read_layout(text, bloodpad.config.LAYOUT_TOML)
+    s.layout_text = text
+    // Its entries may stand for something else now.
+    s.list = .None
+    if read is .Ok(r) { s.layout = r.layout.clone() }
+    s.keep_choices()
+}
+
+/// Whether the windows can change the layout: not while config.blood makes it.
+pub fn State.is_locked(s: State) -> bool { s.settings.source is .Blood }
+
+/// The layout that the settings window shows.
+pub fn State.shown(s: State) -> view bloodpad.core.Layout { if s.is_locked() { s.in_force } else { s.layout } }
+
+pub fn State.this_layer(s: State) -> Option<view bloodpad.core.Layer> { s.shown().layers.get_view(s.layer) }
+
+pub fn State.this_zone(s: State) -> Option<view bloodpad.core.Zone> {
+    let at = s.zone?
+    if s.this_layer() is .Some(l) { l.zones.get_view(at) } else { .None }
+}
+
+pub fn State.this_app(s: State) -> Option<view bloodpad.core.App> { s.shown().apps.get_view(s.app) }
+
+pub fn State.this_macro(s: State) -> Option<view bloodpad.core.Macro> { s.shown().macros.get_view(s.r#macro) }
+
+/// What the chosen app changes in the chosen layer.
+pub fn State.this_change(s: State) -> Option<bloodpad.core.LayerChange> {
+    let app = s.this_app()?
+    let layer = s.this_layer()?
+    let at = app.layers.find_index({ c => c.name == layer.name })?
+    .Some(app.layers[at].clone())
+}
+
+/// A lesson holds back everything the zones do, so it ends as soon as its page is out of sight, however that happened.
+fn State.end_unseen_lessons(mut s: State) {
+    if !(s.settings_open && s.page is .Shapes && s.this_layer() is .Some(_)) { s.lesson = .None }
+    if !(s.settings_open && s.page is .General) { s.presses = .None }
+}
+
+/// After the layout changed, what was chosen may be gone.
+fn State.keep_choices(mut s: State) {
+    let layers = s.shown().layers.len()
+    let apps = s.shown().apps.len()
+    let macros = s.shown().macros.len()
+    s.layer = std.num.min(s.layer, layers.saturating_sub(1))
+    s.app = std.num.min(s.app, apps.saturating_sub(1))
+    s.r#macro = std.num.min(s.r#macro, macros.saturating_sub(1))
+    let zones = if s.this_layer() is .Some(l) { l.zones.len() } else { 0 }
+    if s.zone is .Some(z) && z >= zones { s.zone = if zones == 0 { .None } else { .Some(zones - 1) } }
+}
+
+/// What the menu and the windows warn about, or "".
+pub fn State.warning(s: State) -> str {
+    if s.problems.len() > 0 { return s.problems[0].text() }
+    match s.health {
+        .Failed(reason) => "Bloodpad stopped: $reason",
+        .Panic => "Stopped with Ctrl+Opt+Cmd+Esc. Turn Bloodpad on again to go on.",
+        .NoAccess => "Bloodpad needs permission to notice the hold key.",
+        .Starting | .Running => s.trouble.clone(),
+    }
+}
+
+/// The name of the last change that can be undone.
+pub fn State.undo_name(s: State) -> Option<str> {
+    if s.undo.is_empty() { .None } else { .Some(s.undo[s.undo.len() - 1].what.clone()) }
+}

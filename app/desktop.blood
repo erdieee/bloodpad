@@ -1,0 +1,124 @@
+/// What the windows ask of macOS, so that the demo and the tests can stand in for it. Main thread only.
+namespace bloodpad.app
+
+/// Where new versions are. Only the browser goes there, after a click in the menu: Bloodpad itself never asks.
+pub const RELEASES: str = "https://github.com/erdieee/bloodpad/releases/latest"
+
+pub service Desktop {
+    fn can_listen() -> bool
+    /// Posting keys and moving windows.
+    fn can_control() -> bool
+    /// Shows macOS's own question. Only after a click on its button.
+    fn ask(what: Permission)
+    fn open_privacy(what: Permission)
+    /// Whether the app may start itself again.
+    fn can_reopen() -> bool
+    /// A file or folder. Shows it in the Finder when no app opens it.
+    fn open_path(path: str)
+    /// A web page, in the default browser.
+    fn open_web(address: str)
+    /// The bundle id of the app in front, or "".
+    fn front_app() -> str
+    fn running_apps() -> Vec<RunningApp>
+    fn login() -> Login
+    fn set_login(on: bool)
+    /// One tick of the trackpad.
+    fn feel(strength: bloodpad.core.HapticStrength)
+    /// The keyboard layout and the displays.
+    fn desk() -> bloodpad.actions.Desk
+}
+
+pub layer Desktop.Live: Desktop needs {
+    Cocoa, std.mem.Arena, std.sys.Clock, bloodpad.platform.Access, bloodpad.platform.AccessPrompt, bloodpad.platform.Haptics, bloodpad.system.AppKit, bloodpad.system.Cf,
+    bloodpad.system.Keyboard,
+} {
+    // Not the one of the touch task, which only has it open while a key is held.
+    let ticker: Shared<Mutex<bloodpad.platform.Ticker>> = Shared.new_mutex(bloodpad.platform.Ticker.new(bloodpad.platform.DEFAULT_TICK))
+    defer close_ticker(move ticker)
+    fn can_listen() -> bool { bloodpad.platform.Access.can_listen() }
+    fn can_control() -> bool { bloodpad.platform.Access.can_post() && bloodpad.platform.Access.can_block() }
+    fn ask(what: Permission) {
+        let _ = match what {
+            .Listen => bloodpad.platform.AccessPrompt.request_listen(),
+            // Accessibility covers posting events, too: one question is enough.
+            .Control => bloodpad.platform.AccessPrompt.request_block(),
+        }
+    }
+    fn open_privacy(what: Permission) {
+        let pane = if what is .Listen { "Privacy_ListenEvent" } else { "Privacy_Accessibility" }
+        if Cocoa.url(Cocoa.ns_url(), ns("x-apple.systempreferences:com.apple.preference.security?$pane")) is .Some(url) {
+            let _ = Cocoa.open_url(Cocoa.workspace(Cocoa.ns_workspace()), url)
+        }
+    }
+    fn can_reopen() -> bool { in_bundle() }
+    fn open_path(path: str) {
+        let space = Cocoa.workspace(Cocoa.ns_workspace())
+        if !Cocoa.open_url(space, Cocoa.file_url(Cocoa.ns_url(), ns(path))) { let _ = Cocoa.reveal(space, ns(path), ns("")) }
+    }
+    fn open_web(address: str) {
+        if Cocoa.url(Cocoa.ns_url(), ns(address)) is .Some(url) { let _ = Cocoa.open_url(Cocoa.workspace(Cocoa.ns_workspace()), url) }
+    }
+    fn front_app() -> str { if Cocoa.front_app(Cocoa.workspace(Cocoa.ns_workspace())) is .Some(a) { text_of(Cocoa.bundle_id(a)) } else { "" } }
+    fn running_apps() -> Vec<RunningApp> {
+        let all = Cocoa.running_apps(Cocoa.workspace(Cocoa.ns_workspace()))
+        let out: Vec<RunningApp> = []
+        for i in 0..Cocoa.count(all) {
+            let a = Cocoa.at(all, i)
+            // Only those with windows and a Dock icon.
+            if Cocoa.policy(a) != 0 { continue }
+            let app = RunningApp {
+                name: text_of(Cocoa.app_name(a)), bundle_id: text_of(Cocoa.bundle_id(a)),
+                path: if Cocoa.bundle_url(a) is .Some(url) { text_of(Cocoa.path(url)) } else { "" },
+            }
+            if !app.name.is_empty() && !app.bundle_id.is_empty() { out.push(app) }
+        }
+        out.sort_by({ (a: RunningApp, b: RunningApp) -> std.Ordering => a.name.cmp(b.name) })
+        out
+    }
+    fn login() -> Login { login_state() }
+    fn set_login(on: bool) { set_login_item(on) }
+    fn feel(strength: bloodpad.core.HapticStrength) {
+        // It stays open: closing it at once would cut the tick short.
+        if bloodpad.platform.tick_for(strength) is .Some(id) { ticker.with_mutex { mut t => t.tick_as(id, std.sys.Clock.now()) } }
+    }
+    fn desk() -> bloodpad.actions.Desk { bloodpad.system.read_desk() }
+}
+
+priv fn close_ticker(move ticker: Shared<Mutex<bloodpad.platform.Ticker>>) needs { bloodpad.platform.Haptics } {
+    ticker.with_mutex { mut t => t.close() }
+    Shared.release_mutex(move ticker)
+}
+
+fn login_state() -> Login needs { Cocoa } {
+    if !in_bundle() { return .Unavailable }
+    match Cocoa.login_status(Cocoa.login_item(Cocoa.login_service())) {
+        1 => .On,
+        2 => .NeedsApproval,
+        _ => .Off,
+    }
+}
+
+fn set_login_item(on: bool) needs { Cocoa } {
+    if !in_bundle() { return }
+    let item = Cocoa.login_item(Cocoa.login_service())
+    let _ = if on { Cocoa.login_register(item, 0) } else { Cocoa.login_unregister(item, 0) }
+}
+
+priv fn own_path() -> str needs { Cocoa } { text_of(.Some(Cocoa.bundle_path(Cocoa.main_bundle(Cocoa.ns_bundle())))) }
+
+/// macOS only starts real apps at login.
+priv fn in_bundle() -> bool needs { Cocoa } { own_path().ends_with(".app") }
+
+/// What `open` gets to start the app at `path`. `None` for a bare program. With `-n`, because macOS may still count the copy that is ending as
+/// running, and would only bring that one to the front.
+fn reopen_args(path: str) -> Option<[str; 2]> { if path.starts_with("/") && path.ends_with(".app") { .Some(["-n", path.clone()]) } else { .None } }
+
+/// Starts this app once more. macOS has to do it, as after a double-click: for a program that Bloodpad starts itself, its permissions could be those of
+/// the old copy. Only when the lock is free again. False when it didn't work.
+fn reopen_app() -> bool needs { Cocoa, std.sys.Process } {
+    let .Some(args) = reopen_args(own_path()) else { return false }
+    let cmd = std.sys.command("/usr/bin/open")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    (try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status is .Code(0)
+}

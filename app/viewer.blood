@@ -1,0 +1,56 @@
+/// The live viewer: what Bloodpad sees and does now.
+namespace bloodpad.app
+
+pub fn draw_viewer(s: State, mut v: ui.View<Msg>) {
+    let l = Look.of(s.dark)
+    v.key(.Char(119), ui.Mods { cmd: true }, .Closed(.Viewer))
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 22.0, top: 40.0, right: 22.0, bottom: 18.0 }, style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        let layer = s.live.layer.clone()
+        let empty: Vec<bloodpad.core.Zone> = []
+        let zones = if layer is .Some(x) { x.zones.clone() } else if s.this_layer() is .Some(x) { x.zones.clone() } else { empty }
+        let chosen: Option<u64> = .None
+        for t in s.live.touches { if chosen is .None && !t.is_palm { chosen = t.zone } }
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            title(mut v, l, "title", if layer is .Some(x) { pretty(x.name) } else { "No pad open" })
+            v.space()
+            tag(mut v, l, "hint", if layer is .Some(x) { "Open while you hold ${hold_text(x.hold.clone())}" } else { hold_hint(s) })
+        }
+        pad(mut v, l, "pad", zones.view_of(), chosen, 436.0, s.live.touches.view_of(), s.live.stroke.view_of(), .None)
+        group(mut v, l, "facts") { mut v =>
+            fact(mut v, l, "touches", .Firm, "Pressure", touch_words(s.live.touches.view_of()))
+            rule(mut v, l, "r1")
+            fact(mut v, l, "zone", .Zones, "Zone", if s.live.touched() is .Some(z) { label(z.name) } else { "–" })
+            rule(mut v, l, "r2")
+            fact(mut v, l, "shape", .Shapes, "Last drawing", if s.live.seen is .Some(x) { seen_line(x) } else { "–" })
+        }
+        heading(mut v, l, "actions", "Last actions")
+        v.scroll("log", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            if s.outcomes.is_empty() { quiet(mut v, l, "none", "Nothing yet. Hold a key and use a zone.") }
+            for i in 0..s.outcomes.len() {
+                let ok = s.outcomes[i].how is .Ok
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    glyph(mut v, "sign", if ok { .Check } else { .Close }, 13.0, if ok { l.muted } else { l.accent })
+                    v.text_box("what", outcome_words(s.outcomes[i]), .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, l.text)))
+                }
+            }
+        }
+    }
+}
+
+priv fn fact<M>(mut v: ui.View<M>, l: Look, key: str, g: Glyph, name: str, value: str) {
+    line(mut v, l, key, g, name, "", SOLID) { mut v =>
+        v.text_box("value", value, .Fixed(260.0), .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Right), color: .Some(l.text) }))
+    }
+}
+
+priv fn hold_hint(s: State) -> str { if s.this_layer() is .Some(x) { "Hold ${hold_text(x.hold.clone())} to begin" } else { "" } }
+
+priv fn touch_words(touches: [bloodpad.session.Touch]) -> str {
+    if touches.is_empty() { return "–" }
+    std.text.join([if t.is_palm { "palm" } else { "${number(t.pressure, 0)}${if t.is_firm { " firm" } else { "" }}" } for t in touches], ",  ")
+}
+
+priv fn seen_line(x: bloodpad.session.Seen) -> str {
+    let (words, _) = seen_words(x)
+    if x is .Recognized { score, .. } { "$words, ${rounded_percent(score)} % sure" } else { words }
+}

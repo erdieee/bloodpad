@@ -1,0 +1,330 @@
+/// The main thread: menu, windows and overlay. It only ever takes news from the other tasks; nothing there waits for it.
+namespace bloodpad.app
+
+priv const OVERLAY_BOTTOM: f32 = 48.0
+priv const MOST_OUTCOMES: u64 = 40
+priv const LOOK_EVERY_NS: u64 = 900_000_000
+
+/// Runs until Quit, log out, `Msg.Reopen`, or `State.ends_at`. True if the app shall start again after its end.
+pub fn run_front(w: Works, app: Obj, move state: State) -> bool needs { Cocoa, Desktop, std.mem.Arena, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    let s = move state
+    let status = Status.add(app)
+    defer status.remove()
+    let link = Link.new()
+    defer Link.close(move link)
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    // The app goes on without a window.
+    r.set_quit_policy(.Explicit)
+    observe_mac(app)
+    let in_dock = false
+    let is_new_window = true
+    let had_overlay = false
+    s.start(w, link)
+    let bits = (1u64 << NEWS.to_u64()) | (1u64 << DESK.to_u64())
+    let had_window = false
+    loop {
+        // Every turn has its own pool: pkg/ui has none around the event loop.
+        let pool = Cocoa.pool_push()
+        if has(bits, QUIT) || has(bits, TERMINATE) { s.quit(false) }
+        let now = std.sys.Clock.now()
+        if s.ends_at != 0 && now >= s.ends_at {
+            s.finish()
+            Cocoa.pool_pop(pool)
+            break
+        }
+        let dark = is_dark(app)
+        if dark != s.dark {
+            s.dark = dark
+            bits |= 1u64 << NEWS.to_u64()
+        }
+        let changed = s.catch_up(w, mut link, bits, now)
+        status.show(s.menu_facts())
+        if s.overlay.card is .Some(_) { place_overlay(mut s, mut r) }
+        place_windows(mut s, mut r)
+        if changed {
+            r.invalidate_all()
+            r.wake_now()
+        }
+        let has_window = s.has_window()
+        if is_new_window { observe_dock(app) }
+        is_new_window = has_window != had_window || s.overlay_open != had_overlay
+        had_overlay = s.overlay_open
+        // A menu bar app stays active after its last window closed. This gives the focus back.
+        if had_window && !has_window { Cocoa.hide(app, .None) }
+        had_window = has_window
+        // Before the window opens, and after the focus went back.
+        if s.in_dock(in_dock) != in_dock {
+            in_dock = !in_dock
+            show_in_dock(app, in_dock)
+        }
+        let goes_on = r.next(mut s, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds) })
+        bits = take_pending(app)
+        Cocoa.pool_pop(pool)
+        if !goes_on { break }
+    }
+    s.reopens
+}
+
+/// Opens the overlay's window, hidden, when it is needed for the first time, and puts it near the pointer's screen edge
+/// each time a card appears.
+priv fn place_overlay(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
+    if !s.settings.overlay || (s.overlay_open && s.overlay_at is .Some(_)) { return }
+    s.overlay_open = true
+    let _ = r.with_window(.Overlay) { mut o =>
+        if o.display_at_pointer() is .Some(d) {
+            // AppKit counts from the bottom left.
+            let free = d.visible_rect()
+            s.overlay_at = .Some(ui.app.Point { x: free.x + (free.w - OVERLAY_W) / 2.0, y: free.y + OVERLAY_BOTTOM })
+        }
+    }
+}
+
+/// Lets a wanted window open, with its place beside the other one. When both are wanted at once, the viewer opens one turn later,
+/// because only an open window can say where it is.
+fn place_windows(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
+    if s.raises_welcome {
+        s.raises_welcome = false
+        // For an open window this also means to the front. A new one opens there anyway.
+        let _ = r.with_window(.Welcome) { mut o => o.set_visible(true) }
+    }
+    if !s.settings_open { s.settings_place = Opening {} }
+    if !s.viewer_open { s.viewer_place = Opening {} }
+    if s.viewer_open && !s.viewer_place.is_set {
+        if s.settings_open && !s.settings_place.is_set { r.wake_now() } else {
+            s.viewer_place = Opening { is_set: true, at: place_beside(mut r, .Settings, VIEWER_W, VIEWER_H) }
+        }
+    }
+    if s.settings_open && !s.settings_place.is_set { s.settings_place = Opening { is_set: true, at: place_beside(mut r, .Viewer, SETTINGS_W, SETTINGS_H) } }
+}
+
+/// `None` if `other` isn't open. Then macOS puts the window in the middle.
+priv fn place_beside(mut r: ui.app.Runner<Win, Msg>, other: Win, w: f32, h: f32) -> Option<ui.app.Point> needs { ui.WindowHost } {
+    let .Some(size) = r.window(other) else { return .None }
+    let at: Option<ui.app.Point> = .None
+    let _ = r.with_window(other) { mut o =>
+        if o.panel_origin() is .Some((x, y)) && o.window_display() is .Some(d) { at = .Some(beside(ui.Rect.new(x, y, size.w, size.h), d.visible_rect(), w, h)) }
+    }
+    at
+}
+
+/// What the windows know at the start.
+fn State.start(mut s: State, w: Works, l: Link) needs { Desktop } {
+    s.can_listen = Desktop.can_listen()
+    s.can_control = Desktop.can_control()
+    s.can_reopen = Desktop.can_reopen()
+    s.login = Desktop.login()
+    if !s.welcomed || !s.can_listen { s.welcome_open = true }
+    w.set_front(l, Desktop.front_app())
+    w.apply(l, s)
+    w.find_apps()
+}
+
+/// Saves what was still being typed.
+fn State.finish(mut s: State) needs { std.sys.Fs } { let _ = s.commit() }
+
+/// One look at everything that may have changed. True when the windows have to be drawn again.
+fn State.catch_up(mut s: State, w: Works, mut l: Link, bits: u64, now: u64) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let changed = bits != 0
+    // Hiding the Dock is not announced, so the displays are read again with every change of app.
+    if has(bits, DESK) || has(bits, FRONT) {
+        let desk = Desktop.desk()
+        s.keys = desk.keys.clone()
+        w.runner.set_desk(move desk)
+    }
+    if has(bits, FRONT) { w.set_front(l, Desktop.front_app()) }
+    s.obey_menu(w, bits)
+    if s.take_news(w, mut l, now) { changed = true }
+    if s.settings_open || s.welcome_open || s.health is .NoAccess { if s.look_around(now) { changed = true } }
+    if s.run_errands(w, l) { changed = true }
+    s.end_unseen_lessons()
+    w.set_learning(s.lesson is .Some(_) || s.presses is .Some(_))
+    if s.look_at_touches(w, mut l, now) { changed = true }
+    changed
+}
+
+/// The app was opened once more, or its icon in the Dock was clicked. Without Input Monitoring nothing works, so that comes first.
+priv fn State.open_again(mut s: State) {
+    if !s.can_listen {
+        s.welcome_open = true
+        s.raises_welcome = true
+    } else if !s.has_window() { s.settings_open = true }
+}
+
+fn State.obey_menu(mut s: State, w: Works, bits: u64) needs { std.sys.Fs } {
+    if has(bits, TOGGLE) {
+        s.is_on = !s.is_on
+        s.forget_trouble()
+        // Only the user ends what Off or the panic shortcut began.
+        if s.is_on { w.resume() }
+        s.errands.push(.Apply)
+    }
+    if has(bits, PROBLEM) {
+        if s.health is .NoAccess { s.welcome_open = true } else {
+            let is_trouble = s.problems.is_empty() && s.health is .Starting | .Running
+            let has_page = !s.problems.is_empty() || !s.hints.is_empty() || (is_trouble && !s.trouble.is_empty() && !s.failures.is_empty())
+            let unsaved = s.go(if has_page { .Problems } else { .General })
+            s.message = if s.problems.is_empty() { s.warning() } else { unsaved }
+            // It has been read now.
+            if !s.settings.overlay && is_trouble { s.end_trouble() }
+            s.settings_open = true
+        }
+    }
+    if has(bits, RELOAD) { s.errands.push(.Reload) }
+    if has(bits, FOLDER) { s.errands.push(.OpenFolder) }
+    if has(bits, UPDATES) { s.errands.push(.OpenReleases) }
+    if has(bits, SETTINGS) { s.settings_open = true }
+    if has(bits, REOPEN) { s.open_again() }
+    if has(bits, POPUPS) {
+        s.flip(.Overlay)
+        // It could not be saved, and only the window says why.
+        if !s.message.is_empty() { s.settings_open = true }
+    }
+    if has(bits, VIEWER) { s.viewer_open = true }
+    if has(bits, PERMISSIONS) { s.welcome_open = true }
+    if has(bits, LOGIN) { s.errands.push(.Login(!s.login.is_wanted())) }
+}
+
+/// Takes what the tasks have to say.
+priv fn State.take_news(mut s: State, w: Works, mut l: Link, now: u64) -> bool needs { std.sys.Fs } {
+    let is_new = l.renew(w)
+    let changed = is_new
+    // Asked before the news, which may be older.
+    let panicked = w.take_panic()
+    if panicked { s.is_on = false }
+    loop {
+        let next = w.news.try_recv()
+        let .Ok(news) = move next else { break }
+        changed = true
+        match news {
+            .File(event) => {
+                s.take(event)
+                if !panicked && event is .Layout { .. } | .Settings(_) | .Shapes(_) { w.apply(l, s) }
+            },
+            .Done(o) => s.take_outcome(o, now),
+            .Health(h) => s.health = h.clone(),
+            .NotBlocking(why) => s.add_trouble(why),
+            .Apps(apps) => s.take_apps(apps),
+        }
+    }
+    // The panic shortcut turns Bloodpad off, until the user turns it on again.
+    if panicked {
+        s.health = .Panic
+        s.forget_trouble()
+        s.say("Bloodpad is off", now)
+    }
+    // A new session began with what was wanted then, and Off may have come before it was here.
+    if is_new || panicked { w.apply(l, s) }
+    changed || panicked
+}
+
+pub fn State.take_outcome(mut s: State, o: bloodpad.actions.Outcome, now: u64) {
+    // What Off cancelled is no trouble.
+    if o.how is .Ok {
+        s.forget_trouble()
+    } else if s.is_on {
+        s.add_trouble(outcome_words(o))
+        s.say(sentence(o.reason), now)
+    }
+    let _ = try s.outcomes.insert(0, o.clone())
+    s.outcomes.truncate(MOST_OUTCOMES)
+}
+
+/// The newest is in the menu, with how many more there are. All of them are on the page of problems.
+fn State.add_trouble(mut s: State, text: str) {
+    if !s.trouble.is_empty() { s.older = std.num.min(s.older + 1, MOST_OUTCOMES - 1) }
+    s.trouble = text.clone()
+    let _ = try s.failures.insert(0, text.clone())
+    s.failures.truncate(MOST_OUTCOMES)
+}
+
+fn State.end_trouble(mut s: State) {
+    s.trouble = ""
+    s.older = 0
+}
+
+/// Something else happened. Without popups nobody has been told of the trouble yet, so it stays in the menu until it is clicked there.
+priv fn State.forget_trouble(mut s: State) { if s.settings.overlay { s.end_trouble() } }
+
+/// Shows a line on the screen, if the user wants popups at all.
+priv fn State.say(mut s: State, text: str, now: u64) { if s.settings.overlay { s.overlay.note(text, now) } }
+
+/// Permissions, the login item and the running apps, which nobody announces.
+priv fn State.look_around(mut s: State, now: u64) -> bool needs { Desktop } {
+    // Turns come much more often while a finger moves.
+    if now < s.looked_at + LOOK_EVERY_NS { return false }
+    s.looked_at = now
+    let listen = Desktop.can_listen()
+    let control = Desktop.can_control()
+    let login = Desktop.login()
+    let changed = listen != s.can_listen || control != s.can_control || login != s.login
+    s.can_listen = listen
+    s.can_control = control
+    s.login = login
+    // The order of an open list doesn't change under the pointer.
+    if s.settings_open && s.list is .None {
+        let apps = Desktop.running_apps()
+        if apps != s.running {
+            s.running = apps
+            return true
+        }
+    }
+    changed
+}
+
+priv fn State.run_errands(mut s: State, w: Works, l: Link) -> bool needs { Desktop } {
+    if s.errands.is_empty() { return false }
+    for e in std.mem.replace(mut s.errands, []) {
+        match e {
+            .Look => look_at_files(w),
+            .Reload => reload_files(w),
+            .Ask(what) => Desktop.ask(what),
+            .OpenPrivacy(what) => Desktop.open_privacy(what),
+            .OpenFolder => Desktop.open_path(s.folder.path),
+            .OpenReleases => Desktop.open_web(RELEASES),
+            .OpenFile(file) => Desktop.open_path(std.path.join(s.folder.path, file)),
+            .Login(on) => {
+                Desktop.set_login(on)
+                s.login = Desktop.login()
+            },
+            .Feel(strength) => Desktop.feel(strength),
+            .Apply => w.apply(l, s),
+            .FindApps => w.find_apps(),
+        }
+    }
+    true
+}
+
+priv fn look_at_files(w: Works) { w.live.with { l => l.look() } }
+priv fn reload_files(w: Works) { w.live.with { l => l.reload() } }
+
+/// Whether Bloodpad sets this level itself. Otherwise it presses the Mac's own keys, and macOS shows its bar, or it isn't known yet.
+priv fn sets_directly(w: Works, control: bloodpad.core.Control) -> bool { w.runner.bar(control) == .Some(.Own) }
+
+/// Touches, levels and the overlay.
+priv fn State.look_at_touches(mut s: State, w: Works, mut l: Link, now: u64) -> bool needs { std.sys.Fs } {
+    let (opened, shapes, slides) = (s.live.opened, s.live.shapes, s.live.slides)
+    let changed = l.look(mut s.live)
+    s.live.how = w.last_tap_kind()
+    if s.live.opened != opened {
+        // The level may have been changed by something else since the last time.
+        w.runner.ask_level(.Volume)
+        w.runner.ask_level(.Brightness)
+    }
+    let volume = w.runner.level(.Volume)
+    let brightness = w.runner.level(.Brightness)
+    if volume != s.live.volume || brightness != s.live.brightness {
+        s.live.volume = volume
+        s.live.brightness = brightness
+        changed = true
+    }
+    s.live.own_volume = sets_directly(w, .Volume)
+    s.live.own_brightness = sets_directly(w, .Brightness)
+    if changed { s.watch(shapes) }
+    let before = s.overlay.card.clone()
+    s.overlay.follow(s.live, s.settings, now, s.viewer_open)
+    if s.overlay.card == before { return changed }
+    // The next card goes to the display where the pointer is then.
+    if s.overlay.card is .None { s.overlay_at = .None }
+    true
+}

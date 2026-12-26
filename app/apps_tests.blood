@@ -1,0 +1,148 @@
+/// Finding the apps on a Mac, in folders of a test's own, and what a layout means with a name.
+namespace bloodpad.app
+
+const PLIST: [u8; 130] = [98, 112, 108, 105, 115, 116, 48, 48, 211, 1, 2, 3, 4, 5, 6, 95, 16, 18, 67, 70, 66, 117, 110, 100, 108, 101, 69, 120, 101, 99, 117, 116, 97, 98, 108, 101, 95, 16, 18, 67, 70, 66, 117, 110, 100, 108, 101, 73, 100, 101, 110, 116, 105, 102, 105, 101, 114, 89, 76, 83, 77, 105, 110, 105, 109, 117, 109, 83, 79, 110, 101, 95, 16, 15, 99, 111, 109, 46, 101, 120, 97, 109, 112, 108, 101, 46, 111, 110, 101, 16, 13, 8, 15, 36, 57, 67, 71, 89, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 91]
+
+priv fn xml(id: str) -> str { "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>X</string>\n<key>CFBundleIdentifier</key>\n\t<string>$id</string></dict></plist>" }
+
+test "a bundle id is read from both kinds of property list, and a broken one has none" {
+    assert bundle_id_in(PLIST) == .Some("com.example.one")
+    let text = xml("com.example.two")
+    assert bundle_id_in(text) == .Some("com.example.two")
+    for bad in ["", "bplist00", "<key>CFBundleIdentifier</key>", "<key>CFBundleIdentifier</key><string>com.example", "<key>CFBundleIdentifier</key><array/>", xml(""), xml("no dots"), xml("com.a;rm -rf")] {
+        assert bundle_id_in(bad) is .None
+    }
+    // Whatever is wrong with the file, it is only not understood.
+    for n in 0..PLIST.len() {
+        assert bundle_id_in(PLIST[..n]) is .None
+        for value in [0u8, 1, 15, 127, 223, 255] {
+            let broken = [b for b in PLIST]
+            broken[n] = value
+            let id = bundle_id_in(broken.view_of())
+            assert id is .None || (id is .Some(x) && bloodpad.actions.may_be_bundle_id(x))
+        }
+    }
+}
+
+priv fn put_app(folder: str, name: str, plist: Option<str>) needs { std.sys.Fs } {
+    let contents = std.path.join(std.path.join(folder, name), "Contents")
+    std.sys.Fs.make_dir_all(contents) catch { _ => assert false }
+    if plist is .Some(p) { std.sys.write_text(std.path.join(contents, "Info.plist"), p) catch { _ => assert false } }
+}
+
+test "odd and broken apps don't break the list, and folders are read one level deep" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put_app(at, "One.app", .Some(xml("com.example.one")))
+        put_app(at, "Broken.app", .Some("<plist"))
+        put_app(at, "No contents.app", .None)
+        put_app(at, "Übung & \"Söhne\" 東京.app", .Some(xml("com.example.odd")))
+        put_app(at, "-n.app", .Some(xml("com.example.dash")))
+        // Nothing could name these two.
+        put_app(at, "-x.app", .None)
+        put_app(at, " .app", .None)
+        put_app(at, ".hidden.app", .Some(xml("com.example.hidden")))
+        put_app(at, "Copy of One.app", .Some(xml("com.example.one")))
+        let more = std.path.join(at, "More")
+        put_app(more, "Two.app", .Some(xml("com.example.two")))
+        put_app(std.path.join(more, "Deeper"), "Three.app", .Some(xml("com.example.three")))
+        std.sys.write_text(std.path.join(at, "notes.txt"), "") catch { _ => assert false }
+        // A property list without an end is not read into memory.
+        put_app(at, "Huge.app", .Some("${xml("com.example.huge")}${std.text.repeat(" ", 1 << 20)}"))
+        let found: Vec<AppFile> = []
+        read_folder(at, ["/"], true, { => false }, mut found)
+        let names = [a.name.clone() for a in found]
+        names.sort()
+        assert names == ["-n", "Broken", "Copy of One", "Huge", "No contents", "Two", "Übung & \"Söhne\" 東京"]
+        let ids = [a.bundle_id.clone() for a in found if !a.bundle_id.is_empty()]
+        ids.sort()
+        assert ids == ["com.example.dash", "com.example.odd", "com.example.one", "com.example.two"]
+        for a in found { if a.name == "-n" { assert a.open_name(false) == "com.example.dash" } }
+        // It stops when the app wants to end, and a folder that isn't there is no trouble.
+        let none: Vec<AppFile> = []
+        read_folder(at, ["/"], true, { => true }, mut none)
+        read_folder(std.path.join(at, "nothing here"), ["/"], true, { => false }, mut none)
+        assert none.is_empty()
+    }
+}
+
+test "a link out of the app folders is listed by its name, and what is behind it is never opened" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = real_place(dir.path(), ["/"]) ?? ""
+        let (apps, system, private) = (std.path.join(at, "Apps"), std.path.join(at, "System"), std.path.join(at, "Documents"))
+        put_app(apps, "Plain.app", .Some(xml("com.example.plain")))
+        put_app(apps, "Half.app", .None)
+        put_app(system, "Browser.app", .Some(xml("com.example.browser")))
+        put_app(private, "Secret.app", .Some(xml("com.example.secret")))
+        let links = [
+            ("$private/Secret.app", "Secret.app"), ("../Documents/Secret.app", "Near.app"), ("../System/Browser.app", "Browser.app"), ("Loop.app", "Loop.app"),
+            ("../System/../Documents/Secret.app", "Round.app"), ("../Documents", "More"), ("$private/Secret.app/Contents/Info.plist", "Half.app/Contents/Info.plist"),
+        ]
+        for (to, name) in links { std.sys.Fs.symlink(to, std.path.join(apps, name)) catch { _ => assert false } }
+        let inside: Vec<str> = [apps.clone(), system.clone()]
+        let found: Vec<AppFile> = []
+        read_folder(apps, inside, true, { => false }, mut found)
+        found.sort_by({ (a: AppFile, b: AppFile) -> std.Ordering => a.name.cmp(b.name) })
+        assert [a.name.clone() for a in found] == ["Browser", "Half", "Loop", "Near", "Plain", "Round", "Secret"]
+        assert [a.bundle_id.clone() for a in found] == ["com.example.browser", "", "", "", "com.example.plain", "", ""]
+        // Without a path there is no picture to read either.
+        assert [a.path.is_empty() for a in found] == [false, false, true, true, false, true, true]
+        assert real_place("$system/Browser.app", inside) is .Some(_) && real_place(private, inside) is .None && real_place(at, inside) is .None
+        // The same disk under another name.
+        assert real_place("/System/Volumes/Data/Users/x/Documents/X.app", ["/System"]) is .None
+    }
+}
+
+test "Safari is found with its bundle id" {
+    provide { std.sys.Host } {
+        let found = find_apps("/nowhere", { => false })
+        assert found.any({ a => a.bundle_id == "com.apple.Safari" && !a.path.is_empty() })
+    }
+}
+
+test "there is an end to how many apps are kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put_app(dir.path(), "One.app", .None)
+        let full = [AppFile { name: "App $i", bundle_id: "", path: "/$i.app" } for i in 0..MOST_APPS]
+        read_folder(dir.path(), ["/"], true, { => false }, mut full)
+        assert full.len() == MOST_APPS
+    }
+}
+
+test "every action that opens an app from the list can be done" {
+    for name in ["Safari", "zoom.us", "Übung", "A & B", "a/b", "-n", "com.apple.Safari", "x:y", ""] {
+        let a = AppFile { name: name.clone(), bundle_id: "com.example.a", path: "/a.app" }
+        assert bloodpad.actions.may_be_app(a.open_name(false)) && a.open_name(true) == "com.example.a"
+    }
+}
+
+priv fn on_example_apps(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+test "a layout means an app by bundle id or by name, as macOS does" {
+    provide { std.sys.Host } {
+        on_example_apps { mut s =>
+            assert s.app_file("Safari") is .None && s.app_name("Safari") == "Safari" && not_here(s, "Safari") == ""
+            s.take_apps([
+                AppFile { name: "Safari", bundle_id: "com.apple.Safari", path: "/a/Safari.app" }, AppFile { name: "com.apple.Safari", bundle_id: "org.example.trap", path: "/b/trap.app" },
+            ])
+            s.running = [RunningApp { name: "Tool", bundle_id: "org.example.tool", path: "/c/Tool.app" }]
+            for called in ["Safari", "safari", " Safari.app", "com.apple.Safari", "COM.APPLE.SAFARI"] { assert s.app_path(called) == "/a/Safari.app" }
+            assert s.app_path("tool") == "/c/Tool.app" && s.app_name("org.example.tool") == "Tool"
+            assert s.app_path("Winamp") == "" && s.app_path("") == "" && s.app_name("Winamp") == "Winamp"
+            assert !not_here(s, "Winamp").is_empty() && not_here(s, "Tool") == "" && not_here(s, "") == ""
+        }
+    }
+}

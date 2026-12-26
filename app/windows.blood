@@ -1,0 +1,74 @@
+/// Which windows there are, where they open, and what is in them.
+namespace bloodpad.app
+
+pub const VIEWER_W: f32 = 480.0
+pub const VIEWER_H: f32 = 640.0
+pub const WELCOME_W: f32 = 620.0
+pub const WELCOME_H: f32 = 660.0
+/// The room between two windows, and how much lower the second one is when it has to overlap the first.
+priv const GAP: f32 = 16.0
+priv const STEP: f32 = 36.0
+
+/// The corner where a window opens, once that is known; `None` leaves it to macOS. Until then the window waits.
+@derive(Copy, Eq, std.Show)
+pub struct Opening { pub is_set: bool = false, pub at: Option<ui.app.Point> = .None }
+
+/// Where a window of `w` by `h` goes: right or left of `other`, or else at the edge of `area` with more room, and lower than `other`.
+/// As AppKit has it, y grows upwards and a window's corner is its lower left one.
+fn beside(other: ui.Rect, area: ui.Rect, w: f32, h: f32) -> ui.app.Point {
+    let (left, right) = (area.x, area.x + area.w)
+    let (before, after) = (other.x - left, right - other.x - other.w)
+    let top = other.y + other.h
+    let x = other.x + other.w + GAP
+    if after < w + GAP {
+        if before >= w + GAP { x = other.x - GAP - w } else {
+            x = if after >= before { right - w } else { left }
+            top = if top - STEP - h >= area.y { top - STEP } else { top + STEP }
+        }
+    }
+    // If it doesn't fit at all, its left and upper edges are the ones to see.
+    ui.app.Point { x: std.num.max(std.num.min(x, right - w), left), y: std.num.min(std.num.max(top - h, area.y), area.y + area.h - h) }
+}
+
+/// The overlay stays open, and hidden, once it was needed: opening a window is slow.
+pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    // Without a finger, a drawing or an open viewer, nothing here runs again and again.
+    if s.is_moving() { sh.every("frame", std.time.millis(16), .Tick) }
+    // macOS doesn't tell when a permission changes, or when another app starts.
+    if s.welcome_open || s.settings_open || s.health is .NoAccess { sh.every("look", std.time.millis(1000), .Tick) }
+    if s.ends_at != 0 { sh.at("end", s.ends_at, .Tick) }
+    let theme: ui.tokens.Theme = if s.dark { .Dark } else { .Light }
+    if s.settings_open && s.settings_place.is_set {
+        sh.window_with(.Settings, "Bloodpad Settings", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(s.settings_width, s.settings_h), initial_origin: s.settings_place.at, min: .Some(ui.app.Size.new(820.0, 460.0)) }, theme, capacity: 1024,
+        })
+        sh.on_close(.Closed(.Settings))
+        sh.on_change { info => .Focused { is_on: info.focused, w: info.w, h: info.h } }
+    }
+    if s.viewer_open && s.viewer_place.is_set {
+        sh.window_with(.Viewer, "Bloodpad Live Viewer", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(VIEWER_W, VIEWER_H), initial_origin: s.viewer_place.at, min: .Some(ui.app.Size.new(480.0, 560.0)) }, theme,
+        })
+        sh.on_close(.Closed(.Viewer))
+    }
+    if s.welcome_open {
+        sh.window_with(.Welcome, "Welcome to Bloodpad", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(WELCOME_W, WELCOME_H), min: .Some(ui.app.Size.new(WELCOME_W, WELCOME_H)) }, theme,
+        })
+        sh.on_close(.Closed(.Welcome))
+    }
+    if s.overlay_open {
+        sh.window_with(.Overlay, "Bloodpad overlay", ui.app.WindowSpec {
+            kind: .OverlayHud { size: ui.app.Size.new(OVERLAY_W, OVERLAY_H), origin: s.overlay_at, ignores_mouse: true, visible: s.settings.overlay && s.overlay.card is .Some(_) && s.overlay_at is .Some(_) },
+        })
+    }
+}
+
+pub fn draw(window: Win, s: State, mut v: ui.View<Msg>) {
+    match window {
+        .Settings => draw_settings(s, mut v),
+        .Viewer => draw_viewer(s, mut v),
+        .Welcome => draw_welcome(s, mut v),
+        .Overlay => draw_overlay(s, mut v),
+    }
+}

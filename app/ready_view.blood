@@ -1,0 +1,43 @@
+/// The list of ready-made pads, shown instead of the zones.
+namespace bloodpad.app
+
+priv fn ready_top(mut v: ui.View<Msg>, s: State, l: Look) {
+    icon_press(mut v, l, "back", .Back, "Back to the zones", .HideReady)
+    title(mut v, l, "title", "Ready-made pads")
+    v.space()
+    tag(mut v, l, "words", "Opens with")
+    let now = s.next_hold()
+    opener(mut v, s, l, "choice", .Hold, if now is .Some(keys) { hold_text(keys) } else { "Choose a key…" }, .None, .Key, 240.0)
+}
+
+priv fn ready_page(mut v: ui.View<Msg>, s: State, l: Look) {
+    let i: u64 = 0
+    while i < s.ready.len() {
+        v.row("cards-$i", ui.Box { gap: 14.0 }) { mut v =>
+            for k in i..std.num.min(i + 2, s.ready.len()) { ready_card(mut v, s, l, k) }
+            // A last one alone is as wide as the others.
+            if i + 1 == s.ready.len() { v.spacer("rest", .Fill, .Fixed(1.0)) }
+        }
+        i += 2
+    }
+}
+
+/// Wide enough for two beside each other in the smallest window.
+priv const CARD_PAD_W: f32 = 256.0
+
+priv fn ready_card(mut v: ui.View<Msg>, s: State, l: Look, at: u64) {
+    let layer = s.ready[at].clone()
+    let name = pretty(layer.name)
+    let (what, apps) = READY_LINES[std.num.min(at, READY_LINES.len() - 1)]
+    let st = v.style(ui.Style { bg: .Some(l.surface), radius: 10.0, border_w: 1.0, border: .Some(l.line) })
+    v.col("card-${layer.name}", ui.Box { style: st, h: .Fill, pad: ui.Insets.all(14.0), gap: 8.0 }) { mut v =>
+        v.row("picture", ui.Box { justify: .Center }) { mut v => pad(mut v, l, "pad", layer.zones.view_of(), .None, CARD_PAD_W, [], [], .None) }
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("name", name, v.style(ink(14.0, ui.FACE_SEMIBOLD, l.text)))
+            v.space()
+            press(mut v, l, "add", "Add $name", .Plain, .AddReady(at))
+        }
+        quiet(mut v, l, "what", what)
+        quiet(mut v, l, "apps", apps)
+    }
+}

@@ -1,0 +1,84 @@
+/// A field for a shortcut: typed, or pressed after a click on "Record".
+namespace bloodpad.app
+
+priv fn key_field(mut v: ui.View<Msg>, s: State, l: Look, key: str, label: str, field: Field, saved: str) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+        edit(mut v, s, l, "text", label, field.clone(), saved, 150.0)
+        recorder(mut v, l, "Record: $label", field.clone(), s.recording == .Some(field.clone()))
+    }
+}
+
+/// Only this window gets the keys, and only while it waits for them. Nothing else is done with them.
+priv fn recorder(mut v: ui.View<Msg>, l: Look, label: str, field: Field, is_on: bool) {
+    let st = v.style(ui.Style {
+        radius: 7.0, bg: .Some(if is_on { l.fill } else { l.lift(l.surface, 0.06) }), hover_bg: .Some(if is_on { l.fill } else { l.lift(l.surface, 0.12) }),
+        pressed_bg: .Some(if is_on { l.fill } else { l.lift(l.surface, 0.18) }),
+    })
+    v.row("record", ui.Box { style: st, w: .Fixed(118.0), h: .Fixed(CONTROL_H), align: .Center, justify: .Center }) { mut v =>
+        v.text("word", if is_on { "Press the keys…" } else { "Record" }, v.style(ink(12.5, ui.FACE_MEDIUM, if is_on { l.cream } else { l.text })))
+        v.decorative()
+    }
+    v.on_click(.Record(field.clone()))
+    v.on_input { move e =>
+        match e.kind {
+            // A click also has to bring the keys here. When another app comes to the front, `shell` ends the waiting.
+            .Down { .. } => .Send(.Record(field.clone())),
+            .Key { key, .. } if is_on => if key is .Escape { .Send(.Recorded("")) } else if key_words(key, e.mods) is .Some(keys) { .Send(.Recorded(keys)) } else { .Take },
+            .Text(text) if is_on => .Send(.Recorded(char_words(text, e.mods))),
+            .Blur if is_on => .Send(.Recorded("")),
+            _ => .Pass,
+        }
+    }
+    v.describe(0u8, label)
+}
+
+/// The keys as a layout file has them, such as "cmd+shift+z". `None` for one that has no name there, and for Escape: it always stops, and with
+/// Ctrl, Option and Cmd it is the panic key.
+pub fn key_words(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
+    let name: str = match key {
+        .Tab => "tab",
+        .Enter => "return",
+        .Backspace => "delete",
+        .Space => "space",
+        .Delete => "forward_delete",
+        .Home => "home",
+        .End => "end",
+        .PageUp => "page_up",
+        .PageDown => "page_down",
+        .Left => "left",
+        .Right => "right",
+        .Up => "up",
+        .Down => "down",
+        .F(n) => "f$n",
+        .Char(c) => {
+            let .Some(char) = std.text.Char.check(c) else { return .None }
+            let text: str = ""
+            text.push_char(char)
+            return .Some(char_words(text, mods))
+        },
+        .Escape | .Hotkey(_) => return .None,
+    }
+    .Some("${mod_words(mods)}$name")
+}
+
+/// The same for a key that types `text`.
+pub fn char_words(text: str, mods: ui.Mods) -> str {
+    let low = std.text.lower(text)
+    let name: str = match low {
+        "+" => "plus",
+        "-" => "minus",
+        "=" => "equal",
+        "," => "comma",
+        "." => "period",
+        "/" => "slash",
+        " " => "space",
+        _ => low,
+    }
+    "${mod_words(mods)}$name"
+}
+
+priv fn mod_words(m: ui.Mods) -> str {
+    let out = ""
+    for (on, name) in [(m.cmd, "cmd+"), (m.ctrl, "ctrl+"), (m.opt, "option+"), (m.shift, "shift+")] { if on { out.push(name) } }
+    out
+}

@@ -1,0 +1,313 @@
+/// The settings for sliders that press keys, double taps, long presses, ticks and ready-made pads.
+namespace bloodpad.app
+
+priv fn zone_now(s: State) -> bloodpad.core.Zone needs { std.sys.Fs } { on_disk(s).layers[s.layer].zones[s.zone ?? 0].clone() }
+
+/// `with_state`, and proof that `body` ran.
+priv fn on_example(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+priv fn first_button(s: State) -> u64 { zone_of(s, .Button) }
+
+test "a slider that presses keys gets two keys and other steps, and gives them back" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            // The one at the left edge goes up and down.
+            send(mut s, .PickZone(0))
+            send(mut s, .SetControl(.Keys))
+            let z = zone_now(s)
+            assert s.message == "" && z.controls == .Some(.Keys) && z.up == .Some("up") && z.down == .Some("down") && z.step == 0.05 && !z.fine
+            // The same again changes nothing that was set since.
+            type_in(mut s, .Step, "10")
+            send(mut s, .SetControl(.Keys))
+            assert zone_now(s).step == 0.1
+            send(mut s, .Record(.SlideKey { of: .Zone, up: true }))
+            assert s.recording is .Some(_)
+            send(mut s, .Recorded("cmd+shift+z"))
+            type_in(mut s, .SlideKey { of: .Zone, up: false }, "cmd+z")
+            assert s.recording is .None && zone_now(s).up == .Some("cmd+shift+z") && zone_now(s).down == .Some("cmd+z")
+            assert zone_words(zone_now(s)) == "⌘Z  ⇧⌘Z"
+            // A key that can't be used stays in the field, with the reason.
+            send(mut s, .Record(.SlideKey { of: .Zone, up: true }))
+            send(mut s, .Recorded("å"))
+            assert s.draft is .Some(d) && d.text == "å" && !d.problem.is_empty() && zone_now(s).up == .Some("cmd+shift+z")
+            // Escape, or anything else that is done, ends the waiting.
+            send(mut s, .Record(.SlideKey { of: .Zone, up: true }))
+            send(mut s, .Recorded(""))
+            assert s.recording is .None && s.draft is .None
+            send(mut s, .Record(.SlideKey { of: .Zone, up: true }))
+            send(mut s, .Go(.General))
+            send(mut s, .Recorded("cmd+x"))
+            assert zone_now(s).up == .Some("cmd+shift+z")
+            send(mut s, .SetControl(.Brightness))
+            let z = zone_now(s)
+            assert z.up is .None && z.down is .None && z.step == 0.02 && z.fine
+            // From keys it can also become another kind of zone at once.
+            for kind in [bloodpad.core.Kind.Button, .Draw] {
+                send(mut s, .SetControl(.Keys))
+                send(mut s, .SetKind(kind))
+                assert s.message == "" && zone_now(s).kind == kind && zone_now(s).up is .None
+                send(mut s, .SetKind(.Slider))
+            }
+            // A wide one goes left and right.
+            send(mut s, .Place(2))
+            send(mut s, .SetControl(.Keys))
+            assert zone_now(s).up == .Some("right") && zone_now(s).down == .Some("left")
+        }
+    }
+}
+
+test "an app can make a slider press keys, and change them" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            send(mut s, .AppMode { zone: "volume", mode: 1 })
+            send(mut s, .AppControl { zone: "volume", control: .Keys })
+            assert s.message == "" && s.app_zone("volume").up == .Some("up")
+            type_in(mut s, .SlideKey { of: .AppZone("volume"), up: true }, "cmd+plus")
+            let layer = on_disk(s).layers_for("com.apple.Safari")[0].clone()
+            let z = layer.zones[layer.zones.find_index({ z => z.name == "volume" }) ?? 0].clone()
+            assert z.controls == .Some(.Keys) && z.up == .Some("cmd+plus") && z.down == .Some("down") && z.step == 0.05
+            send(mut s, .AppControl { zone: "volume", control: .Zoom })
+            assert s.message == "" && s.app_zone("volume").up is .None && s.app_zone("volume").controls == .Some(.Zoom)
+            // The one for everywhere already presses keys: the app starts with the same ones.
+            send(mut s, .PickZone(0))
+            send(mut s, .SetControl(.Keys))
+            let name = zone_now(s).name.clone()
+            send(mut s, .AppMode { zone: name.clone(), mode: 1 })
+            assert s.message == "" && s.app_zone(name).up == .Some("up")
+        }
+    }
+}
+
+test "double tap and press and hold: add, change, remove, and never with a firm press" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            send(mut s, .PickZone(first_button(s)))
+            let start = zone_now(s)
+            for of in [Target.Double, .Long] {
+                send(mut s, .ActionKind { of: of.clone(), kind: 5 })
+                assert s.message == "" && s.action_of(of) is .Some(_)
+                send(mut s, .ActionKind { of: of.clone(), kind: 3 })
+                type_in(mut s, .ActionText(of.clone()), "cmd+t")
+                assert s.action_of(of) == .Some(.Keys("cmd+t"))
+            }
+            let z = zone_now(s)
+            assert z.action == start.action && z.double == .Some(.Keys("cmd+t")) && z.long == .Some(.Keys("cmd+t"))
+            let text = s.layout_text.clone()
+            send(mut s, .SetPress(.Firm))
+            assert s.message == FIRM_ALONE && s.layout_text == text
+            send(mut s, .RemoveTap(.Double))
+            send(mut s, .SetPress(.Firm))
+            assert s.message == FIRM_ALONE && zone_now(s).double is .None && zone_now(s).long is .Some(_)
+            send(mut s, .RemoveTap(.Long))
+            send(mut s, .SetPress(.Firm))
+            assert s.message == "" && zone_now(s).press is .Firm
+            for of in [Target.Double, .Long] {
+                send(mut s, .ActionKind { of: of.clone(), kind: 5 })
+                assert s.message == FIRM_ALONE && s.action_of(of) is .None
+            }
+            // Another kind of zone has none of them.
+            send(mut s, .SetPress(.Any))
+            send(mut s, .ActionKind { of: .Long, kind: 5 })
+            send(mut s, .SetKind(.Slider))
+            assert s.message == "" && zone_now(s).long is .None && zone_now(s).action is .None
+        }
+    }
+}
+
+test "each strength of the ticks is saved, and can be felt" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            // The last one again: a second click is for feeling it once more.
+            for h in [bloodpad.core.HapticStrength.Light, .Medium, .Strong, .Strong] {
+                s.errands = []
+                send(mut s, .SetHaptics(h))
+                assert settings_on_disk(s).haptics == h && s.errands.contains(.Feel(h))
+            }
+            s.errands = []
+            send(mut s, .SetHaptics(.Off))
+            assert settings_on_disk(s).haptics is .Off && !s.errands.any({ e => e is .Feel(_) }) && s.errands.contains(.Apply)
+        }
+    }
+}
+
+priv fn check_ready(mut s: State) needs { std.sys.Fs } {
+    send(mut s, .ShowReady)
+    assert s.ready.len() == READY_LINES.len()
+    for at in 0..READY_LINES.len() {
+        let (text, before) = (s.layout_text.clone(), s.layout.layers.clone())
+        send(mut s, .ShowReady)
+        send(mut s, .AddReady(at))
+        assert s.message.starts_with("Added.") && s.ready.is_empty() && s.layer == before.len()
+        let now = on_disk(s).layers.clone()
+        assert now.len() == before.len() + 1 && [l.clone() for l in now if before.contains(l)] == before
+        assert !before.any({ l => is_same_hold(l.hold, now[s.layer].hold) || l.name == now[s.layer].name })
+        assert now[s.layer].zones.len() > 4
+        send(mut s, .Undo)
+        assert s.layout_text == text
+    }
+    // The media pad is there already: the ready-made one gets another name.
+    send(mut s, .ShowReady)
+    send(mut s, .AddReady(0))
+    assert on_disk(s).layers[1].name == "media_2" && on_disk(s).layers[1].hold == [bloodpad.core.Modifier.RightOption]
+}
+
+test "a ready-made pad comes beside the others with a free key, and one undo takes it away" {
+    provide { std.sys.Host } { on_example { mut s => check_ready(mut s) } }
+}
+
+/// The example layout has Left Option already.
+priv fn check_all_four(mut s: State) needs { std.sys.Fs } {
+    for at in 0..3u64 {
+        send(mut s, .ShowReady)
+        send(mut s, .AddReady(at))
+        assert s.message.starts_with("Added.")
+    }
+    let text = s.layout_text.clone()
+    send(mut s, .ShowReady)
+    send(mut s, .AddReady(3))
+    assert s.message == "Choose the key to hold first." && s.layout_text == text
+    assert s.free_holds().any({ k => is_same_hold(k, [bloodpad.core.Modifier.LeftCtrl]) }) && !s.layout.layers.any({ l => l.hold.contains(.LeftCtrl) })
+}
+
+test "Left Ctrl opens a pad only when the user chose it" {
+    provide { std.sys.Host } { on_example { mut s => check_all_four(mut s) } }
+}
+
+priv fn check_choice(mut s: State) needs { std.sys.Fs } {
+    for _ in 0..EASY_HOLDS.len() - 1 {
+        send(mut s, .ShowReady)
+        send(mut s, .AddReady(1))
+        assert s.message.starts_with("Added.")
+    }
+    let text = s.layout_text.clone()
+    send(mut s, .ShowReady)
+    assert s.next_hold() is .None
+    send(mut s, .AddReady(1))
+    assert s.message == "Choose the key to hold first." && s.layout_text == text && !s.ready.is_empty()
+    // The last ones are two keys together.
+    let free = s.free_holds()
+    assert free[free.len() - 1].len() == 2
+    send(mut s, .PickHold(free.len() - 1))
+    send(mut s, .AddReady(1))
+    assert s.message.starts_with("Added.") && is_same_hold(on_disk(s).layers[s.layer].hold, free[free.len() - 1])
+    // It is taken now, so it isn't offered again.
+    send(mut s, .ShowReady)
+    assert !s.free_holds().any({ k => is_same_hold(k, free[free.len() - 1]) }) && s.next_hold() is .None
+}
+
+test "when the good keys are taken, the user chooses" {
+    provide { std.sys.Host } { on_example { mut s => check_choice(mut s) } }
+}
+
+test "the ready-made pads only press keys and move windows in ways that exist" {
+    let map = bloodpad.actions.KeyMap.us()
+    let pads = bloodpad.config.ready_pads()
+    assert pads.len() == READY_LINES.len() && pads.all({ l => l.zones.len() >= 6 })
+    for l in pads {
+        for z in l.zones {
+            for keys in [z.up.clone(), z.down.clone()] { if keys is .Some(k) { assert (try bloodpad.actions.parse_keys(k, map)).is_ok() } }
+            if z.action is .Some(.Keys(k)) { assert (try bloodpad.actions.parse_keys(k, map)).is_ok() }
+            if z.action is .Some(.Window(w)) { assert place_at(w) is .Some(_) }
+        }
+    }
+}
+
+test "pressed keys are written as in the layout file, and shown as in a menu" {
+    let map = bloodpad.actions.KeyMap.us()
+    for (key, mods, want, sign) in [
+        (ui.KeyIn.Char(122), ui.Mods { cmd: true, shift: true }, "cmd+shift+z", "⇧⌘Z"), (.Left, ui.Mods {}, "left", "←"), (.Tab, ui.Mods { ctrl: true }, "ctrl+tab", "⌃⇥"),
+        (.Char(43), ui.Mods { cmd: true }, "cmd+plus", "⌘+"), (.F(5), ui.Mods { opt: true }, "option+f5", "⌥F5"), (.Space, ui.Mods {}, "space", "Space"),
+        (.PageUp, ui.Mods {}, "page_up", "Page up"),
+    ] {
+        assert key_words(key, mods) == .Some(want.clone()) && key_signs(want) == sign
+        assert (try bloodpad.actions.parse_keys(want, map)).is_ok()
+    }
+    assert key_words(.Hotkey(1), ui.Mods {}) is .None && key_words(.Escape, ui.Mods { ctrl: true, opt: true, cmd: true }) is .None
+    // Every name that a modifier can have in the file.
+    for (names, sign) in [("cmd command", "⌘X"), ("option opt alt", "⌥X"), ("ctrl control", "⌃X"), ("shift", "⇧X"), ("fn", "fn X")] {
+        for name in names.split(" ") { assert key_signs("$name+x") == sign && (try bloodpad.actions.parse_keys("$name+x", map)).is_ok() }
+    }
+    assert char_words("A", ui.Mods { shift: true }) == "shift+a" && char_words(",", ui.Mods {}) == "comma" && char_words("7", ui.Mods {}) == "7"
+}
+
+test "a click on Record takes the next keys, and no more" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            send(mut s, .PickZone(0))
+            send(mut s, .SetControl(.Keys))
+            s.settings_open = true
+            let w = ui.Scene.open<Msg>(4096, SETTINGS_W, 1400.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+            let field = content().child("zone").child("key-up").child("field").child("record")
+            let .Some(r) = w.rect_of(field) else {
+                assert false
+                return
+            }
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+            w.input_with(mut s, .Move { x, y }, draw_settings, on_msg)
+            w.input_with(mut s, .Down { x, y }, draw_settings, on_msg)
+            w.input_with(mut s, .Up { x, y }, draw_settings, on_msg)
+            assert s.recording == .Some(.SlideKey { of: .Zone, up: true })
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+            // At any other time this is undo.
+            w.input_with(mut s, .Key { key: .Char(122), mods: ui.Mods { cmd: true } }, draw_settings, on_msg)
+            assert s.recording is .None && zone_now(s).up == .Some("cmd+z")
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+            w.input_with(mut s, .Key { key: .Char(122), mods: ui.Mods { cmd: true } }, draw_settings, on_msg)
+            assert zone_now(s).up == .Some("up")
+            // Escape stops the waiting, and with the keyboard alone it begins with Return.
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+            w.input_with(mut s, .Focus { id: field }, draw_settings, on_msg)
+            w.input_with(mut s, .Key { key: .Enter }, draw_settings, on_msg)
+            assert s.recording is .Some(_)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+            w.input_with(mut s, .Key { key: .Escape }, draw_settings, on_msg)
+            assert s.recording is .None && zone_now(s).up == .Some("up")
+            // Also as the panic key, and with any others.
+            for mods in [ui.Mods { ctrl: true, opt: true, cmd: true }, ui.Mods { shift: true }, ui.Mods { cmd: true }] {
+                send(mut s, .Record(.SlideKey { of: .Zone, up: true }))
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+                w.input_with(mut s, .Focus { id: field }, draw_settings, on_msg)
+                w.input_with(mut s, .Key { key: .Escape, mods }, draw_settings, on_msg)
+                assert s.recording is .None && zone_now(s).up == .Some("up") && s.message == ""
+            }
+        }
+    }
+}
+
+/// What the settings window says when it gets or loses the keyboard.
+priv fn focus_settings(mut s: State, focused: bool) needs { std.sys.Fs } {
+    let sh = ui.app.Shell.new<Win, Msg>()
+    sh.begin_change_probe(.Settings, ui.WindowInfo { w: SETTINGS_W, h: SETTINGS_H, focused })
+    shell(s, mut sh)
+    let said = sh.finish_probe()
+    assert said is .Some(_)
+    if move said is .Some(msg) { send(mut s, move msg) }
+}
+
+test "Record ends when another window or app gets the keyboard" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            send(mut s, .PickZone(0))
+            send(mut s, .SetControl(.Keys))
+            s.settings_open = true
+            s.settings_place = Opening { is_set: true }
+            send(mut s, .Record(.SlideKey { of: .Zone, up: true }))
+            focus_settings(mut s, true)
+            assert s.recording is .Some(_)
+            focus_settings(mut s, false)
+            assert s.recording is .None
+            focus_settings(mut s, true)
+            send(mut s, .Recorded("cmd+z"))
+            assert s.recording is .None && zone_now(s).up == .Some("up")
+        }
+    }
+}

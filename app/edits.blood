@@ -1,0 +1,160 @@
+/// Every change goes through `bloodpad.config`, is saved at once, and can be undone.
+namespace bloodpad.app
+
+fn State.remember(mut s: State, what: str, field: Option<Field>, move before: Before) {
+    let place = Place { layer: s.layer, zone: s.zone, app: s.app, r#macro: s.r#macro }
+    let n = s.undo.len()
+    if n > 0 && goes_on(s.undo[n - 1], field, place, before) && before is .File { after, .. } {
+        s.undo[n - 1].before = lasting_until(s.undo[n - 1].before, after)
+        return
+    }
+    if n >= MOST_UNDO { let _ = try s.undo.remove(0) }
+    s.undo.push(Undo { what: what.clone(), field: field.clone(), place, before })
+}
+
+/// Typing on in the same field of the same thing is still one change, but only if nobody else changed the file in between.
+priv fn goes_on(u: Undo, field: Option<Field>, place: Place, next: Before) -> bool {
+    if field is .None || u.field != field || u.place != place { return false }
+    u.before is .File { name: a, after, .. } && next is .File { name: b, before, .. } && a == b && after == before
+}
+
+priv fn lasting_until(b: Before, now: str) -> Before {
+    match b {
+        .File { name, before, .. } => .File { name: name.clone(), before: before.clone(), after: now.clone() },
+        .Shapes(_) => b.clone(),
+    }
+}
+
+priv fn first_problem(e: bloodpad.config.Refused) -> str { if e.problems.is_empty() { "this can't be changed." } else { e.problems[0].reason.clone() } }
+
+/// Writes `after` over a file. False, with a message, when it can't be done; then the file is read again.
+fn State.write(mut s: State, name: str, before: str, after: str) -> bool needs { std.sys.Fs } {
+    match try s.folder.save(name, before, after) {
+        .Ok(_) => {
+            s.message = ""
+            s.errands.push(.Look)
+            true
+        },
+        .Err(e) => {
+            s.message = sentence(first_problem(e))
+            if name == bloodpad.config.LAYOUT_TOML { s.read_layout() }
+            s.errands.push(.Look)
+            false
+        },
+    }
+}
+
+/// With a capital letter, as the start of a line.
+pub fn sentence(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push_char(if out.is_empty() { std.text.upper_char(c) } else { c }) }
+    out
+}
+
+/// Saves a new layout.toml, or says why not. `field` is where it was typed.
+fn State.put_layout(mut s: State, what: str, field: Option<Field>, after: Result<str, bloodpad.config.Refused>) -> bool needs { std.sys.Fs } {
+    if s.is_locked() {
+        s.message = "The layout comes from config.blood. Change it there, or choose another source under General, Advanced."
+        return false
+    }
+    match after {
+        .Err(e) => {
+            // The files say "layer", the windows say "pad".
+            s.message = sentence(first_problem(e)).replace("layer ", "pad ")
+            false
+        },
+        .Ok(text) => {
+            if text == s.layout_text {
+                s.message = ""
+                return true
+            }
+            let before = s.layout_text.clone()
+            if !s.write(bloodpad.config.LAYOUT_TOML, before, text) { return false }
+            s.layout_text = text.clone()
+            if (try bloodpad.config.read_layout(text, bloodpad.config.LAYOUT_TOML)) is .Ok(r) { s.layout = r.layout.clone() }
+            s.keep_choices()
+            s.remember(what, field, .File { name: bloodpad.config.LAYOUT_TOML, before, after: text.clone() })
+            true
+        },
+    }
+}
+
+fn State.put_settings(mut s: State, what: str, to: bloodpad.config.Settings) -> bool needs { std.sys.Fs } {
+    match try bloodpad.config.change_settings(s.settings_text, to) {
+        .Err(e) => {
+            s.message = sentence(first_problem(e))
+            false
+        },
+        .Ok(text) => {
+            let before = s.settings_text.clone()
+            if text == before {
+                s.message = ""
+                return true
+            }
+            if !s.write(bloodpad.config.SETTINGS_TOML, before, text) {
+                // Else the next try would write over what somebody else just switched off.
+                let _ = s.read_settings()
+                s.errands.push(.Apply)
+                return false
+            }
+            s.settings_text = text.clone()
+            s.settings = to.clone()
+            // Not left to the file watcher: taking a permission back has to work at once.
+            s.errands.push(.Apply)
+            s.remember(what, .None, .File { name: bloodpad.config.SETTINGS_TOML, before, after: text.clone() })
+            true
+        },
+    }
+}
+
+fn State.put_shapes(mut s: State, what: str, shapes: Vec<bloodpad.core.LearnedShape>) -> bool needs { std.sys.Fs } {
+    match try s.folder.save_shapes(shapes) {
+        .Err(e) => {
+            s.message = sentence(first_problem(e))
+            false
+        },
+        .Ok(_) => {
+            let before = s.learned.clone()
+            s.learned = shapes.clone()
+            s.message = ""
+            s.errands.push(.Look)
+            s.remember(what, .None, .Shapes(before))
+            true
+        },
+    }
+}
+
+fn State.undo_last(mut s: State) needs { std.sys.Fs } {
+    let last = try s.undo.pop()
+    let .Ok(u) = last else { return }
+    match u.before {
+        .Shapes(before) => {
+            match try s.folder.save_shapes(before) {
+                .Ok(_) => {
+                    s.learned = before.clone()
+                    s.errands.push(.Look)
+                },
+                .Err(e) => s.message = sentence(first_problem(e)),
+            }
+        },
+        .File { name, before, after } => {
+            // Only while the file is as this change left it.
+            if !s.write(name, after, before) { return }
+            if name == bloodpad.config.SETTINGS_TOML {
+                s.settings_text = before.clone()
+                if (try bloodpad.config.read_settings(before)) is .Ok(settings) { s.settings = settings.clone() }
+                s.errands.push(.Apply)
+            } else {
+                s.read_layout()
+            }
+        },
+    }
+}
+
+/// `name`, or `name_2` and so on when it is taken.
+pub fn free_name(name: str, taken: Vec<str>) -> str {
+    if !taken.contains(name) { return name.clone() }
+    let n: u64 = 2
+    while taken.contains("${name}_$n") { n += 1 }
+    "${name}_$n"
+}

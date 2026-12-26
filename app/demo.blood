@@ -1,0 +1,138 @@
+/// `--demo`: the whole app on a pretend Mac. Fake fingers, fake permissions, a folder of its own; no action does anything.
+namespace bloodpad.app
+
+/// Counts what the actions wanted, and does none of it.
+priv struct Pretend {
+    volume: f64 = 0.4, brightness: f64 = 0.7, calls: u64 = 0, level_keys: u64 = 0, can_press: bool = true, listen: bool = true, control: bool = false,
+    login: bool = false,
+    /// The strengths that were to be felt.
+    felt: Vec<bloodpad.core.HapticStrength> = [],
+    /// The web pages that were to be opened.
+    pages: Vec<str> = [],
+}
+
+priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.System {
+    let p: Shared<Mutex<Pretend>> = move from
+    defer forget(move p)
+    fn press(stroke: bloodpad.actions.Stroke) { count(p) }
+    fn type_text(chunk: str) { count(p) }
+    fn media(key: bloodpad.core.MediaKey) { count(p) }
+    fn scroll(pixels: i32) { count(p) }
+    fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) { count(p) }
+    fn level(dial: bloodpad.actions.Dial) -> f64 { p.with_mutex { mut x => if dial is .Volume { x.volume } else { x.brightness } } }
+    fn set_level(dial: bloodpad.actions.Dial, to: f64) { p.with_mutex { mut x => if dial is .Volume { x.volume = to } else { x.brightness = to } } }
+    fn can_press() -> bool { p.with_mutex { mut x => x.can_press } }
+    fn level_key(dial: bloodpad.actions.Dial, up: bool, quarter: bool) {
+        let by = (if quarter { 1.0 } else { 4.0 }) / (if up { 64.0 } else { -64.0 })
+        p.with_mutex { mut x =>
+            x.level_keys += 1
+            if dial is .Volume { x.volume = std.num.clamp(x.volume + by, 0.0, 1.0) } else { x.brightness = std.num.clamp(x.brightness + by, 0.0, 1.0) }
+        }
+    }
+    fn front_app() -> str { "com.apple.finder" }
+    fn find_file(path: str) -> bloodpad.actions.File { bloodpad.actions.File { path: path.clone(), is_folder: false, can_run: false } }
+    fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended {
+        count(p)
+        .Exited(0)
+    }
+}
+
+priv fn forget(move p: Shared<Mutex<Pretend>>) { Shared.release_mutex(move p) }
+
+priv fn count(p: Shared<Mutex<Pretend>>) { p.with_mutex { mut x => x.calls += 1 } }
+
+/// Permissions are given as soon as somebody clicks.
+priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop {
+    let p: Shared<Mutex<Pretend>> = move from
+    defer forget(move p)
+    fn can_listen() -> bool { p.with_mutex { mut x => x.listen } }
+    fn can_control() -> bool { p.with_mutex { mut x => x.control } }
+    fn ask(what: Permission) { p.with_mutex { mut x => if what is .Listen { x.listen = true } else { x.control = true } } }
+    fn open_privacy(what: Permission) {}
+    /// It would start the real app.
+    fn can_reopen() -> bool { false }
+    fn open_path(path: str) {}
+    fn open_web(address: str) { p.with_mutex { mut x => x.pages.push(address.clone()) } }
+    fn front_app() -> str { "com.apple.finder" }
+    fn running_apps() -> Vec<RunningApp> {
+        [RunningApp { name: "Notes", bundle_id: "com.apple.Notes" }, RunningApp { name: "Preview", bundle_id: "com.apple.Preview" }, RunningApp { name: "Safari", bundle_id: "com.apple.Safari" }]
+    }
+    fn login() -> Login { p.with_mutex { mut x => if x.login { .On } else { .Off } } }
+    fn set_login(on: bool) { p.with_mutex { mut x => x.login = on } }
+    fn feel(strength: bloodpad.core.HapticStrength) { p.with_mutex { mut x => x.felt.push(strength) } }
+    fn desk() -> bloodpad.actions.Desk { bloodpad.actions.Desk { keys: bloodpad.actions.KeyMap.us(), screens: [] } }
+}
+
+/// Plays with the fingers, or, if `idle`, does nothing at all.
+priv layer DemoEngine(idle: bool): Engine needs { std.sys.Clock } {
+    fn run(w: Works) { play(w, idle) }
+}
+
+priv struct Player { session: bloodpad.session.Session<AppSink>, down: bool = false }
+
+priv fn play(w: Works, idle: bool) needs { std.sys.Clock } {
+    let p = Player { session: w.connect() }
+    w.tell(.Health(.Running))
+    let round: u64 = 0
+    // Time for the window to open.
+    rest(w, mut p, 1500)
+    while !w.is_stopping() {
+        if idle {
+            w.nap(1000 * MS)
+            continue
+        }
+        // The map for almost a second, then the volume, a button or a check mark.
+        hold(mut p, true)
+        rest(w, mut p, 2400)
+        match round % 3 {
+            0 => {
+                stroke(w, mut p, [(0.95, 0.85), (0.95, 0.25)], 60)
+                stroke(w, mut p, [(0.95, 0.25), (0.95, 0.5)], 40)
+            },
+            1 => stroke(w, mut p, [(0.5, 0.09), (0.5, 0.09)], 8),
+            _ => stroke(w, mut p, [(0.34, 0.55), (0.44, 0.8), (0.68, 0.3)], 40),
+        }
+        rest(w, mut p, 300)
+        hold(mut p, false)
+        rest(w, mut p, 1800)
+        round += 1
+    }
+    let Player { session, down: _ } = move p
+    session.close()
+}
+
+priv fn hold(mut p: Player, down: bool) needs { std.sys.Clock } {
+    let held = if down { bloodpad.platform.HoldSet.of([.LeftOption]) } else { bloodpad.platform.HoldSet {} }
+    p.down = down
+    let _ = bloodpad.platform.Consumer.keys(mut p.session, held, std.sys.Clock.now())
+}
+
+/// Lets `ms` go by, as the touch task does: with a tick every 50 ms.
+priv fn rest(w: Works, mut p: Player, ms: u64) needs { std.sys.Clock } {
+    for _ in 0..ms / 50 {
+        if w.is_stopping() { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let _ = bloodpad.platform.Consumer.tick(mut p.session, std.sys.Clock.now())
+    }
+}
+
+priv fn touch_at(mut p: Player, x: f64, y: f64, force: f32, on: bool) needs { std.sys.Clock } {
+    let contacts: Vec<bloodpad.platform.Contact> = []
+    if on { contacts.push(bloodpad.platform.Contact { id: 1, x, y, size: 0.5, major: 9.0, minor: 8.0, angle: 0.0, density: 0.5, force }) }
+    let _ = bloodpad.platform.Consumer.touches(mut p.session, bloodpad.platform.Frame { at_ns: std.sys.Clock.now(), contacts })
+}
+
+/// One finger goes through `path` in `steps` steps of 8 ms for each part, and lifts.
+priv fn stroke(w: Works, mut p: Player, path: [(f64, f64)], steps: u64) needs { std.sys.Clock } {
+    let last = path[path.len() - 1]
+    for i in 1..path.len() {
+        let (from, to) = (path[i - 1], path[i])
+        for k in 0..steps {
+            if w.is_stopping() { break }
+            let part = (k + 1).to_f64() / steps.to_f64()
+            touch_at(mut p, from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part, 90.0, true)
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+    }
+    touch_at(mut p, last.0, last.1, 0.0, false)
+}

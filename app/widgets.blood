@@ -1,0 +1,330 @@
+/// The controls, all in the colours of `Look`. Each one works with the keyboard and has a label for VoiceOver.
+namespace bloodpad.app
+
+@derive(Copy, Eq)
+priv enum Weight { Plain, Main, Quiet, Danger }
+
+priv const CONTROL_H: f32 = 28.0
+
+/// The fill of a button now, under the pointer, and pressed.
+priv fn fills(l: Look, w: Weight) -> (ui.Color, ui.Color, ui.Color) {
+    match w {
+        .Main => (l.fill, ui.Color.over_srgb(l.fill, rgb(0x000000), 0.1), ui.Color.over_srgb(l.fill, rgb(0x000000), 0.2)),
+        .Plain => (l.lift(l.surface, 0.06), l.lift(l.surface, 0.12), l.lift(l.surface, 0.18)),
+        // Not as light, so that red can be read on it.
+        .Danger => (l.lift(l.surface, 0.06), l.lift(l.surface, 0.09), l.lift(l.surface, 0.12)),
+        .Quiet => (ui.Color.clear(), l.lift(l.bg, 0.08), l.lift(l.bg, 0.14)),
+    }
+}
+
+priv fn press<M>(mut v: ui.View<M>, l: Look, key: str, label: str, w: Weight, move msg: M) {
+    let (bg, hover, pressed) = fills(l, w)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), pad: ui.Insets.xy(12.0, 5.0), radius: 7.0, focus_for: id,
+        bg: .Some(bg), hover_bg: .Some(hover), pressed_bg: .Some(pressed),
+        color: .Some(if w is .Main { l.cream } else { l.text }),
+        // Red only when one is about to do it.
+        hover_color: if w is .Danger { .Some(l.lift(l.alarm, 0.15)) } else { .None },
+    })
+    v.button_box(key, label, .Hug, .Fixed(CONTROL_H), st, move msg)
+}
+
+/// Takes something away. `full` is what VoiceOver says.
+priv fn risky(mut v: ui.View<Msg>, l: Look, key: str, word: str, full: str, move msg: Msg) {
+    press(mut v, l, key, word, .Danger, move msg)
+    v.describe(0u8, full)
+}
+
+/// A square button with one of our icons. `label` is what VoiceOver says.
+priv fn icon_press<M>(mut v: ui.View<M>, l: Look, key: str, g: Glyph, label: str, move msg: M) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.lift(l.surface, 0.1)), pressed_bg: .Some(l.lift(l.surface, 0.16)) })
+    v.row(key, ui.Box { style: st, w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => glyph(mut v, "symbol", g, 14.0, l.muted) }
+    v.on_click(move msg)
+    v.describe(0u8, label)
+}
+
+/// What a line ends with: something with an edge of its own, or a value that gets one under the pointer.
+priv const SOLID: f32 = 6.0
+priv const VALUE: f32 = 0.0
+
+/// One line of a group: a small icon, its name, and its value or control on the right. `help` is for what somebody would get wrong without it.
+@inline
+priv fn line<M>(mut v: ui.View<M>, l: Look, key: str, g: Glyph, name: str, help: str, end: f32, control: |mut ui.View<M>| -> ()) {
+    let room: f32 = if help.is_empty() { 4.0 } else { 9.0 }
+    let row = v.open_row(key, ui.Box { gap: 12.0, align: .Center, min_h: LINE_H, pad: ui.Insets { top: room, right: end, bottom: room } })
+    defer v.end(move row)
+    glyph(mut v, "glyph", g, 16.0, l.muted)
+    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+        v.text_box("name", name, .Fill, .Hug, v.style(ink(13.0, ui.FACE_MEDIUM, l.text)))
+        if !help.is_empty() { v.text_box("help", help, .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, l.muted))) }
+    }
+    control(mut v)
+}
+
+priv const LINE_H: f32 = 42.0
+
+/// A whole line that leads somewhere, or opens what is below it.
+priv fn door(mut v: ui.View<Msg>, l: Look, key: str, g: Glyph, name: str, value: str, sign: Glyph, move msg: Msg) {
+    v.stack(key, ui.Box { h: .Fixed(LINE_H) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_MEDIUM), pad: ui.Insets { left: 28.0, top: 13.0, right: 28.0, bottom: 13.0 }, radius: 7.0, color: .Some(l.text),
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(l.lift(l.surface, 0.04)), pressed_bg: .Some(l.lift(l.surface, 0.08)),
+        })
+        v.button_box("action", name, .Fill, .Fill, st, move msg)
+        v.describe(if sign is .Open { ui.EXPANDED } else { 0u8 }, value)
+        v.row("more", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { right: SOLID } }) { mut v =>
+            v.decorative()
+            glyph(mut v, "glyph", g, 16.0, l.muted)
+            v.space()
+            if !value.is_empty() { v.text("value", value, v.style(ink(13.0, ui.FACE_MEDIUM, l.text))) }
+            glyph(mut v, "sign", sign, 11.0, l.muted)
+        }
+    }
+}
+
+/// On or off. The whole of it can be clicked.
+priv fn toggle<M>(mut v: ui.View<M>, l: Look, key: str, label: str, on: bool, move msg: M) {
+    v.stack(key, ui.Box.fixed(38.0, 22.0)) { mut v =>
+        let owner = v.scope_id().child("action")
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), font: ui.Font.sized(1.0, 0u8) }), move msg)
+        v.describe_switch(on)
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { l.accent } else { l.lift(l.bg, 0.22) }), focus_for: owner, transition: .Curve(ui.motion.SNAP.enter) })
+        v.row("track", ui.Box { style: track, h: .Fill, pad: ui.Insets.all(2.0) }) { mut v =>
+            v.decorative()
+            if on { v.spacer("lead", .Fill, .Fill) }
+            let thumb = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0xffffff)), transition: .Curve(ui.motion.SNAP.enter), shadow_blur: 2.0, shadow_dy: 0.5, shadow_alpha: 0.25 })
+            v.rect("thumb", ui.Box { style: thumb, w: .Fixed(18.0), h: .Fixed(18.0) })
+        }
+    }
+}
+
+/// One of a few, side by side.
+priv fn choice<M>(mut v: ui.View<M>, l: Look, key: str, names: [str], at: Option<u64>, pick: |u64| -> M) {
+    let frame = v.style(ui.Style { radius: 8.0, bg: .Some(l.lift(l.surface, 0.03)) })
+    v.row(key, ui.Box { style: frame, w: .Hug, pad: ui.Insets.all(2.0), gap: 2.0 }) { mut v =>
+        for i in 0..names.len() {
+            let is_on = at == .Some(i)
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(12.0, if is_on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center), pad: ui.Insets.xy(10.0, 4.0), radius: 6.0,
+                bg: .Some(if is_on { l.lift(l.surface, 0.13) } else { ui.Color.clear() }), hover_bg: .Some(l.lift(l.surface, if is_on { 0.13 } else { 0.07 })),
+                color: .Some(if is_on { l.text } else { l.muted }),
+            })
+            v.button_box(names[i], names[i], .Hug, .Fixed(24.0), st, pick(i))
+            v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+/// The picture of an app, or a plain one when it isn't known where the app is.
+priv fn app_icon<M>(mut v: ui.View<M>, l: Look, key: str, path: str, size: f32) {
+    if path.is_empty() { v.system_symbol(key, "app.dashed", size, size * 0.85, 0u8, .Color { color: l.muted }) } else {
+        v.icon(key, path, ui.Size { w: size, h: size }, ui.IconSpec { kind: .File, tint: .Native })
+    }
+    v.decorative()
+}
+
+/// How a field that opens a list looks: a value with an arrow, a key, or a button that adds something.
+@derive(Copy, Eq)
+priv enum Dress { Value, Key, Add }
+
+/// A field with one of many: a click opens the list `of` above the page. `empty` stands there when nothing is chosen. At most `width` wide.
+priv fn select(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, empty: str, width: f32) {
+    let all = s.entries(of)
+    let .Some(i) = all.find_index({ e => e.is_on }) else {
+        opener(mut v, s, l, key, of, empty, .None, .Value, width)
+        return
+    }
+    // The value of a window place is easier to see than to read.
+    let sign: Option<Glyph> = if of is .WindowPlace(target) { place_glyph(s.action_of(target)) } else { .None }
+    opener(mut v, s, l, key, of, all[i].label, all[i].app, .Value, width, sign)
+}
+
+/// The same for an app, named as in a layout file. "" when there is none yet.
+priv fn app_select(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, called: str, empty: str, width: f32) {
+    if called.is_empty() { opener(mut v, s, l, key, of, empty, .None, .Value, width) } else { opener(mut v, s, l, key, of, s.app_name(called), .Some(s.app_path(called)), .Value, width) }
+}
+
+/// A button that opens a list of what can be added.
+priv fn adder(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, words: str) { opener(mut v, s, l, key, of, words, .None, .Add, 240.0) }
+
+priv fn opener(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, shown: str, app: Option<str>, dress: Dress, most: f32, sign: Option<Glyph> = .None) {
+    let is_open = s.list is .Some(o) && o.of == of
+    let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let before: f32 = if dress is .Add || app is .Some(_) || sign is .Some(_) { 31.0 } else { 9.0 }
+    let after: f32 = if dress is .Value { 25.0 } else { 10.0 }
+    let width = std.num.min(v.measure_text(shown, font).ceil() + before + after + 1.0, most)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_H) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let (rest, hover) = match dress {
+            .Value => (if is_open { l.lift(l.surface, 0.08) } else { ui.Color.clear() }, l.lift(l.surface, 0.08)),
+            .Key => (l.lift(l.surface, 0.07), l.lift(l.surface, 0.13)),
+            .Add => (l.lift(l.surface, 0.06), l.lift(l.surface, 0.12)),
+        }
+        // A key stands a little above the page.
+        if dress is .Key {
+            v.rect("edge", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 7.0, bg: .Some(l.lift(l.surface, 0.2)) }) })
+            v.decorative()
+        }
+        let st = v.style(ui.Style {
+            font, pad: ui.Insets { left: before, top: 5.0, right: after, bottom: 5.0 }, radius: 7.0, text_trim: ui.TextTrim.None, focus_for: owner,
+            bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(l.lift(l.surface, 0.16)), color: .Some(l.text), border_w: if dress is .Key { 1.0 } else { 0.0 },
+            border: if dress is .Key { .Some(l.lift(l.surface, 0.2)) } else { .None },
+        })
+        let window = v.vp()
+        v.button_box("action", shown, .Fill, .Fill, st, .Menu { of: of.clone(), from: owner })
+        v.on_input { move e =>
+            // Only an event tells where the field is.
+            let opens = match e.kind {
+                .Down { button, .. } => button is .Left,
+                .Key { key: pressed, .. } => pressed is .Enter | .Space | .Down && e.mods == (ui.Mods {}),
+                _ => false,
+            }
+            if opens { .Send(.Menu { of: of.clone(), at: .Some(Anchor.new(e.rect, window)), from: owner }) } else { .Pass }
+        }
+        v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "")
+        if dress is .Key { return }
+        v.row("sign", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 8.0, right: 7.0 } }) { mut v =>
+            v.decorative()
+            if dress is .Add { glyph(mut v, "plus", .Plus, 13.0, l.muted) }
+            if app is .Some(path) { app_icon(mut v, l, "app", path, 17.0) } else if sign is .Some(g) { glyph(mut v, "picture", g, 18.0, l.muted) }
+            v.space()
+            if dress is .Value { glyph(mut v, "arrow", .Choose, 11.0, l.muted) }
+        }
+    }
+}
+
+/// Where the keys go while a list is open.
+priv fn list_keys() -> ui.Id { ui.key("root").child("list").child("frame").child("panel").child("keys") }
+
+/// The open list, above everything else in the window. A click beside it, or scrolling there, only closes it.
+priv fn floating_list(mut v: ui.View<Msg>, s: State, l: Look) {
+    let .Some(o) = s.list else { return }
+    let all = s.entries(o.of, o.typed)
+    let has_field = o.of.has_field()
+    let has_icons = has_field || all.any({ e => e.app is .Some(_) || e.sign is .Some(_) })
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let widest: f32 = if o.of.is_of_apps() { 300.0 } else if has_field { 250.0 } else { 120.0 }
+    // The lists of apps have many entries and stay as wide as they are.
+    if !has_field { for e in all { widest = std.num.max(widest, v.measure_text(e.label, font) + (if e.detail.is_empty() { 0.0 } else { v.measure_text(e.detail, font) + 12.0 }) + (if has_icons { 86.0 } else { 60.0 })) } }
+    if o.at is .Some(a) { widest = std.num.max(widest, a.field().w + (if has_field { 2.0 * LIST_PAD } else { 0.0 })) }
+    let window = ui.Size { w: v.width(), h: v.height() }
+    let near = o.at
+    if near is .Some(a) {
+        // Values stand on the right side of the page, and so do their lists.
+        let field = a.field()
+        let right = field.x + field.w
+        if right > window.w * 0.6 { near = .Some(Anchor.new(ui.Rect { x: right - widest + (if has_field { 2.0 * LIST_PAD } else { 0.0 }), w: widest, ..field }, window)) }
+    }
+    let at = place_list(near, window, ui.Size { w: widest, h: list_height(o.of, all.len()) }, has_field)
+    // With fewer places it ends sooner, and its field stays where it is.
+    if o.of is .WindowPlace(_) { at.h = std.num.min(at.h, std.num.max(all.len(), 2).to_f32() * ROW_H + 2.0 * LIST_PAD + FIELD_ROOM) }
+    v.stack("list", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        for (key, msg) in [
+            (ui.KeyIn.Escape, Msg.CloseList), (.Enter, .TakeMarked), (.Down, .MarkBy(1)), (.Up, .MarkBy(-1)), (.PageDown, .MarkBy(9)), (.PageUp, .MarkBy(-9)),
+        ] { v.key(key, ui.Mods {}, msg.clone()) }
+        if !has_field {
+            v.key(.Home, ui.Mods {}, .MarkBy(-1_000_000))
+            v.key(.End, ui.Mods {}, .MarkBy(1_000_000))
+        }
+        v.rect("behind", ui.Box.fill())
+        v.on_click(.CloseList)
+        v.on_input { move e => if e.kind is .Down { .. } | .Wheel { .. } { .Send(.CloseList) } else { .Pass } }
+        v.decorative()
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y } }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: true, clip_children: true, radius: 10.0, border_w: 1.0, bg: .Some(l.lift(l.surface, 0.03)), border: .Some(l.lift(l.surface, 0.12)),
+                shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.32,
+            })
+            v.stack("panel", ui.Box { style: st, w: .Fixed(at.w), h: .Fixed(at.h), pad: ui.Insets.all(LIST_PAD) }) { mut v =>
+                if has_field { list_field(mut v, l, o) } else { list_letters(mut v, all, o) }
+                v.col("under", ui.Box { h: .Fill, pad: ui.Insets { top: if has_field { FIELD_ROOM } else { 0.0 } } }) { mut v =>
+                    if all.is_empty() { quiet(mut v, l, "none", nothing_words(s, o)) }
+                    let room = std.num.max(at.h - 2.0 * LIST_PAD - (if has_field { FIELD_ROOM } else { 0.0 }), 0.0)
+                    let first = (o.way / ROW_H).floor().to_u64()
+                    let end = std.num.min(all.len(), first + (room / ROW_H).floor().to_u64() + 2)
+                    // Only the entries that can be seen are drawn, and only their pictures are read.
+                    let part = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - o.way, sticky: .None, count: all.len() }
+                    if first < end { v.list("rows", ui.Box { h: .Fill }, part) { mut v => for i in first..end { list_row(mut v, l, i, all[i], o.mark == .Some(i), has_icons) } } }
+                }
+            }
+            v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.ScrollBy(dy)) } else { .Pass } }
+        }
+    }
+}
+
+priv fn nothing_words(s: State, o: OpenList) -> str {
+    if o.of is .WindowPlace(_) { return "No place is called that." }
+    if !o.of.is_of_apps() { return "Nothing to choose." }
+    if !s.knows_apps { return "Looking for your apps…" }
+    "No app is called that. You can also type its bundle id, such as com.apple.Safari."
+}
+
+/// Its field takes what is typed. The arrows and Return belong to the list all the same.
+priv fn list_field(mut v: ui.View<Msg>, l: Look, o: OpenList) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.lift(l.bg, 0.04)), border_w: 1.0, border: .Some(l.line), radius: 6.0, pad: ui.Insets.xy(9.0, 5.0),
+        // An empty field shows its label.
+        color: .Some(if o.typed.is_empty() { l.muted } else { l.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR), caret_ink: .Some(l.accent),
+    })
+    v.field("keys", if o.of is .WindowPlace(_) { "Type a place, such as third" } else { "Type the name of an app" }, o.typed, ui.FieldSpec { h: .Fixed(CONTROL_H), style: st }, |move text| .Filter(move text))
+}
+
+/// Lies behind the entries and has the keyboard. VoiceOver reads the marked entry here.
+priv fn list_letters(mut v: ui.View<Msg>, all: Vec<Entry>, o: OpenList) {
+    v.rect("keys", ui.Box.fill())
+    v.on_click(.TakeMarked)
+    v.on_input { move e =>
+        match e.kind {
+            .Text(text) => .Send(.Letters { text, at_ns: e.time_ns }),
+            .Down { .. } => .Take,
+            .Wheel { dy, .. } => .Send(.ScrollBy(dy)),
+            _ => .Pass,
+        }
+    }
+    v.describe(0u8, if o.mark is .Some(i) && i < all.len() { all[i].label.clone() } else { "Choose with the arrow keys" })
+}
+
+/// One line of any list: a check mark, a picture, a name, and something about it.
+priv fn list_row(mut v: ui.View<Msg>, l: Look, i: u64, e: Entry, is_marked: bool, has_icons: bool) {
+    if e.is_head {
+        v.row_ix(i, ui.Box { h: .Fixed(ROW_H), align: .End, pad: ui.Insets { left: 26.0, bottom: 5.0 } }) { mut v => v.text("words", e.label, v.style(ink(11.5, ui.FACE_SEMIBOLD, l.muted))) }
+        return
+    }
+    v.stack_ix(i, ui.Box { h: .Fixed(ROW_H) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: if has_icons { 50.0 } else { 26.0 }, top: 6.0, right: 9.0, bottom: 6.0 }, radius: 6.0, color: .Some(l.text),
+            bg: .Some(if is_marked { l.lift(l.surface, 0.14) } else { ui.Color.clear() }), pressed_bg: .Some(l.lift(l.surface, 0.2)),
+        })
+        v.button_box("action", e.label, .Fill, .Fill, st, e.does.clone())
+        v.describe(if e.is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, e.detail)
+        v.on_input { move x =>
+            match x.kind {
+                .Move if !is_marked => .Send(.Mark(i)),
+                // Only what lies on top is asked, so every part of the list has to scroll it.
+                .Wheel { dy, .. } => .Send(.ScrollBy(dy)),
+                _ => .Pass,
+            }
+        }
+        v.row("more", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 7.0, right: 9.0 } }) { mut v =>
+            v.decorative()
+            if e.is_on { glyph(mut v, "check", .Check, 13.0, l.accent) } else { v.spacer("check", .Fixed(13.0), .Fixed(1.0)) }
+            if e.app is .Some(path) { app_icon(mut v, l, "app", path, 18.0) } else if e.sign is .Some(g) { glyph(mut v, "sign", g, 18.0, l.muted) }
+            v.space()
+            if !e.detail.is_empty() { tag(mut v, l, "detail", e.detail) }
+        }
+    }
+}
+
+/// A group of settings that belong together.
+@inline
+priv fn group<M>(mut v: ui.View<M>, l: Look, key: str, inside: |mut ui.View<M>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(l.surface), radius: 10.0, border_w: 1.0, border: .Some(l.line) })
+    let g = v.open_col(key, ui.Box { style: st, pad: ui.Insets { left: 16.0, top: 3.0, right: 10.0, bottom: 3.0 } })
+    defer v.end(move g)
+    inside(mut v)
+}
+
+priv fn rule<M>(mut v: ui.View<M>, l: Look, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.line) }) })
+}

@@ -1,0 +1,320 @@
+/// The floating list: where it lies, what is in it, and what the keys and the pointer do, through pkg/ui's own input path.
+namespace bloodpad.app
+
+priv fn is_in(r: ui.Rect, window: ui.Size) -> bool { r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= window.w && r.y + r.h <= window.h }
+
+test "a list lies below its field, above it near the edge, and never leaves the window" {
+    let window = ui.Size { w: 860.0, h: 640.0 }
+    let want = ui.Size { w: 200.0, h: 276.0 }
+    let below = place_list(.Some(Anchor.new(ui.Rect { x: 300.0, y: 100.0, w: 180.0, h: 28.0 }, window)), window, want, false)
+    assert below.x == 300.0 && below.y == 132.0 && below.h == 276.0
+    let above = place_list(.Some(Anchor.new(ui.Rect { x: 300.0, y: 600.0, w: 180.0, h: 28.0 }, window)), window, want, false)
+    assert above.y + above.h == 596.0 && above.h == 276.0
+    let right = place_list(.Some(Anchor.new(ui.Rect { x: 800.0, y: 100.0, w: 50.0, h: 28.0 }, window)), window, want, false)
+    assert right.x + right.w == 852.0
+    // The field of an app list lies on the one it came from.
+    let on = place_list(.Some(Anchor.new(ui.Rect { x: 300.0, y: 100.0, w: 280.0, h: 28.0 }, window)), window, want, true)
+    assert on.y == 95.0 && on.x == 295.0
+    for size in [ui.Size { w: 860.0, h: 640.0 }, ui.Size { w: 820.0, h: 460.0 }, ui.Size { w: 300.0, h: 120.0 }] {
+        for y in [-60.0f32, 0.0, 90.0, 230.0, 440.0, 640.0, 2000.0] {
+            for x in [-50.0f32, 0.0, 400.0, 850.0] {
+                for has_field in [true, false] {
+                    let r = place_list(.Some(Anchor.new(ui.Rect { x, y, w: 180.0, h: 28.0 }, size)), size, want, has_field)
+                    assert is_in(r, size) && r.w > 0.0 && r.h >= 0.0
+                }
+            }
+        }
+        assert is_in(place_list(.None, size, want, false), size)
+    }
+}
+
+/// A window as the user has it, on a pad with a button chosen.
+pub struct Desk { w: ui.Scene<Msg>, sh: ui.FakeShell }
+
+/// So high that all fields of a button show.
+priv const TALL: f32 = 1100.0
+
+pub fn Desk.new(mut s: State, h: f32 = SETTINGS_H) -> Desk needs { std.sys.Fs } {
+    s.settings_open = true
+    s.settings_place = Opening { is_set: true }
+    send(mut s, .PickZone(zone_of(s, .Button)))
+    let d = Desk { w: ui.Scene.open<Msg>(1024, SETTINGS_W, h), sh: ui.FakeShell {} }
+    d.draw(s)
+    d
+}
+
+/// Also after a change that didn't come through the window. The real window has room for 1024 nodes.
+pub fn Desk.draw(mut d: Desk, s: State) {
+    d.w.invalidate()
+    let _ = d.w.step_with(s, mut d.sh, ui.OutlineText {}, draw_settings)
+    assert d.w.node_count() < 1000
+}
+
+pub fn Desk.does(mut d: Desk, mut s: State, e: ui.Input) needs { std.sys.Fs } {
+    d.w.input_with(mut s, e, draw_settings, on_msg)
+    d.draw(s)
+}
+
+pub fn Desk.click(mut d: Desk, mut s: State, x: f32, y: f32) needs { std.sys.Fs } {
+    d.does(mut s, .Move { x, y })
+    d.does(mut s, .Down { x, y })
+    d.does(mut s, .Up { x, y })
+}
+
+pub fn Desk.click_on(mut d: Desk, mut s: State, id: ui.Id) needs { std.sys.Fs } {
+    let r = d.w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0
+    d.click(mut s, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+pub fn Desk.key(mut d: Desk, mut s: State, key: ui.KeyIn) needs { std.sys.Fs } { d.does(mut s, .Key { key }) }
+
+priv fn panel() -> ui.Id { ui.key("root").child("list").child("frame").child("panel") }
+
+priv fn row(i: u64) -> ui.Id { panel().child("under").child("rows").index(i).child("action") }
+
+/// The list of pads, on top of the page: always in the window.
+priv fn layers() -> ui.Id { top().child("layer").child("action") }
+
+/// The fields for what a tap does.
+priv fn chooser(which: str) -> ui.Id { content().child("zone").child("single").child("single-action").child("line").child(which).child("action") }
+
+priv fn marked_label(s: State) -> str { if s.list is .Some(o) && o.mark is .Some(i) { s.entries(o.of, o.typed)[i].label.clone() } else { "" } }
+
+/// `with_state` with two more pads, and proof that `body` ran.
+priv fn on_pads(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        send(mut s, .AddLayer)
+        send(mut s, .AddLayer)
+        send(mut s, .PickLayer(0))
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+test "a click opens a list above the page, nothing below moves, and a click on an entry takes it" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s)
+            let before = (d.w.rect_of(layers()) ?? ui.Rect.zero(), d.w.rect_of(content()) ?? ui.Rect.zero())
+            d.click_on(mut s, layers())
+            assert s.list is .Some(o) && o.of == .Layer && o.at is .Some(_) && marked_label(s).starts_with(pretty(s.shown().layers[0].name))
+            let after = (d.w.rect_of(layers()) ?? ui.Rect.zero(), d.w.rect_of(content()) ?? ui.Rect.zero())
+            assert before.0.x == after.0.x && before.0.y == after.0.y && before.1.h == after.1.h && before.1.y == after.1.y
+            let list = d.w.rect_of(panel()) ?? ui.Rect.zero()
+            assert list.y >= before.0.y + before.0.h && list.w >= before.0.w && list.h > 60.0
+            assert d.w.focused() == list_keys()
+            // The pointer marks what it is on, and the click goes to the entry, not to the page below it.
+            let zone = s.zone
+            d.click_on(mut s, row(1))
+            assert s.list is .None && s.layer == 1 && d.w.rect_of(panel()) is .None
+            assert zone is .Some(_) && d.w.focused() == layers()
+        }
+    }
+}
+
+test "a click beside an open list only closes it" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s)
+            let (page, layer, zone, text) = (s.page, s.layer, s.zone, s.layout_text.clone())
+            // On another page's name, on a zone, on the field itself, and on "New pad".
+            let general = ui.key("root").child("side").child("General").child("action")
+            for id in [general, layers(), top().child("add").child("action")] {
+                d.click_on(mut s, layers())
+                assert s.list is .Some(_)
+                d.click_on(mut s, id)
+                assert s.list is .None && s.page == page && s.layer == layer && s.zone == zone && s.layout_text == text
+            }
+            // The next click counts again.
+            d.click_on(mut s, general)
+            assert s.page == .General
+        }
+    }
+}
+
+test "the arrows, Return, Escape and the first letters work, and the keyboard goes back to the field" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s, TALL)
+            d.does(mut s, .Focus { id: layers() })
+            d.key(mut s, .Enter)
+            assert s.list is .Some(o) && o.mark == .Some(0) && o.at is .Some(_)
+            d.key(mut s, .Down)
+            d.key(mut s, .Down)
+            d.key(mut s, .Down)
+            assert s.list is .Some(o) && o.mark == .Some(2)
+            d.key(mut s, .Up)
+            d.key(mut s, .Enter)
+            assert s.list is .None && s.layer == 1 && d.w.focused() == layers()
+            d.key(mut s, .Down)
+            assert s.list is .Some(_)
+            d.key(mut s, .Home)
+            assert s.list is .Some(o) && o.mark == .Some(0)
+            d.key(mut s, .Escape)
+            assert s.list is .None && s.layer == 1 && d.w.focused() == layers()
+            // The first letters, in the list of actions.
+            send(mut s, .PickLayer(0))
+            send(mut s, .PickZone(zone_of(s, .Button)))
+            d.draw(s)
+            d.does(mut s, .Focus { id: chooser("kind") })
+            d.key(mut s, .Space)
+            assert d.w.focused() == list_keys()
+            for (text, want) in [("r", "Run"), ("t", "Type text")] {
+                send(mut s, .Letters { text: text.clone(), at_ns: if text == "r" { 5_000_000_000 } else { 9_000_000_000 } })
+                assert marked_label(s).starts_with(want)
+            }
+            // Quickly after each other they are one word, and a wrong one starts again.
+            let word = ["O", "p", "e", "n", " ", "a", " ", "w"]
+            for i in 0..word.len { send(mut s, .Letters { text: word[i].clone(), at_ns: 20_000_000_000 + i * 200_000_000 }) }
+            assert marked_label(s) == "Open a website"
+            d.does(mut s, .Commit { text: "m" })
+            assert marked_label(s) == "Media key"
+            send(mut s, .TakeMarked)
+            assert s.list is .None && s.message == ""
+        }
+    }
+}
+
+test "scrolling the page, another window, another size and another page close the list" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s)
+            focus_settings(mut s, true)
+            for way in 0..5u64 {
+                d.click_on(mut s, layers())
+                assert s.list is .Some(_)
+                focus_settings(mut s, true)
+                assert s.list is .Some(_)
+                match way {
+                    0 => d.does(mut s, .Wheel { x: 400.0, y: 600.0, dy: 30.0 }),
+                    1 => focus_settings(mut s, false),
+                    2 => send(mut s, .Focused { is_on: true, w: SETTINGS_W, h: SETTINGS_H + 1.0 }),
+                    3 => send(mut s, .Go(.Layers)),
+                    _ => send(mut s, .Closed(.Settings)),
+                }
+                assert s.list is .None
+                s.settings_open = true
+                s.settings_place = Opening { is_set: true }
+                d.draw(s)
+                focus_settings(mut s, true)
+            }
+        }
+    }
+}
+
+/// What the button that is chosen does.
+priv fn action_now(s: State) -> Option<bloodpad.core.Action> { if s.this_zone() is .Some(z) { z.action.clone() } else { .None } }
+
+priv fn many_apps(n: u64) -> Vec<AppFile> { [AppFile { name: "App ${1000 + i}", bundle_id: "com.example.a$i", path: "/apps/$i.app" } for i in 0..n] }
+
+test "a long list scrolls under the pointer and with the keys, and draws only what shows" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s)
+            s.take_apps(many_apps(600))
+            send(mut s, .Menu { of: .OpenApp(.Zone) })
+            d.draw(s)
+            let r = d.w.rect_of(panel()) ?? ui.Rect.zero()
+            assert r.h > 0.0 && is_in(r, ui.Size { w: SETTINGS_W, h: SETTINGS_H })
+            assert d.w.rect_of(row(0)) is .Some(_)
+            assert d.w.rect_of(row(20)) is .None
+            d.does(mut s, .Wheel { x: r.x + 50.0, y: r.y + 150.0, dy: 280.0 })
+            assert s.list is .Some(o) && o.way == 280.0 && d.w.rect_of(row(0)) is .None && d.w.rect_of(row(12)) is .Some(_)
+            d.does(mut s, .Wheel { x: r.x + 50.0, y: r.y + 150.0, dy: -9000.0 })
+            assert s.list is .Some(o) && o.way == 0.0
+            send(mut s, .ScrollBy(1.0e9))
+            assert s.list is .Some(o) && o.way > 600.0 * 28.0 - 300.0 && o.way < 600.0 * 28.0
+            // The marked one is always to be seen.
+            d.key(mut s, .Up)
+            d.draw(s)
+            assert s.list is .Some(o) && o.mark is .Some(i) && d.w.rect_of(row(i)) is .Some(_)
+            send(mut s, .MarkBy(-1_000_000))
+            d.draw(s)
+            assert marked_label(s) == "App 1000" && d.w.rect_of(row(0)) is .Some(_)
+            for _ in 0..30u64 { d.key(mut s, .Down) }
+            let last = d.w.rect_of(row(30)) ?? ui.Rect.zero()
+            assert marked_label(s) == "App 1030" && last.y > r.y && last.y + last.h <= r.y + r.h
+        }
+    }
+}
+
+priv fn some_apps() -> Vec<AppFile> {
+    [
+        AppFile { name: "App Store", bundle_id: "com.apple.AppStore", path: "/a/App Store.app" }, AppFile { name: "Notes", bundle_id: "com.apple.Notes", path: "/a/Notes.app" },
+        AppFile { name: "Safari", bundle_id: "com.apple.Safari", path: "/a/Safari.app" }, AppFile { name: "Tool", bundle_id: "org.one.tool", path: "/a/Tool.app" },
+        AppFile { name: "tool", bundle_id: "org.two.tool", path: "/Users/x/Applications/tool.app" }, AppFile { name: "Unsigned", bundle_id: "", path: "/a/Unsigned.app" },
+    ]
+}
+
+priv fn labels(all: Vec<Entry>) -> Vec<str> { [e.label.clone() for e in all] }
+
+test "the app list: the open ones first, the best fit first, and free text at the end" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            send(mut s, .PickZone(zone_of(s, .Button)))
+            s.take_apps(some_apps())
+            s.running = [RunningApp { name: "Safari", bundle_id: "com.apple.Safari", path: "/other/Safari.app" }, RunningApp { name: "Loose", bundle_id: "org.loose", path: "/dl/Loose.app" }]
+            let of: ListKind = .OpenApp(.Zone)
+            let all = s.entries(of)
+            assert labels(all) == ["Loose", "Safari", "App Store", "Notes", "tool", "Tool", "Unsigned"] && all[0].detail == "Open now" && all[2].detail == ""
+            assert labels(s.entries(of, "s")) == ["Safari", "App Store", "Loose", "Notes", "Unsigned", "Use “s”"]
+            assert labels(s.entries(of, " NOTES ")) == ["Notes"] && labels(s.entries(of, "com.apple.safari")) == ["Safari", "Use “com.apple.safari”"]
+            // Two of one name are told apart by their folders, and named by their bundle ids.
+            let two = s.entries(of, "tool")
+            assert two.len() == 2 && two[0].detail == "~/Applications" && two[1].detail == "/a"
+            assert two[0].does == .PickOpenApp { of: .Zone, app: "org.two.tool" } && s.entries(of, "safari")[0].does == .PickOpenApp { of: .Zone, app: "Safari" }
+            // A page for an app and a step of a macro need a bundle id.
+            assert labels(s.entries(.AddApp, "unsigned")).is_empty() && labels(s.entries(.AddApp, "winamp")).is_empty()
+            assert s.entries(.AddApp, "org.nullsoft.Winamp")[0].does == .AddApp { name: "Winamp", bundle_id: "org.nullsoft.Winamp" }
+            assert s.entries(.StepApp(2), "notes")[0].does == .StepAppPick { at: 2, bundle_id: "com.apple.Notes" }
+        }
+    }
+}
+
+test "an app is chosen by typing its name, and the file has it as before" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s, TALL)
+            send(mut s, .ActionKind { of: .Zone, kind: 0 })
+            s.errands.clear()
+            d.draw(s)
+            d.does(mut s, .Focus { id: chooser("app") })
+            d.key(mut s, .Enter)
+            // Opening it looks for the apps anew, and what is found later comes in.
+            assert s.errands.any({ e => e is .FindApps }) && d.w.focused() == list_keys()
+            s.take_apps(some_apps())
+            d.draw(s)
+            for c in ["n", "o", "t"] { d.does(mut s, .Commit { text: c.clone() }) }
+            assert s.list is .Some(o) && o.typed == "not" && marked_label(s) == "Notes"
+            d.key(mut s, .Enter)
+            assert s.list is .None && action_now(s) == .Some(.OpenApp("Notes")) && s.message == ""
+            send(mut s, .Menu { of: .OpenApp(.Zone) })
+            assert marked_label(s) == "Notes"
+            send(mut s, .Filter("Winamp"))
+            assert marked_label(s) == "Use “Winamp”"
+            send(mut s, .TakeMarked)
+            assert action_now(s) == .Some(.OpenApp("Winamp")) && !not_here(s, "Winamp").is_empty()
+            // New apps come in while the list is open: the marked one stays marked.
+            send(mut s, .Menu { of: .OpenApp(.Zone) })
+            send(mut s, .Filter("t"))
+            send(mut s, .MarkBy(1))
+            let marked = marked_label(s)
+            let more = some_apps()
+            more.push(AppFile { name: "Tabs", bundle_id: "org.tabs", path: "/a/Tabs.app" })
+            s.take_apps(more)
+            assert marked_label(s) == marked
+            // So does what is typed itself, also when an app comes in that looks like it.
+            s.take_apps([])
+            send(mut s, .Filter("tab"))
+            assert marked_label(s) == "Use “tab”"
+            s.take_apps([AppFile { name: "Tabs", bundle_id: "org.tabs", path: "/a/Tabs.app" }])
+            assert marked_label(s) == "Use “tab”"
+            // An open field is no longer than anybody needs.
+            send(mut s, .Filter(std.text.repeat("é", 5000)))
+            assert s.list is .Some(o) && o.typed.len() == 200
+        }
+    }
+}

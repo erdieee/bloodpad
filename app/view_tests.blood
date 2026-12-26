@@ -1,0 +1,247 @@
+/// The windows, driven through pkg/ui's own input path, without showing any.
+namespace bloodpad.app
+
+fn a_state(root: str) -> Option<State> needs { std.sys.Clock, std.sys.Fs } {
+    let opened = try bloodpad.config.Folder.open(root)
+    if move opened is .Ok(f) { .Some(State.open(move f)) } else { .None }
+}
+
+priv fn size_of(window: Win) -> (f32, f32) {
+    match window {
+        .Settings => (SETTINGS_W, SETTINGS_H),
+        .Viewer => (480.0, 560.0),
+        .Welcome => (WELCOME_W, WELCOME_H),
+        .Overlay => (OVERLAY_W, OVERLAY_H),
+    }
+}
+
+test "every window fits, can be hit, and can be read, dark and light" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let found = ""
+        for scene in SCENES {
+            for dark in [true, false] {
+                // The overlay is always dark.
+                if !dark && scene.window is .Overlay { continue }
+                let .Some(s) = a_state(dir.path()) else {
+                    assert false
+                    return
+                }
+                s.pose(scene.name)
+                s.dark = dark
+                // The most text there can be.
+                if scene.window is .Welcome {
+                    s.can_listen = false
+                    s.can_control = false
+                }
+                // About as wide as real letters of 13 points.
+                let text = if scene.window is .Welcome { ui.OutlineText { advance: 6.3 } } else { ui.OutlineText {} }
+                let (usual_width, usual) = size_of(scene.window)
+                let width = if scene.window is .Settings { s.settings_width } else { usual_width }
+                let height = if scene.window is .Settings { s.settings_h } else { usual }
+                let w = ui.Scene.open<Msg>(4096, width, height)
+                let sh = ui.FakeShell {}
+                let window = scene.window
+                let _ = w.step_with(s, mut sh, text, { s, mut v => draw(window, s, mut v) })
+                let findings = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+                let theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                ui.lint_contrast(w, ui.ContrastConfig { theme }, mut findings)
+                for f in findings {
+                    // The pretend letters are wider than real ones, so what depends on their width is left to the eye.
+                    if f.rule is .PillPadAsymmetry | .ContentOverflow { continue }
+                    // Only the open list may ask for the size of the window; another size closes it. The finding is about the whole window and
+                    // doesn't tell which view asked, so the same page is looked at again without the list.
+                    if f.rule is .ViewportRead && s.list is .Some(_) {
+                        s.list = .None
+                        let bare = ui.Scene.open<Msg>(4096, width, height)
+                        let _ = bare.step_with(s, mut sh, text, { s, mut v => draw(window, s, mut v) })
+                        if ui.lint_viewport_read(bare) is .None { continue }
+                    }
+                    // The label of a switch is only for VoiceOver.
+                    if f.rule is .TextBelow6pt && f.measured == 1.0 && f.rect.w == 38.0 && f.rect.h == 22.0 { continue }
+                    found = "${found}${scene.name} dark=${dark}: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} ${f.measured} < ${f.limit}\n"
+                }
+            }
+        }
+        assert found == ""
+    }
+}
+
+fn on_msg(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    update(mut s, move msg, mut cmds)
+    cmds
+}
+
+test "text can be read under the pointer too, dark and light" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let found = ""
+        let seen: u64 = 0
+        for name in ["zones-more", "zones-taps", "shapes", "learn", "apps", "macros-more", "general", "advanced", "ready", "places", "zone-list"] {
+            for dark in [true, false] {
+                let .Some(s) = a_state(dir.path()) else {
+                    assert false
+                    return
+                }
+                s.settings_open = true
+                s.pose(name)
+                s.dark = dark
+                let w = ui.Scene.open<Msg>(1024, s.settings_width, s.settings_h)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+                let theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                // Asks for more contrast than there is, to be told where all the text is.
+                let all: Vec<ui.LayoutFinding> = []
+                ui.lint_contrast(w, ui.ContrastConfig { theme, min_text: 30.0 }, mut all)
+                for a in all {
+                    w.input_with(mut s, .Move { x: a.rect.x + a.rect.w / 2.0, y: a.rect.y + a.rect.h / 2.0 }, draw_settings, on_msg)
+                    // Long enough for any change of colour to be over.
+                    for _ in 0..2u64 { let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings) }
+                    let bad: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(w, ui.ContrastConfig { theme }, mut bad)
+                    for f in bad { if f.rect == a.rect { found = "${found}$name dark=$dark: ${f.detail} at ${f.rect.x},${f.rect.y} ${f.measured} < ${f.limit}\n" } }
+                    seen += 1
+                }
+            }
+        }
+        assert found == "" && seen > 300
+    }
+}
+
+test "clicks and typing in the settings window change the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(s) = a_state(dir.path()) else {
+            assert false
+            return
+        }
+        let w = ui.Scene.open<Msg>(4096, SETTINGS_W, SETTINGS_H)
+        let sh = ui.FakeShell {}
+        let root = ui.key("root")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+        w.input_with(mut s, .Activate { id: root.child("side").child("General").child("action") }, draw_settings, on_msg)
+        assert s.page == .General
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+        let before = s.settings.haptics
+        let switch = content().child("feel").child("haptics").child("choice").child("Strong")
+        w.input_with(mut s, .Activate { id: switch }, draw_settings, on_msg)
+        assert s.settings.haptics != before && s.undo_name() is .Some(_)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+        w.input_with(mut s, .Activate { id: root.child("main").child("foot").child("undo") }, draw_settings, on_msg)
+        assert s.settings.haptics == before
+    }
+}
+
+test "the welcome window offers to reopen only while a permission is missing, and only in the installed app" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = ui.key("root")
+        let again = root.child("permissions").child("again")
+        let button = again.child("restart").child("reopen")
+        for (listen, control, installed) in [
+            (true, true, true), (true, true, false), (false, true, true), (true, false, true), (false, false, true), (false, true, false), (true, false, false), (false, false, false),
+        ] {
+            let .Some(s) = a_state(dir.path()) else {
+                assert false
+                return
+            }
+            s.can_listen = listen
+            s.can_control = control
+            s.can_reopen = installed
+            let w = ui.Scene.open<Msg>(1024, WELCOME_W, WELCOME_H)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 6.3 }, draw_welcome)
+            let missing = !listen || !control
+            assert w.rect_of(again) is .Some(_) == missing
+            assert w.rect_of(button) is .Some(_) == (missing && installed)
+            // Everything has room, down to the last button.
+            assert w.rect_of(root.child("end")) is .Some(r) && r.y + r.h <= WELCOME_H - 20.0
+            if missing && installed {
+                w.input_with(mut s, .Activate { id: button }, draw_welcome, on_msg)
+                assert s.reopens && s.ends_at != 0
+            }
+        }
+    }
+}
+
+test "of two wanted windows the viewer opens second, and a place is chosen again after closing" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(s) = a_state(dir.path()) else {
+            assert false
+            return
+        }
+        s.settings_open = true
+        s.viewer_open = true
+        let r = ui.app.Runner.open_headless<Win, Msg>()
+        defer r.close()
+        place_windows(mut s, mut r)
+        assert s.settings_place.is_set && !s.viewer_place.is_set
+        let _ = r.next(mut s, shell, draw, { mut _s, move _msg, mut _cmds => {} })
+        assert r.is_open(.Settings) && !r.is_open(.Viewer)
+        place_windows(mut s, mut r)
+        r.wake_now()
+        let _ = r.next(mut s, shell, draw, { mut _s, move _msg, mut _cmds => {} })
+        assert s.viewer_place.is_set && r.is_open(.Settings) && r.is_open(.Viewer)
+        s.viewer_open = false
+        place_windows(mut s, mut r)
+        assert !s.viewer_place.is_set && s.settings_place.is_set
+        s.settings_open = false
+        s.viewer_open = true
+        place_windows(mut s, mut r)
+        assert s.viewer_place.is_set && !s.settings_place.is_set
+    }
+}
+
+/// A pad of its own, 360 wide, with a text below it and what was clicked last.
+priv struct Pad { zones: Vec<bloodpad.core.Zone>, dark: bool, picked: Option<u64> = .None }
+
+priv fn draw_pad(p: Pad, mut v: ui.View<Msg>) {
+    let l = Look.of(p.dark)
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        pad(mut v, l, "pad", p.zones.view_of(), .None, 360.0, [], [], .Some(pick_zone))
+        v.text("below", "On the window", v.style(ink(11.0, ui.FACE_MEDIUM, l.text)))
+    }
+}
+
+priv fn on_pad(mut p: Pad, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .PickZone(i) { p.picked = .Some(i) }
+    cmds
+}
+
+test "a click chooses the slider on both sides of a button that lies on it, and the button itself" {
+    let p = Pad { dark: true, zones: [at_place(.Button, 0.4, 0.0, 0.2, 0.2), at_place(.Slider, 0.0, 0.0, 1.0, 0.2), at_place(.Draw, 0.2, 0.3, 0.6, 0.6)] }
+    let w = ui.Scene.open<Msg>(256, 360.0, 260.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_pad)
+    for (x, y, want) in [(0.05f64, 0.1f64, 1u64), (0.35, 0.1, 1), (0.5, 0.1, 0), (0.65, 0.1, 1), (0.95, 0.1, 1), (0.5, 0.6, 2)] {
+        p.picked = .None
+        let at = (x.to_f32() * 360.0, y.to_f32() * pad_height(360.0))
+        w.input_with(mut p, .Move { x: at.0, y: at.1 }, draw_pad, on_pad)
+        w.input_with(mut p, .Down { x: at.0, y: at.1 }, draw_pad, on_pad)
+        w.input_with(mut p, .Up { x: at.0, y: at.1 }, draw_pad, on_pad)
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_pad)
+        assert p.picked == .Some(want)
+    }
+}
+
+test "a zone that isn't chosen shows its colour behind its name" {
+    for dark in [true, false] {
+        let p = Pad { dark, zones: [at_place(.Button, 0.0, 0.0, 0.5, 0.3), at_place(.Draw, 0.1, 0.4, 0.8, 0.5)] }
+        let w = ui.Scene.open<Msg>(256, 360.0, 260.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_pad)
+        // Asks for more contrast than there is, to be told how much each name has.
+        let findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(w, ui.ContrastConfig { theme: if dark { .Dark } else { .Light }, min_text: 30.0 }, mut findings)
+        let on_pad = [f.measured for f in findings if f.rect.y < pad_height(360.0)]
+        let on_window = [f.measured for f in findings if f.rect.y >= pad_height(360.0)]
+        assert on_pad.len() == 2 && on_window.len() == 1
+        for x in on_pad { assert x < on_window[0] - 1.0 }
+    }
+}

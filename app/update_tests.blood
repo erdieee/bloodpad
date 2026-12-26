@@ -1,0 +1,589 @@
+/// Every change that the settings window can make, on files in a temporary folder.
+namespace bloodpad.app
+
+priv fn send(mut s: State, move m: Msg) needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+priv fn type_in(mut s: State, field: Field, text: str) needs { std.sys.Fs } {
+    send(mut s, .Typed { field: field.clone(), text: text.clone() })
+    send(mut s, .Enter)
+}
+
+/// What another program would find in the file now.
+priv fn on_disk(s: State) -> bloodpad.core.Layout needs { std.sys.Fs } {
+    let text = s.folder.read(bloodpad.config.LAYOUT_TOML) ?? ""
+    let read = try bloodpad.config.read_layout(text, bloodpad.config.LAYOUT_TOML)
+    if read is .Ok(r) { r.layout.clone() } else { bloodpad.core.Layout { version: 0, layers: [], apps: [], macros: [] } }
+}
+
+priv fn shapes_on_disk(s: State) -> u64 needs { std.sys.Fs } {
+    let read = s.folder.shapes()
+    read.shapes.len()
+}
+
+priv fn settings_on_disk(s: State) -> bloodpad.config.Settings needs { std.sys.Fs } {
+    let read = try bloodpad.config.read_settings(s.folder.read(bloodpad.config.SETTINGS_TOML) ?? "")
+    if read is .Ok(x) { x.clone() } else { bloodpad.config.Settings {} }
+}
+
+/// Runs `body` with the example layout in a folder of its own.
+priv fn with_state(body: (mut State) -> ()) needs { std.sys.Host } {
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return
+    }
+    let opened = try bloodpad.config.Folder.open(dir.path())
+    let .Ok(folder) = move opened else {
+        assert false
+        return std.r#test.TempDir.close_quiet(move dir)
+    }
+    let s = State.open(move folder)
+    body(mut s)
+    // Whatever happened, the windows and the file agree, and the file can be read.
+    assert s.layout == on_disk(s)
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+test "zones: add, change, name, delete, undo" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let start = s.layout_text.clone()
+            let zones = s.layout.layers[0].zones.len()
+            for kind in KINDS { send(mut s, .AddZone(kind)) }
+            assert s.layout.layers[0].zones.len() == zones + 3 && s.message.is_empty()
+            // The last one is chosen, and can become anything else.
+            assert s.this_zone() is .Some(z) && z.kind is .Draw
+            for kind in KINDS {
+                send(mut s, .SetKind(kind))
+                assert s.message == "" && s.this_zone() is .Some(z) && z.kind == kind
+            }
+            type_in(mut s, .ZoneName, "My zone")
+            assert on_disk(s).layers[0].zones.any({ z => z.name == "my_zone" })
+            send(mut s, .DeleteZone)
+            assert !on_disk(s).layers[0].zones.any({ z => z.name == "my_zone" })
+            while s.undo_name() is .Some(_) { send(mut s, .Undo) }
+            assert s.layout_text == start
+        }
+    }
+}
+
+test "sliders: every setting reaches the file" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .PickZone(0))
+            for c in CONTROLS { send(mut s, .SetControl(c)) }
+            assert on_disk(s).layers[0].zones[0].controls == .Some(.Keys) && s.message == ""
+            send(mut s, .SetControl(.Zoom))
+            type_in(mut s, .Step, "7,5 %")
+            type_in(mut s, .Sensitivity, "2")
+            send(mut s, .Nudge { field: .Sensitivity, by: 0.1 })
+            let before = s.layout.layers[0].zones[0].clone()
+            let (fine, reverse, ticks) = (before.fine, before.reverse, before.ticks)
+            for f in [Flip.Fine, .Reverse, .Ticks] { send(mut s, .Flip(f)) }
+            send(mut s, .SetFingers(2))
+            let z = on_disk(s).layers[0].zones[0].clone()
+            assert z.controls == .Some(.Zoom) && z.step == 0.075 && z.sensitivity == 2.1 && z.fingers == 2
+            assert z.fine == !fine && z.reverse == !reverse && z.ticks == !ticks
+        }
+    }
+}
+
+test "positions stay on the trackpad" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            for at in 0..SPOTS.len() {
+                send(mut s, .Place(at))
+                assert s.message == "" && on_disk(s).layers[0].zones[0].rect == SPOTS[at]
+            }
+            for side in 0..4u64 {
+                for text in ["150", "-20", "33.3 %", "0"] { type_in(mut s, .Rect(side), text) }
+                for _ in 0..12u64 { send(mut s, .Nudge { field: .Rect(side), by: 0.07 }) }
+                let r = on_disk(s).layers[0].zones[0].rect
+                assert r.x >= 0.0 && r.y >= 0.0 && r.w > 0.0 && r.h > 0.0 && r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001
+            }
+        }
+    }
+}
+
+test "what can't be saved stays in the field and says why" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let start = s.layout_text.clone()
+            type_in(mut s, .Step, "a lot")
+            assert s.draft is .Some(d) && d.text == "a lot" && d.problem.contains("number") && s.layout_text == start
+            // Another click drops it, and the reason stays on the screen.
+            send(mut s, .Go(.General))
+            assert s.draft is .None && s.message.contains("number") && s.page == .General
+            // Two zones can't have one name.
+            let taken = s.layout.layers[0].zones[1].name.clone()
+            type_in(mut s, .ZoneName, taken)
+            assert s.draft is .Some(_) && !s.message.is_empty() && s.layout_text == start
+            // The same name again is no change.
+            type_in(mut s, .ZoneName, pretty(s.layout.layers[0].zones[0].name))
+            assert s.draft is .None && s.message.is_empty() && s.undo_name() is .None
+        }
+    }
+}
+
+test "typing on in one field is one change, and a pause saves it" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let start = s.layout_text.clone()
+            for text in ["0.1", "0.15", "0.155"] {
+                send(mut s, .Typed { field: .Sensitivity, text: text.clone() })
+                // An old pause does nothing.
+                let old = s.typed - 1
+                send(mut s, .Pause(old))
+                assert s.draft is .Some(_)
+                let count = s.typed
+                send(mut s, .Pause(count))
+                assert s.draft is .None
+            }
+            assert on_disk(s).layers[0].zones[0].sensitivity == 0.155
+            send(mut s, .Undo)
+            assert s.layout_text == start && s.undo_name() is .None
+            // Closing the window saves, too.
+            send(mut s, .Typed { field: .Sensitivity, text: "3" })
+            send(mut s, .Closed(.Settings))
+            assert on_disk(s).layers[0].zones[0].sensitivity == 3.0
+        }
+    }
+}
+
+test "layers: add, hold keys, name, delete" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .AddLayer)
+            assert s.layout.layers.len() == 2 && s.layer == 1 && s.message.is_empty()
+            send(mut s, .HoldKey(.LeftShift))
+            assert on_disk(s).layers[1].hold.len() == 2
+            // The last key can't go.
+            for k in on_disk(s).layers[1].hold { send(mut s, .HoldKey(k)) }
+            assert on_disk(s).layers[1].hold.len() == 1 && !s.message.is_empty()
+            type_in(mut s, .LayerName, "Windows")
+            assert on_disk(s).layers[1].name == "windows"
+            send(mut s, .DeleteLayer)
+            assert on_disk(s).layers.len() == 1 && s.layer == 0
+        }
+    }
+}
+
+test "actions: every kind can be chosen and changed, for a button and for a shape" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .PickZone(s.layout.layers[0].zones.find_index({ z => z.kind is .Button }) ?? 0))
+            for of in [Target.Zone, .Shape(s.layout.layers[0].shapes[0].shape.clone())] {
+                for kind in 0..ACTION_NAMES.len() {
+                    send(mut s, .ActionKind { of: of.clone(), kind })
+                    assert s.message == ""
+                    assert s.action_of(of) is .Some(a) && action_kind(a) == .Some(kind)
+                    send(mut s, .ActionPick { of: of.clone(), at: 0 })
+                    assert s.message == ""
+                }
+            }
+            send(mut s, .ActionKind { of: .Zone, kind: 3 })
+            type_in(mut s, .ActionText(.Zone), "cmd+shift+4")
+            assert s.action_of(.Zone) == .Some(.Keys("cmd+shift+4"))
+            type_in(mut s, .ActionText(.Zone), "cmd+nonsense")
+            assert s.draft is .Some(_) && s.action_of(.Zone) == .Some(.Keys("cmd+shift+4"))
+            send(mut s, .SetPress(.Firm))
+            assert s.this_zone() is .Some(z) && z.press is .Firm
+        }
+    }
+}
+
+test "every window place has a name of its own" {
+    let labels = [p.label.clone() for p in bloodpad.core.WINDOW_PLACES]
+    for i in 0..labels.len() { assert place_at(bloodpad.core.WINDOW_PLACES[i].name) == .Some(i) && place_name(bloodpad.core.WINDOW_PLACES[i].name) == labels[i] }
+}
+
+test "shapes: use, remove, forget" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let free = s.free_shapes()
+            send(mut s, .AddShape(0))
+            assert s.action_of(.Shape(free[0].clone())) is .Some(_) && !s.free_shapes().contains(free[0])
+            send(mut s, .DeleteShape(free[0].clone()))
+            assert s.action_of(.Shape(free[0].clone())) is .None && s.message.is_empty()
+        }
+    }
+}
+
+/// Points of a wide S, a bit different for each `n`.
+priv fn wave(n: u64) -> Vec<bloodpad.core.Point> {
+    [bloodpad.core.Point { x: 0.2 + i.to_f64() * 0.01, y: 0.5 + (i.to_f64() * 0.157).sin() * (0.2 + n.to_f64() * 0.005) } for i in 0..60u64]
+}
+
+/// A finished stroke, as the engine shows it.
+priv fn draw_stroke(mut s: State, points: Vec<bloodpad.core.Point>, seen: bloodpad.session.Seen) needs { std.sys.Fs } {
+    let before = s.live.shapes
+    s.live.stroke = points.clone()
+    s.live.seen = .Some(seen.clone())
+    s.live.shapes += 1
+    s.watch(before)
+}
+
+test "learning a shape: three samples, a name, a warning when it is too close" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .Learn)
+            draw_stroke(mut s, wave(0), .TooShort)
+            assert s.lesson is .Some(l) && l.samples.is_empty() && !l.problem.is_empty()
+            for n in 0..5u64 { draw_stroke(mut s, wave(n), .NoMatch { nearest: "", score: 0.1 }) }
+            assert s.lesson is .Some(l) && l.samples.len() == 3 && l.problem.is_empty()
+            type_in(mut s, .ShapeName, "Circle")
+            send(mut s, .SaveShape)
+            assert s.lesson is .Some(l) && l.problem.contains("already")
+            type_in(mut s, .ShapeName, "Big wave")
+            send(mut s, .SaveShape)
+            assert s.lesson is .None && s.learned.len() == 1 && s.learned[0].name == "big_wave"
+            assert shapes_on_disk(s) == 1 && s.action_of(.Shape("big_wave")) is .Some(_)
+            // The same drawing under another name is too close, until the user wants it.
+            send(mut s, .Learn)
+            for n in 0..3u64 { draw_stroke(mut s, wave(n), .NoMatch { nearest: "", score: 0.1 }) }
+            send(mut s, .SaveShape)
+            assert s.lesson is .Some(l) && l.warned && l.problem.contains("Big wave")
+            send(mut s, .SaveShape)
+            assert s.lesson is .None && s.learned.len() == 2
+            // One that is in use can't be deleted.
+            send(mut s, .ForgetShape("big_wave"))
+            assert s.learned.len() == 2 && s.message.contains("still used")
+            send(mut s, .DeleteShape("big_wave"))
+            send(mut s, .ForgetShape("big_wave"))
+            assert s.learned.len() == 1
+            send(mut s, .Undo)
+            assert s.learned.len() == 2 && shapes_on_disk(s) == 2
+        }
+    }
+}
+
+test "apps: add an open one, change zones in it, delete it" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let apps = s.layout.apps.len()
+            for _ in 0..2u64 { send(mut s, .AddApp { name: "Preview", bundle_id: "com.apple.Preview" }) }
+            assert s.layout.apps.len() == apps + 1 && s.this_app() is .Some(a) && a.bundle_id == "com.apple.Preview"
+            let zones = s.layout.layers[0].zones.clone()
+            for z in zones {
+                for mode in [1u64, 2, 0, 2, 1, 0] {
+                    if z.kind is .Draw && mode == 1 { continue }
+                    send(mut s, .AppMode { zone: z.name.clone(), mode })
+                    assert s.message == "" && s.app_mode(z.name) == mode
+                }
+            }
+            send(mut s, .AppMode { zone: "volume", mode: 1 })
+            send(mut s, .AppControl { zone: "volume", control: .Zoom })
+            assert on_disk(s).layers_for("com.apple.Preview")[0].zones.any({ z => z.name == "volume" && z.controls == .Some(.Zoom) })
+            send(mut s, .AppMode { zone: "next", mode: 1 })
+            send(mut s, .ActionKind { of: .AppZone("next"), kind: 3 })
+            type_in(mut s, .ActionText(.AppZone("next")), "cmd+t")
+            assert s.app_zone("next").action == .Some(.Keys("cmd+t"))
+            type_in(mut s, .AppName, "PDFs")
+            assert s.this_app() is .Some(a) && a.name == "PDFs"
+            send(mut s, .DeleteApp)
+            assert s.layout.apps.len() == apps
+        }
+    }
+}
+
+test "macros: steps, waits, conditions, order, limits" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .AddMacro)
+            for kind in 0..3u64 { send(mut s, .AddStep(kind)) }
+            assert s.this_macro() is .Some(m) && m.steps.len() == 4
+            type_in(mut s, .Wait(2), "250 ms")
+            send(mut s, .StepAppPick { at: 3, bundle_id: "com.apple.Safari" })
+            send(mut s, .Nudge { field: .MacroSeconds, by: 1.0 })
+            send(mut s, .RaiseStep(3))
+            send(mut s, .LowerStep(2))
+            send(mut s, .LowerStep(3))
+            send(mut s, .RaiseStep(3))
+            send(mut s, .ActionKind { of: .Step(2), kind: 5 })
+            type_in(mut s, .MacroName, "My macro")
+            let m = on_disk(s).macros[s.r#macro].clone()
+            assert m.name == "my_macro" && m.timeout_ms == 6000 && m.steps[3] == .Wait(250)
+            assert m.steps[2] == .IfApp { app: "com.apple.Safari", action: .Media(.PlayPause) }
+            for _ in 0..5u64 { send(mut s, .DeleteStep(0)) }
+            assert s.this_macro() is .Some(m) && m.steps.len() == 1 && s.message.contains("at least one")
+            send(mut s, .DeleteMacro)
+            assert !on_disk(s).macros.any({ m => m.name == "my_macro" })
+        }
+    }
+}
+
+test "general settings go to settings.toml, and stay in their limits" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let start = s.settings_text.clone()
+            for k in [Knob.IdleLimit, .HoldLimit, .PalmSize, .PalmWidth, .MapDelay, .DoubleTime, .LongTime] {
+                for up in [true, false] {
+                    for _ in 0..70u64 { send(mut s, .Turn { knob: k, up }) }
+                    assert s.message == ""
+                    let x = settings_on_disk(s)
+                    assert x == s.settings && x.idle_limit_s <= 10 && x.idle_limit_s >= 1 && x.hold_limit_s <= 60
+                }
+            }
+            send(mut s, .SetHaptics(.Off))
+            for f in [Flip.Scripts, .Overlay, .Map, .Blocks] { send(mut s, .Flip(f)) }
+            assert settings_on_disk(s).scripts && settings_on_disk(s).haptics is .Off
+            let p = settings_on_disk(s)
+            assert !p.overlay && !p.map && p.blocks_input && p.map_ms == bloodpad.config.LEAST_MAP_MS
+            // Each of them can be undone.
+            for f in [Flip.Overlay, .Map, .Blocks, .Scripts] {
+                let before = s.settings.clone()
+                send(mut s, .Flip(f))
+                assert settings_on_disk(s) != before
+                s.errands = []
+                send(mut s, .Undo)
+                // The engine and the actions get to know at once, without the file watcher.
+                assert settings_on_disk(s) == before && s.settings == before && s.errands.contains(.Apply)
+            }
+            // The first-run screen comes once.
+            assert !s.welcomed && is_first_run(s.folder.path)
+            send(mut s, .Welcomed)
+            assert s.welcomed && !is_first_run(s.folder.path)
+            for _ in 0..200u64 { send(mut s, .Undo) }
+            // Only the last 50 changes can be undone.
+            assert s.undo_name() is .None && s.settings_text != start
+        }
+    }
+}
+
+test "scripts that were switched off never come back with an older event" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .Flip(.Scripts))
+            let old = s.settings.clone()
+            assert old.scripts
+            send(mut s, .Flip(.Scripts))
+            send(mut s, .SetHaptics(.Off))
+            let new = s.settings.clone()
+            s.take(.Settings(old.clone()))
+            assert s.settings == new && !s.settings.scripts && settings_on_disk(s) == new
+            // The same when the file can't be read by now, empty or broken. The rest is as in the event.
+            let path = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
+            for text in ["", "scripts = = true"] {
+                std.sys.write_text(path, text) catch { _ => assert false }
+                s.take(.Settings(old.clone()))
+                assert !s.settings.scripts && s.settings.haptics == old.haptics
+            }
+            // Somebody else switches them off, and the next click here comes before the event.
+            std.sys.write_text(path, "scripts = true\n") catch { _ => assert false }
+            s.take(.Settings(old.clone()))
+            assert s.settings.scripts
+            std.sys.write_text(path, "scripts = false\n") catch { _ => assert false }
+            send(mut s, .SetHaptics(.Light))
+            assert !s.message.is_empty() && !s.settings.scripts && s.errands.contains(.Apply)
+            send(mut s, .SetHaptics(.Light))
+            assert s.message == "" && !settings_on_disk(s).scripts
+        }
+    }
+}
+
+test "undo never touches what somebody else changed in between" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .Nudge { field: .Sensitivity, by: 0.1 })
+            let mine = s.layout_text.clone()
+            let other = "$mine\n# from outside\n"
+            std.sys.write_text(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), other) catch { _ => assert false }
+            s.read_layout()
+            send(mut s, .Nudge { field: .Sensitivity, by: 0.1 })
+            assert s.layout_text != other
+            send(mut s, .Undo)
+            assert s.layout_text == other
+            // The change before that was made to another file than this one now is.
+            send(mut s, .Undo)
+            assert s.layout_text == other && !s.message.is_empty()
+        }
+    }
+}
+
+test "the same field of two zones is two changes" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let start = s.layout_text.clone()
+            for by in [0.1f64, 0.1] { send(mut s, .Nudge { field: .Sensitivity, by }) }
+            let first = s.layout_text.clone()
+            send(mut s, .PickZone(1))
+            for by in [0.1f64, 0.1] { send(mut s, .Nudge { field: .Sensitivity, by }) }
+            assert s.layout_text != first
+            send(mut s, .Undo)
+            assert s.layout_text == first
+            send(mut s, .Undo)
+            assert s.layout_text == start && s.undo_name() is .None
+        }
+    }
+}
+
+test "start at login can be turned off while macOS waits for an approval" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            for (login, wanted) in [(Login.Off, true), (.On, false), (.NeedsApproval, false)] {
+                s.login = login
+                s.errands = []
+                send(mut s, .Flip(.Login))
+                assert s.errands == [Errand.Login { on: wanted }]
+            }
+        }
+    }
+}
+
+test "Reopen ends the app as Quit does, and only Reopen starts it again" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            // The demo, and a program without a bundle.
+            send(mut s, .Reopen)
+            assert s.ends_at == 0 && !s.reopens
+            s.can_reopen = true
+            s.quit(false)
+            let end = s.ends_at
+            assert end != 0 && !s.reopens
+            s.ends_at = 0
+            // What is still being typed is saved, as in a normal end.
+            send(mut s, .Typed { field: .Sensitivity, text: "3" })
+            send(mut s, .Reopen)
+            assert s.ends_at == end && s.reopens && on_disk(s).layers[0].zones[0].sensitivity == 3.0
+            // The first-run screen comes again, to show what is allowed now.
+            assert !s.welcomed && is_first_run(s.folder.path)
+            // A log out right after it counts more.
+            s.quit(false)
+            assert s.ends_at == end && !s.reopens
+        }
+    }
+}
+
+test "a zone at the very edge can be made wider" {
+    let r = bloodpad.core.Rect { x: 0.996, y: 0.9995, w: 0.004, h: 0.0005 }
+    for side in 0..4u64 {
+        for to in [-1.0f64, 0.0, 0.0001, 0.01, 0.5, 1.0, 9.0] {
+            let one = r
+            set_side(mut one, side, to)
+            assert one.x >= 0.0 && one.y >= 0.0 && one.w >= 0.0 && one.h >= 0.0 && one.x + one.w <= 1.0 && one.y + one.h <= 1.0
+        }
+    }
+}
+
+test "an edit from outside is never overwritten" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let other = "${s.layout_text}\n# mine\n"
+            std.sys.write_text(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), other) catch { _ => assert false }
+            send(mut s, .Flip(.Fine))
+            assert !s.message.is_empty() && s.layout_text == other && (s.folder.read(bloodpad.config.LAYOUT_TOML) ?? "") == other
+            // Now the window shows the new file, and the same click works.
+            send(mut s, .Flip(.Fine))
+            assert s.message == "" && s.layout_text != other
+        }
+    }
+}
+
+test "nothing can be changed here while config.blood makes the layout" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .SetSource(.Blood))
+            let start = s.layout_text.clone()
+            for m in [Msg.AddLayer, .AddZone(.Slider), .DeleteZone, .AddMacro, .Flip(.Fine), .HoldKey(.Fn), .DeleteLayer] {
+                send(mut s, m.clone())
+                assert s.layout_text == start && s.message.contains("config.blood")
+            }
+            send(mut s, .SetSource(.Toml))
+            send(mut s, .Flip(.Fine))
+            assert s.layout_text != start
+        }
+    }
+}
+
+test "the example layout comes back, and undo brings back the old one" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let example = s.layout_text.clone()
+            send(mut s, .AddLayer)
+            let mine = s.layout_text.clone()
+            send(mut s, .ResetLayout)
+            assert s.layout_text == example && s.message.contains("copy") || s.message.contains("Your old one")
+            send(mut s, .Undo)
+            assert s.layout_text == mine
+        }
+    }
+}
+
+test "teaching the firm press: three light ones, three firm ones" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .Calibrate)
+            for p in [0.3f64, 0.35, 0.28, 0.9, 1.0, 0.95] {
+                s.live.touches = [bloodpad.session.Touch { at: bloodpad.core.Point { x: 0.5, y: 0.5 }, pressure: p, zone: .None, is_firm: false, is_palm: false }]
+                s.watch(s.live.shapes)
+                s.live.touches = []
+                s.watch(s.live.shapes)
+            }
+            assert s.presses is .None && s.message.starts_with("Saved")
+            let x = settings_on_disk(s)
+            assert x.firm_on > 0.35 && x.firm_on < 0.9 && x.firm_off < x.firm_on
+        }
+    }
+}
+
+test "popups: one switch, and a problem that nobody saw stays in the menu" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let failed = bloodpad.actions.Outcome { action: "open_app \"Winamp\"", how: .Failed, reason: "there is no app with this name" }
+            let fine = bloodpad.actions.Outcome { action: "media \"mute\"", how: .Ok, reason: "" }
+            assert s.settings.overlay && s.settings.cards && s.menu_facts().popups
+            s.take_outcome(failed, 1)
+            assert s.overlay.card is .Some(.Note(_)) && !s.menu_facts().problem.is_empty() && s.menu_facts().icon is .Error
+            s.take_outcome(fine, 2)
+            assert s.menu_facts().problem.is_empty()
+            s.overlay.card = .None
+            send(mut s, .Flip(.Overlay))
+            assert !settings_on_disk(s).overlay && settings_on_disk(s).cards && !s.menu_facts().popups
+            s.take_outcome(failed, 3)
+            s.take_outcome(fine, 4)
+            assert s.overlay.card is .None && s.menu_facts().problem.contains("Winamp") && s.menu_facts().icon is .Error
+            send(mut s, .Flip(.Overlay))
+            send(mut s, .Flip(.Cards))
+            assert settings_on_disk(s).overlay && !settings_on_disk(s).cards
+        }
+    }
+}
+
+test "the icon is in the Dock while a window is open or when it is wanted, and stays as it is during a hold" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            assert !s.in_dock(false) && !s.in_dock(true)
+            // The overlay is no window that somebody looks for.
+            s.overlay_open = true
+            assert !s.in_dock(false)
+            s.settings_open = true
+            assert s.in_dock(false) && s.in_dock(true)
+            s.settings_open = false
+            for x in [true, false] {
+                s.viewer_open = x
+                s.welcome_open = !x
+                assert s.in_dock(false)
+            }
+            s.live.layer = .Some(s.layout.layers[0].clone())
+            assert !s.in_dock(false) && s.in_dock(true)
+            s.welcome_open = false
+            assert !s.in_dock(false) && s.in_dock(true)
+            s.live.layer = .None
+            assert !s.in_dock(true)
+            send(mut s, .Flip(.Dock))
+            assert settings_on_disk(s).dock && s.in_dock(false)
+        }
+    }
+}
+
+test "New pad never takes the left Ctrl key by itself" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            for _ in 0..20u64 { send(mut s, .AddLayer) }
+            assert !s.message.is_empty() && !s.layout.layers.any({ x => x.hold.len() == 1 && x.hold[0] == .LeftCtrl })
+        }
+    }
+}

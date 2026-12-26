@@ -1,0 +1,82 @@
+/// Colours and text styles. The red of the logo is the only accent.
+namespace bloodpad.app
+
+@derive(Copy)
+pub struct Look {
+    theme: ui.tokens.Theme
+    /// The page: one panel, on which groups of settings lie.
+    bg: ui.Color
+    /// The window behind the page, with the sidebar on it.
+    side: ui.Color
+    surface: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    subtle: ui.Color
+    accent: ui.Color
+    /// The accent below cream text, and as text itself: a bit darker and lighter in dark mode, to be readable.
+    fill: ui.Color
+    alarm: ui.Color
+    /// Text on the accent.
+    cream: ui.Color
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn Look.of(dark: bool) -> Look {
+    if dark {
+        Look {
+            theme: .Dark, bg: rgb(0x171213), side: rgb(0x0b0809), surface: rgb(0x1c1617), line: rgb(0x2d2527), text: rgb(0xf4eeec),
+            muted: rgb(0xa99da0), subtle: rgb(0x7f7377), accent: rgb(0xe0213a), fill: rgb(0xd01e35), alarm: rgb(0xf25f72), cream: rgb(0xfff1e6),
+        }
+    } else {
+        Look {
+            theme: .Light, bg: rgb(0xfaf8f8), side: rgb(0xece7e7), surface: rgb(0xffffff), line: rgb(0xe6dfe0), text: rgb(0x1d1719),
+            muted: rgb(0x62575a), subtle: rgb(0x8a7f82), accent: rgb(0xcf1b33), fill: rgb(0xcf1b33), alarm: rgb(0xb8172d), cream: rgb(0xfff8f3),
+        }
+    }
+}
+
+/// `amount` of the text colour over `base`: for hover and pressed states.
+fn Look.lift(l: Look, base: ui.Color, amount: f32) -> ui.Color { ui.Color.over_srgb(base, l.text, amount) }
+
+/// What looks about like `lift`, but lets through what is below: light mixes otherwise than numbers do.
+fn Look.veil(l: Look, amount: f32) -> ui.Color { l.text.with_alpha(if l.theme is .Dark { amount * 0.24 } else { amount * 1.9 }) }
+
+priv fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font.sized(size, face), color: .Some(color) } }
+
+priv fn title<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { v.text(key, text, v.style(ink(15.0, ui.FACE_SEMIBOLD, l.text))) }
+
+priv fn heading<M>(mut v: ui.View<M>, l: Look, key: str, text: str) {
+    v.row(key, ui.Box { pad: ui.Insets { left: 2.0, top: 6.0 } }) { mut v => v.text("words", text, v.style(ink(13.0, ui.FACE_SEMIBOLD, l.muted))) }
+}
+
+/// Text that breaks into lines.
+priv fn body<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { v.text_box(key, text, .Fill, .Hug, v.style(ink(13.0, ui.FACE_REGULAR, l.text))) }
+
+priv fn quiet<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { v.text_box(key, text, .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, l.muted))) }
+
+/// One short line that takes only the room it needs.
+priv fn tag<M>(mut v: ui.View<M>, l: Look, key: str, text: str) { v.text(key, text, v.style(ink(12.0, ui.FACE_REGULAR, l.muted))) }
+
+/// Something went wrong here.
+priv fn alarm<M>(mut v: ui.View<M>, l: Look, key: str, text: str) {
+    if text.is_empty() { return }
+    let st = v.style(ui.Style { bg: .Some(l.lift(l.surface, 0.06)), radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
+    v.row(key, ui.Box { style: st, gap: 8.0 }) { mut v =>
+        glyph(mut v, "sign", .Problems, 15.0, l.alarm)
+        v.text_box("text", text, .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, l.text)))
+    }
+}
+
+/// The mark: a drop, open at the left, with a dot in the gap. The numbers are those of `assets/logo/icon.svg`.
+priv fn paint_logo(mut c: ui.canvas.Ctx, size: f32, line: ui.Color, dot: ui.Color) {
+    let k = size / 824.0
+    let at: [(f32, f32); 5] = [(512.0, 236.0), (679.0, 503.0), (512.0, 605.6), (345.0, 503.0), (388.0, 434.0)]
+    let pt = [ui.canvas.Pt.new((x - 100.0) * k, (y - 100.0) * k) for (x, y) in at]
+    let st = ui.canvas.StrokeStyle { width: 72.0 * k, ink: line, caps: ui.CAP_ROUND }
+    c.line(pt[0], pt[1], st)
+    c.arc(pt[2], 196.0 * k, -0.5508, 3.6924, st)
+    c.line(pt[3], pt[4], st)
+    c.line(pt[4], pt[4], ui.canvas.StrokeStyle { width: 148.0 * k, ink: dot, caps: ui.CAP_ROUND })
+}

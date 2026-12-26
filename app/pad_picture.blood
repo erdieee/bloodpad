@@ -1,0 +1,220 @@
+/// A small trackpad with the zones of a layer, and what touches it.
+namespace bloodpad.app
+
+/// Height of a trackpad for its width: 124.8 × 76.8 mm.
+priv const PAD_SHAPE: f64 = 0.6154
+
+pub fn pad_height(width: f32) -> f32 { width * PAD_SHAPE.to_f32() }
+
+/// Keeps the zones out of the round corners.
+priv const EDGE: f32 = 4.0
+
+/// The order to draw zones in: buttons lie over sliders and drawing areas, because there a tap is for the button.
+priv fn drawn_order(zones: [bloodpad.core.Zone]) -> Vec<u64> {
+    let out = [i for i in 0..zones.len() if !(zones[i].kind is .Button)]
+    for i in 0..zones.len() { if zones[i].kind is .Button { out.push(i) } }
+    out
+}
+
+/// The largest rectangle of zone `at` that no button covers: its name or sign goes there. All of it for a button, or if nothing is left.
+/// The order of the buttons doesn't matter; of two equal ones it is the upper, then the left one.
+priv fn clear_part(zones: [bloodpad.core.Zone], at: u64) -> bloodpad.core.Rect {
+    let whole = zones[at].rect
+    if zones[at].kind is .Button { return whole }
+    let covers = [z.rect for z in zones if z.kind is .Button && overlaps(whole, z.rect)]
+    if covers.is_empty() { return whole }
+    covers.sort_by { a, b => in_order(a.x, b.x) }
+    // Such a rectangle begins at the zone's upper edge or below a button, and ends above a button or at the zone's lower edge.
+    let tops = [c.y + c.h for c in covers]
+    tops.push(whole.y)
+    tops.sort_by { a, b => in_order(a, b) }
+    let ends = [c.y for c in covers]
+    ends.push(whole.y + whole.h)
+    ends.sort_by { a, b => in_order(a, b) }
+    let best = bloodpad.core.Rect { w: 0.0, ..whole }
+    for top in tops {
+        for end in ends {
+            let band = bloodpad.core.Rect { y: top, h: end - top, ..whole }
+            if top < whole.y || end > whole.y + whole.h || band.h <= 0.001 { continue }
+            // The gaps between the buttons in this band, from left to right.
+            let x = whole.x
+            for c in covers {
+                if !overlaps(band, c) { continue }
+                best = larger(best, bloodpad.core.Rect { x, w: c.x - x, ..band })
+                x = std.num.max(x, c.x + c.w)
+            }
+            best = larger(best, bloodpad.core.Rect { x, w: whole.x + whole.w - x, ..band })
+        }
+    }
+    if best.w > 0.0 { best } else { whole }
+}
+
+priv fn in_order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// `b` only if it is really larger, so that rounding decides nothing.
+priv fn larger(a: bloodpad.core.Rect, b: bloodpad.core.Rect) -> bloodpad.core.Rect { if b.w > 0.001 && b.w * b.h > a.w * a.h + 0.000001 { b } else { a } }
+
+/// All of zone `at` that no button covers, in rectangles that don't overlap. The first one is `clear_part`.
+priv fn free_parts(zones: [bloodpad.core.Zone], at: u64) -> Vec<bloodpad.core.Rect> {
+    let main = clear_part(zones, at)
+    let out: Vec<bloodpad.core.Rect> = [main]
+    if zones[at].kind is .Button { return out }
+    let left = without([zones[at].rect], main)
+    for z in zones { if z.kind is .Button { left = without(left, z.rect) } }
+    out.append_copy(left)
+    out
+}
+
+/// What is left of `parts` when `hole` is taken away: up to four pieces of each, above, below, left and right of it.
+priv fn without(parts: Vec<bloodpad.core.Rect>, hole: bloodpad.core.Rect) -> Vec<bloodpad.core.Rect> {
+    let out: Vec<bloodpad.core.Rect> = []
+    for p in parts {
+        if !overlaps(p, hole) {
+            out.push(p)
+            continue
+        }
+        let (top, end) = (std.num.max(p.y, hole.y), std.num.min(p.y + p.h, hole.y + hole.h))
+        for q in [
+            bloodpad.core.Rect { h: top - p.y, ..p }, bloodpad.core.Rect { y: end, h: p.y + p.h - end, ..p },
+            bloodpad.core.Rect { y: top, h: end - top, w: hole.x - p.x, ..p },
+            bloodpad.core.Rect { x: hole.x + hole.w, y: top, w: p.x + p.w - hole.x - hole.w, h: end - top },
+        ] { if q.w > 0.001 && q.h > 0.001 { out.push(q) } }
+    }
+    out
+}
+
+/// How far `part` is from the edges of `whole`, which is drawn `w` by `h` points large.
+priv fn margins(part: bloodpad.core.Rect, whole: bloodpad.core.Rect, w: f32, h: f32) -> ui.Insets {
+    let (across, down) = ((part.w / whole.w).to_f32() * w, (part.h / whole.h).to_f32() * h)
+    let (before, above) = (((part.x - whole.x) / whole.w).to_f32() * w, ((part.y - whole.y) / whole.h).to_f32() * h)
+    ui.Insets { left: before, top: above, right: std.num.max(w - before - across, 0.0), bottom: std.num.max(h - above - down, 0.0) }
+}
+
+/// Smaller pieces of a zone than this can't be clicked: nobody could aim at them.
+priv const LEAST_PART: f32 = 8.0
+
+/// The zones as boxes with their names. With `pick`, a click on one chooses it.
+priv fn zone_boxes<M>(mut v: ui.View<M>, l: Look, zones: [bloodpad.core.Zone], chosen: Option<u64>, width: f32, height: f32, is_drawn_on: bool, pick: Option<fn(u64) -> M>) {
+    for i in drawn_order(zones) {
+        let r = zones[i].rect
+        let clear = clear_part(zones, i)
+        let is_on = chosen == .Some(i)
+        let (x, y) = (EDGE + r.x.to_f32() * (width - 2.0 * EDGE), EDGE + r.y.to_f32() * (height - 2.0 * EDGE))
+        let (w, h) = (std.num.max(r.w.to_f32() * (width - 2.0 * EDGE) - 3.0, 3.0), std.num.max(r.h.to_f32() * (height - 2.0 * EDGE) - 3.0, 3.0))
+        // The room for the name, and how far it is from the edges of the box.
+        let (across, down) = ((clear.w / r.w).to_f32() * w, (clear.h / r.h).to_f32() * h)
+        let inside = margins(clear, r, w, h)
+        let is_drawing = zones[i].kind is .Draw
+        // A stroke would cross the name.
+        // A slider has a sign to show instead of a name that hardly fits.
+        let least = if zones[i].controls is .Some(_) { 50.0 } else { 46.0 }
+        let name = if across > least && down > 16.0 && !(is_drawing && is_drawn_on) { label(zones[i].name) } else { "" }
+        let sign: Option<bloodpad.core.Control> = if name.is_empty() && across > 15.0 && down > 15.0 { zones[i].controls } else { .None }
+        // Long names in narrow zones get smaller letters.
+        let size = std.num.clamp(across / std.num.max(name.len().to_f32(), 1.0) * 1.55, 8.0, 11.0)
+        // A button hides the edges of what lies below it, so its colour doesn't let anything through.
+        let (plain, hover) = if zones[i].kind is .Button {
+            (l.lift(pad_color(l), 0.13), l.veil(0.06))
+        } else {
+            (l.veil(if is_drawing { 0.055 } else { 0.1 }), l.veil(0.06))
+        }
+        let fill = if is_on { l.fill } else { plain }
+        let st = v.style(ui.Style {
+            bg: .Some(fill), radius: 6.0, border_w: 1.0,
+            border: .Some(if is_on { l.fill } else { l.veil(0.08) }), color: .Some(if is_on { l.cream } else { l.text }),
+            font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Center),
+            pad: inside,
+        })
+        v.col_ix(i, ui.Box { h: .Fill }) { mut v =>
+            v.spacer("above", .Fill, .Fixed(y + 1.5))
+            v.row("across", ui.Box { h: .Fixed(h) }) { mut v =>
+                v.spacer("before", .Fixed(x + 1.5), .Fill)
+                if pick is .Some(f) {
+                    v.stack("both", ui.Box.fixed(w, h)) { mut v =>
+                        // Without a colour of its own, a click target would get the one of the window and hide the box. Its text starts at
+                        // the top edge, so that it needs a push to the middle.
+                        let target = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear()), hover_bg: .Some(if is_on { l.fill } else { hover }), radius: 6.0,
+                            color: .Some(if is_on { l.cream } else { l.text }), font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Center),
+                            pad: ui.Insets.xy(1.0, std.num.max((down - 14.0) / 2.0, 0.0)),
+                        })
+                        v.row("box", ui.Box { style: st, w: .Fixed(w), h: .Fixed(h) }) { mut v => v.decorative() }
+                        // A target for each part that no button covers. The first has the name; the others are more room for the same click.
+                        let parts = free_parts(zones, i)
+                        for k in 0..parts.len() {
+                            let room = margins(parts[k], r, w, h)
+                            if k > 0 && (w - room.left - room.right < LEAST_PART || h - room.top - room.bottom < LEAST_PART) { continue }
+                            v.row_ix(k, ui.Box { w: .Fixed(w), h: .Fixed(h), pad: room }) { mut v =>
+                                v.button_box("zone", if k == 0 { name } else { "" }, .Fill, .Fill, target, f(i))
+                                if k == 0 { v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, label(zones[i].name)) } else { v.decorative() }
+                            }
+                        }
+                        if sign is .Some(control) {
+                            v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: inside }) { mut v =>
+                                control_sign(mut v, l, control, is_on)
+                                v.decorative()
+                            }
+                        }
+                    }
+                } else {
+                    v.row("zone", ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+                        if sign is .Some(control) {
+                            control_sign(mut v, l, control, is_on)
+                            v.describe(0u8, label(zones[i].name))
+                        }
+                        if !name.is_empty() { v.text("name", name, v.style(ink(size, ui.FACE_MEDIUM, if is_on { l.cream } else { l.text }))) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Says in a narrow zone what it changes.
+priv fn control_sign<M>(mut v: ui.View<M>, l: Look, control: bloodpad.core.Control, is_on: bool) {
+    glyph(mut v, "sign", control_glyph(control), 14.0, if is_on { l.cream } else { l.text })
+}
+
+/// The most pieces of a stroke that are drawn; a canvas holds 256.
+priv const MOST_PIECES: u64 = 180
+
+priv fn paint_stroke(mut c: ui.canvas.Ctx, points: [bloodpad.core.Point], width: f32, height: f32, inset: f32, st: ui.canvas.StrokeStyle) {
+    if points.len() < 2 { return }
+    let step = points.len() / MOST_PIECES + 1
+    let (w, h) = (width - 2.0 * inset, height - 2.0 * inset)
+    let from = place_in(points[0], w, h, inset)
+    let i = step
+    while i < points.len() {
+        let to = place_in(points[i], w, h, inset)
+        c.line(from, to, st)
+        from = to
+        i += step
+    }
+    c.line(from, place_in(points[points.len() - 1], w, h, inset), st)
+}
+
+priv fn place_in(p: bloodpad.core.Point, w: f32, h: f32, inset: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(inset + p.x.to_f32() * w, inset + p.y.to_f32() * h) }
+
+priv fn pad_color(l: Look) -> ui.Color { l.lift(l.surface, 0.02) }
+
+/// The trackpad itself.
+priv fn pad<M>(mut v: ui.View<M>, l: Look, key: str, zones: [bloodpad.core.Zone], chosen: Option<u64>, width: f32, touches: [bloodpad.session.Touch], stroke: [bloodpad.core.Point], pick: Option<fn(u64) -> M>) {
+    let height = pad_height(width)
+    let st = v.style(ui.Style { bg: .Some(pad_color(l)), radius: 11.0, border_w: 1.0, border: .Some(l.line), clip_children: true })
+    v.stack(key, ui.Box { style: st, w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        zone_boxes(mut v, l, zones, chosen, width, height, stroke.len() > 1, pick)
+        if touches.len() > 0 || stroke.len() > 1 {
+            v.canvas_static("fingers", ui.Size { w: width, h: height }, { mut c =>
+                paint_stroke(mut c, stroke, width, height, 0.0, ui.canvas.StrokeStyle { width: 3.0, ink: l.accent, caps: ui.CAP_ROUND })
+                for t in touches {
+                    let size = std.num.clamp(5.0 + (t.pressure / bloodpad.core.FirmLevel {}.on).to_f32() * 19.0, 5.0, 24.0)
+                    let color = if t.is_palm { l.subtle } else { l.text }
+                    let at = ui.canvas.Pt.new(t.at.x.to_f32() * width, t.at.y.to_f32() * height)
+                    c.arc(at, size, 0.0, 6.2832, ui.canvas.StrokeStyle { width: if t.is_firm { 4.0 } else { 2.0 }, ink: color })
+                    c.line(at, at, ui.canvas.StrokeStyle { width: 6.0, ink: color, caps: ui.CAP_ROUND })
+                }
+            })
+            v.decorative()
+        }
+    }
+}

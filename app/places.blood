@@ -1,0 +1,150 @@
+/// The places for windows: their small pictures, the list to choose from, and a place of one's own.
+namespace bloodpad.app
+
+pub const OWN_PLACE: str = "Own place"
+
+/// The picture of an action that moves a window: a small screen, with the place filled. `None` for any other action.
+pub fn place_glyph(a: Option<bloodpad.core.Action>) -> Option<Glyph> {
+    match a {
+        .Some(.Window(name)) => {
+            let p = bloodpad.core.WINDOW_PLACES[bloodpad.core.window_place_at(name)?]
+            .Some(glyph_of(p))
+        },
+        .Some(.WindowAt { x, y, width, height }) => .Some(.Area(bloodpad.core.Rect { x: x / 100.0, y: y / 100.0, w: width / 100.0, h: height / 100.0 })),
+        _ => .None,
+    }
+}
+
+priv fn glyph_of(p: bloodpad.core.WindowPlace) -> Glyph {
+    if p.area is .Some(r) { return .Area(r) }
+    match p.name {
+        "maximise_height" => .FullHeight,
+        "larger" => .Larger,
+        "smaller" => .Smaller,
+        "restore" => .Reset,
+        "centre" => .Area(bloodpad.core.Rect { x: 0.28, y: 0.25, w: 0.44, h: 0.5 }),
+        "move_left" => .ToLeft,
+        "move_right" => .ToRight,
+        "move_up" => .ToTop,
+        "move_down" => .ToBottom,
+        "next_display" => .NextScreen,
+        "previous_display" => .LastScreen,
+        "minimise" => .Firm,
+        "close" => .Close,
+        "next_tab" => .NextTab,
+        "previous_tab" => .LastTab,
+        "mission_control" => .AllWindows,
+        "app_expose" => .AppWindows,
+        "show_desktop" => .Dock,
+        _ => .Place,
+    }
+}
+
+/// The places whose name or group has every word of `typed`, in groups. First the one with own numbers.
+fn State.place_entries(s: State, of: Target, typed: str) -> Vec<Entry> {
+    let now = s.action_of(of)
+    let at: Option<u64> = if now is .Some(.Window(w)) { place_at(w) } else { .None }
+    let words = [w.clone() for w in std.text.lower(typed).split(" ") if !w.is_empty()]
+    let out: Vec<Entry> = []
+    let is_own = now is .Some(.WindowAt { .. })
+    if fits(std.text.lower(OWN_PLACE), words) { out.push(Entry { label: if is_own { OWN_PLACE } else { "$OWN_PLACE…" }, sign: .Some(.Place), is_on: is_own, does: .OwnPlace(of.clone()) }) }
+    let last: Option<bloodpad.core.PlaceGroup> = .None
+    for i in 0..bloodpad.core.WINDOW_PLACES.len() {
+        let p = bloodpad.core.WINDOW_PLACES[i]
+        if !fits(std.text.lower("${p.label} ${p.name.replace("_", " ")} ${p.group.label()}"), words) { continue }
+        if last != .Some(p.group) { out.push(Entry { label: p.group.label(), is_head: true, does: .CloseList }) }
+        last = .Some(p.group)
+        out.push(Entry { label: p.label.clone(), sign: .Some(glyph_of(p)), is_on: at == .Some(i), does: .ActionPick { of: of.clone(), at: i } })
+    }
+    out
+}
+
+/// With British or American spelling.
+priv fn fits(text: str, words: Vec<str>) -> bool {
+    let american = text.replace("centre", "center").replace("ximise", "ximize").replace("nimise", "nimize")
+    words.all({ w => text.contains(w) || american.contains(w) })
+}
+
+/// Left, top, width and height in percent.
+priv fn own_numbers(a: Option<bloodpad.core.Action>) -> Option<[f64; 4]> { if a is .Some(.WindowAt { x, y, width, height }) { .Some([x, y, width, height]) } else { .None } }
+
+priv fn own_action(n: [f64; 4]) -> bloodpad.core.Action { .WindowAt { x: n[0], y: n[1], width: n[2], height: n[3] } }
+
+/// Gives `of` a place with own numbers. They begin as the place that it has now.
+fn State.own_place(mut s: State, of: Target) needs { std.sys.Fs } {
+    let now = s.action_of(of)
+    if !(now is .Some(.Window(_))) { return }
+    let r = if place_glyph(now) is .Some(.Area(r)) { r } else { bloodpad.core.Rect { x: 0.1, y: 0.1, w: 0.8, h: 0.8 } }
+    let _ = s.put_action(of, own_action([whole(r.x * 100.0, 100.0), whole(r.y * 100.0, 100.0), whole(r.w * 100.0, 100.0), whole(r.h * 100.0, 100.0)]), .None)
+}
+
+/// Sets one of the four numbers, or says why that can't be.
+fn State.set_own(mut s: State, of: Target, side: u64, to: f64, field: Field) -> str needs { std.sys.Fs } {
+    let .Some(n) = own_numbers(s.action_of(of)) else { return "" }
+    n[std.num.min(side, 3)] = whole(to, 100.0)
+    let problem = own_problem(n, side)
+    if problem.is_empty() { let _ = s.put_action(of, own_action(n), .Some(field.clone())) }
+    problem
+}
+
+/// What `core` would refuse, in the words of the window. `side` is the number that was typed.
+priv fn own_problem(n: [f64; 4], side: u64) -> str {
+    if bloodpad.core.own_place_problems(n[0], n[1], n[2], n[3]).is_empty() { return "" }
+    let is_size = side >= 2
+    if !(n[side] >= (if is_size { 1.0 } else { 0.0 }) && n[side] <= 100.0) { return if is_size { "This goes from 1 to 100 %." } else { "This goes from 0 to 100 %." } }
+    let (start, size) = if side % 2 == 0 { ("Left", "width") } else { ("Top", "height") }
+    "$start and $size together can't be more than 100 %.${if is_size { "" } else { " Make the $size smaller first." }}"
+}
+
+/// One step with the arrow keys, always on the screen.
+fn State.nudge_own(mut s: State, of: Target, side: u64, by: f64, field: Field) needs { std.sys.Fs } {
+    let .Some(n) = own_numbers(s.action_of(of)) else { return }
+    let at = std.num.min(side, 3)
+    // Left belongs to the width, and top to the height.
+    let room = std.num.max(100.0 - n[(at + 2) % 4], 0.0)
+    let least = if at >= 2 { std.num.min(1.0, room) } else { 0.0 }
+    let _ = s.set_own(of, at, std.num.clamp(n[at] + by, least, room), field)
+}
+
+/// The place as it is, or as it will be with the number that is typed now.
+fn State.own_shown(s: State, of: Target) -> Option<Glyph> {
+    let now = s.action_of(of)
+    let n = own_numbers(now)?
+    if s.draft is .Some(d) && d.field is .Own { of: typed_of, side } && typed_of == of && side < 4 && typed_number(d.text) is .Some(to) {
+        n[side] = to
+        if own_problem(n, side).is_empty() { return place_glyph(.Some(own_action(n))) }
+    }
+    place_glyph(now)
+}
+
+/// Below an action with a place of its own: the place on a small screen, and its four numbers.
+priv fn own_editor(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: Target) {
+    let .Some(n) = own_numbers(s.action_of(of)) else { return }
+    let problem = if s.draft is .Some(d) && d.field is .Own { of: typed_of, .. } && typed_of == of { d.problem.clone() } else { "" }
+    v.col(key, ui.Box { gap: 6.0, pad: ui.Insets { left: 28.0, top: 4.0, right: 8.0, bottom: 10.0 } }) { mut v =>
+        v.row("place", ui.Box { gap: 14.0, align: .Center, justify: .End }) { mut v =>
+            if s.own_shown(of) is .Some(.Area(r)) {
+                v.canvas_static("screen", ui.Size { w: OWN_W, h: OWN_H }, { mut c => paint_screen(mut c, r, OWN_W, OWN_H, l.lift(l.surface, 0.3), l.accent) })
+                v.decorative()
+            }
+            v.col("numbers", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                for (name, first) in [("start", 0u64), ("size", 2u64)] {
+                    v.row(name, ui.Box { w: .Hug, gap: 6.0 }) { mut v => for side in first..first + 2 { own_field(mut v, s, l, of, side, n[side]) } }
+                }
+            }
+        }
+        if !problem.is_empty() { v.text_box("problem", problem, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(l.alarm) })) }
+    }
+}
+
+priv const OWN_W: f32 = 104.0
+priv const OWN_H: f32 = 66.0
+priv const OWN_NAMES: [str; 4] = ["Left", "Top", "Width", "Height"]
+
+priv fn own_field(mut v: ui.View<Msg>, s: State, l: Look, of: Target, side: u64, value: f64) {
+    let field: Field = .Own { of: of.clone(), side }
+    v.row(OWN_NAMES[side], ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("words", ui.Box { w: .Fixed(46.0), justify: .End }) { mut v => tag(mut v, l, "name", OWN_NAMES[side]) }
+        edit(mut v, s, l, "field", OWN_NAMES[side], field.clone(), "${number(value, 2)} %", 74.0, .Some(Steps { less: .Nudge { field: field.clone(), by: -1.0 }, more: .Nudge { field: field.clone(), by: 1.0 } }), false)
+    }
+}

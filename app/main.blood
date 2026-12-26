@@ -1,0 +1,204 @@
+/// Starts Bloodpad: files, engine and actions on their own tasks, the windows on the main thread.
+namespace bloodpad.app
+
+const USAGE: str = """
+    usage: Bloodpad
+           Bloodpad --demo [--welcome] [--settings] [--viewer] [--play | --idle] [--seconds N]
+           Bloodpad --pictures CONFIG_FOLDER TO_FOLDER
+           Bloodpad --remove-login-item
+    --demo uses a pretend trackpad and a folder of its own, and does nothing to this Mac. It ends after N seconds, at most 60.
+    --welcome, --settings and --viewer open that window at the start.
+    --play moves pretend fingers, and --idle keeps them away. Without either, they move unless --settings or --viewer is there.
+    --pictures draws every window into PNG files, without showing any.
+    --remove-login-item stops Bloodpad from starting at login, and does nothing else.
+    """
+
+@derive(Copy, Eq, std.Show)
+pub struct Demo { pub idle: bool = false, pub play: bool = false, pub welcome: bool = false, pub settings: bool = false, pub viewer: bool = false, pub seconds: u64 = 60 }
+
+@derive(Eq, std.Show)
+pub enum Start { App, Demo(Demo), Pictures { from: str, to: str }, RemoveLogin }
+
+/// Whether pretend fingers move. Next to a window that somebody wants to look at, they would only be in the way.
+fn Demo.is_playing(d: Demo) -> bool { d.play || !(d.idle || d.settings || d.viewer) }
+
+/// `None` when the arguments make no sense.
+pub fn parse_args(args: Vec<str>) -> Option<Start> {
+    if args.is_empty() { return .Some(.App) }
+    if args[0] == "--pictures" && args.len() == 3 { return .Some(.Pictures { from: args[1].clone(), to: args[2].clone() }) }
+    if args[0] == "--remove-login-item" && args.len() == 1 { return .Some(.RemoveLogin) }
+    if args[0] != "--demo" { return .None }
+    let d = Demo {}
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--idle" => d.idle = true,
+            "--play" => d.play = true,
+            "--welcome" => d.welcome = true,
+            "--settings" => d.settings = true,
+            "--viewer" => d.viewer = true,
+            "--seconds" if i + 1 < args.len() => {
+                i += 1
+                d.seconds = std.num.parse_u64(args[i]) ?? 0
+                if d.seconds < 1 || d.seconds > 60 { return .None }
+            },
+            _ => return .None,
+        }
+        i += 1
+    }
+    if d.idle && d.play { .None } else { .Some(.Demo(d)) }
+}
+
+/// 0 is a normal end, 1 a failed start, 2 bad arguments, 3 another copy is running.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(start) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    match start {
+        .Pictures { from, to } => provide { ui.WindowHost } { if draw_pictures(from, to) == 0 { 0 } else { 1 } },
+        .RemoveLogin => provide { Cocoa, std.mem.Arena } { remove_login() },
+        .Demo(d) => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } { run_demo(d) },
+        .App => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } { run_app() },
+    }
+}
+
+/// For the uninstall script. Starts nothing and opens no window.
+priv fn remove_login() -> u8 needs { Cocoa, std.mem.Arena, std.sys.Stdio } {
+    let before = login_state()
+    set_login_item(false)
+    let (line, ok) = removed_words(before, login_state())
+    if ok { let _ = try std.sys.Stdio.write_out("$line\n") } else { std.sys.Stdio.eprintln(line) }
+    if ok { 0 } else { 1 }
+}
+
+/// What to say, and whether nothing is left.
+pub fn removed_words(before: Login, after: Login) -> (str, bool) {
+    if after is .On | .NeedsApproval { return ("Bloodpad still starts at login. Remove it in System Settings, General, Login Items.", false) }
+    if before is .On | .NeedsApproval { ("Bloodpad no longer starts at login.", true) } else { ("Bloodpad was not set to start at login.", true) }
+}
+
+priv fn cannot_start(why: str) -> u8 needs { Cocoa, std.mem.Arena, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Bloodpad can't start: $why")
+    alert("Bloodpad can't start", why)
+    1
+}
+
+/// A lock that ends with the process, whichever way it ends. `None` when another copy has it.
+pub fn take_lock(folder: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let path = std.path.join(folder, "running.lock")
+    let opened = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.open(path, .Append)?
+    }
+    let .Ok(fd) = move opened else { return .None }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { return .Some(move fd) }
+    let _ = try std.sys.Fs.close(move fd)
+    .None
+}
+
+/// How the app ended: its exit code, and whether it shall start again.
+@derive(Copy, Eq, std.Show)
+pub struct Ended { code: u8 = 0, reopens: bool = false }
+
+/// Runs `app` while it is the only copy. `None` when another one has the lock. Afterwards the lock is free, for the next start.
+@inline
+fn run_alone(folder: str, app: () -> Ended) -> Option<Ended> needs { std.sys.Fs } {
+    let lock = take_lock(folder)
+    let .Some(fd) = move lock else { return .None }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    .Some(app())
+}
+
+/// The same for the real Mac and the pretend one. True if the app shall start again.
+priv fn run_all(w: Works, app: Obj, move s: State) -> bool needs {
+    Alarm, Cocoa, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Fs,
+    std.sys.Process, std.tasks.Tasks, ui.WindowHost,
+} {
+    let reopens = false
+    w.run() { => reopens = run_front(w, app, move s) }
+    reopens
+}
+
+priv fn run_app() -> u8 needs {
+    Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+} {
+    let .Some(app) = start_app() else { return 1 }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let (path, cache) = (bloodpad.config.default_folder() ?? "", bloodpad.config.default_cache() ?? "")
+    if path.is_empty() || cache.is_empty() { return cannot_start("there is no home folder.") }
+    let ended = run_alone(cache) { => run_here(app, path, cache, home) }
+    let .Some(end) = ended else {
+        std.sys.Stdio.eprintln("Bloodpad is already running.")
+        alert("Bloodpad is already running", "Look for the drop in the menu bar.")
+        return 3
+    }
+    // Not before: a copy that finds the lock taken ends at once.
+    if end.reopens && !reopen_app() {
+        std.sys.Stdio.eprintln("Bloodpad could not start again.")
+        alert("Bloodpad could not start again", "Click OK, then open it from the Applications folder.")
+        return 1
+    }
+    end.code
+}
+
+/// Everything from the files to the last window.
+priv fn run_here(app: Obj, path: str, cache: str, home: str) -> Ended needs {
+    Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+} {
+    let opened = try bloodpad.config.Folder.open(path)
+    let folder = match move opened {
+        .Ok(f) => f,
+        .Err(e) => return Ended { code: cannot_start(first_problem(e)) },
+    }
+    let s = State.open(move folder)
+    let w = Works.new(s, cache, home, bloodpad.config.Surroundings.read())
+    let (files, front, orders) = (w.live.share(), w.front_app.share(), w.orders.sink())
+    let reopens = provide {
+        bloodpad.platform.AccessPrompt, bloodpad.platform.AccessSystem, bloodpad.platform.BlockShim, bloodpad.platform.CursorSystem, bloodpad.platform.KeyShim,
+        bloodpad.platform.KeySystem, bloodpad.platform.Timer, bloodpad.platform.TouchShim, bloodpad.system.AppKit, bloodpad.system.Audio, bloodpad.system.Ax,
+        bloodpad.system.Cf, bloodpad.system.Displays, bloodpad.system.Events, bloodpad.system.FileFacts, bloodpad.system.Hidden, bloodpad.system.Keyboard,
+        bloodpad.system.Loader, bloodpad.system.MainThread,
+    } { provide {
+        bloodpad.platform.Access.Live, bloodpad.platform.Actuators, bloodpad.platform.Blocker.Live, bloodpad.platform.Cursor.Live, bloodpad.platform.Gate.Live,
+        bloodpad.platform.Haptics.Live, bloodpad.platform.Keyboard.Live, bloodpad.platform.Loader, bloodpad.platform.Machine.Live, bloodpad.platform.Trackpad.Live,
+        bloodpad.system.Mac,
+    } { provide { bloodpad.core.Pointer.Warp } { provide { bloodpad.core.Pointer.Blocking } {
+        provide { Alarm.Live(app), Desktop.Live, ConfigCalls(move files, move front, move orders) } { provide { Engine.Live } {
+            run_all(w, app, move s)
+        } }
+    } } } }
+    w.close()
+    Ended { reopens }
+}
+
+priv fn run_demo(d: Demo) -> u8 needs {
+    Cocoa, MainQueue, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+} {
+    let .Some(app) = start_app() else { return 1 }
+    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "bloodpad-demo-${std.sys.Clock.now()}")
+    defer { let _ = try std.sys.Fs.remove_tree(root) }
+    let opened = try bloodpad.config.Folder.open(std.path.join(root, "config"))
+    let folder = match move opened {
+        .Ok(f) => f,
+        .Err(e) => return cannot_start(first_problem(e)),
+    }
+    let s = State.open(move folder)
+    // The first-run screen only when it was asked for.
+    s.welcomed = true
+    s.welcome_open = d.welcome
+    s.settings_open = d.settings
+    s.viewer_open = d.viewer
+    s.ends_at = std.sys.Clock.now() + d.seconds * 1_000_000_000
+    let w = Works.new(s, std.path.join(root, "cache"), root, bloodpad.config.Surroundings.read())
+    let mac = Shared.new_mutex(Pretend {})
+    let idle = !d.is_playing()
+    let (for_actions, for_windows) = (mac.share(), mac.share())
+    let (files, front, orders) = (w.live.share(), w.front_app.share(), w.orders.sink())
+    provide {
+        Alarm.Live(app), DemoSystem(move for_actions), DemoDesktop(move for_windows), DemoEngine(idle), ConfigCalls(move files, move front, move orders),
+    } { let _ = run_all(w, app, move s) }
+    Shared.release_mutex(move mac)
+    w.close()
+    0
+}

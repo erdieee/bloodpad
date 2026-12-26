@@ -1,0 +1,272 @@
+/// What happens on the trackpad now, and what the overlay makes of it.
+namespace bloodpad.app
+
+/// The session's picture, with the open layer beside it.
+pub struct Now {
+    pub layer: Option<bloodpad.core.Layer> = .None,
+    pub touches: Vec<bloodpad.session.Touch> = [],
+    pub stroke: Vec<bloodpad.core.Point> = [],
+    pub is_drawing: bool = false,
+    pub slide: Option<bloodpad.session.Slide> = .None,
+    pub pressed: Option<u64> = .None,
+    /// The layer of that button. It may be closed already, or never have been seen open.
+    pub pressed_in: Option<bloodpad.core.Layer> = .None,
+    /// Whether that was a single tap, a double tap or a long press.
+    pub how: bloodpad.core.TapKind = .Single,
+    pub seen: Option<bloodpad.session.Seen> = .None,
+    /// They only count up: layers opened, slider movements, buttons and judged strokes.
+    pub opened: u64 = 0,
+    pub slides: u64 = 0,
+    pub presses: u64 = 0,
+    pub shapes: u64 = 0,
+    /// Volume and brightness, from 0 to 1, when they are known.
+    pub volume: Option<f64> = .None,
+    pub brightness: Option<f64> = .None,
+    /// Whether these two were set directly. Otherwise macOS shows its own bar, and a card would be a second one.
+    pub own_volume: bool = false,
+    pub own_brightness: bool = false,
+}
+
+/// Brings `n` up to date. False when nothing is new.
+pub fn Now.look(mut n: Now, remote: bloodpad.session.Remote, mut p: bloodpad.session.Picture) -> bool {
+    if !remote.look(mut p) { return false }
+    n.layer = remote.layer(p)
+    n.touches = p.touches.clone()
+    n.stroke = p.stroke.clone()
+    n.is_drawing = p.is_drawing
+    n.slide = p.slide
+    n.pressed = p.pressed
+    n.pressed_in = remote.pressed_layer(p)
+    n.seen = p.shape.clone()
+    n.opened = p.opened
+    n.slides = p.slides
+    n.presses = p.presses
+    n.shapes = p.shapes
+    true
+}
+
+/// The zone at this place in the open layer.
+fn Now.zone(n: Now, at: Option<u64>) -> Option<bloodpad.core.Zone> { zone_in(n.layer, at) }
+
+priv fn zone_in(open: Option<bloodpad.core.Layer>, at: Option<u64>) -> Option<bloodpad.core.Zone> {
+    let i = at?
+    let layer = open.clone()?
+    if i < layer.zones.len() { .Some(layer.zones[i].clone()) } else { .None }
+}
+
+/// The zone that the first finger is in.
+pub fn Now.touched(n: Now) -> Option<bloodpad.core.Zone> { n.zone(n.touched_at()) }
+
+/// Its place in the open layer.
+fn Now.touched_at(n: Now) -> Option<u64> {
+    for t in n.touches {
+        if !t.is_palm && t.zone is .Some(_) { return t.zone }
+    }
+    .None
+}
+
+/// A line about what the last stroke was, and whether it was a shape.
+pub fn seen_words(seen: bloodpad.session.Seen) -> (str, bool) {
+    match seen {
+        .Recognized { name, .. } => (pretty(name), true),
+        .TooShort => ("Too small", false),
+        .NoMatch { nearest, .. } => (if nearest.is_empty() { "No shape I know" } else { "Not clear. ${pretty(nearest)}?" }, false),
+        .OtherShape { name, .. } => ("${pretty(name)} isn't used here", false),
+        .TooClose { first, second, .. } => ("${pretty(first)} or ${pretty(second)}?", false),
+        .NotWhole => ("Cancelled", false),
+    }
+}
+
+@derive(Eq, std.Show)
+pub enum Card {
+    /// `keys` are both keys of a slider that presses some, and `key` is the one it pressed last.
+    Slide { name: str, control: bloodpad.core.Control, keys: str = "", key: str = "" },
+    Press { name: str, what: str, done: bool },
+    /// `label` is empty while the finger still draws.
+    Stroke { label: str, what: str, good: bool },
+    /// The zones of the open layer.
+    Map,
+    Note { text: str },
+}
+
+@derive(Eq)
+pub struct Overlay {
+    pub card: Option<Card> = .None,
+    /// The app that the action of the last card opens, as the layout has it, or "".
+    app: str = "",
+    /// The picture of the window place that it stands for.
+    place: Option<Glyph> = .None,
+    /// When the card goes, unless something renews it.
+    until: u64 = 0,
+    opened_at: u64 = 0,
+    touched: bool = false,
+    opened: u64 = 0,
+    /// The layer that `opened` counted last, also after it closed. `None` if it closed before anybody looked.
+    last: Option<bloodpad.core.Layer> = .None,
+    slides: u64 = 0,
+    presses: u64 = 0,
+    shapes: u64 = 0,
+    /// The slider that moved last, its steps until then, and whether the last one went up or right.
+    slid: Option<u64> = .None,
+    steps: i64 = 0,
+    went_up: bool = false,
+}
+
+priv const MS: u64 = 1_000_000
+/// How long a card stays after what it shows is over.
+priv const STAYS: u64 = 900 * MS
+priv const NOTE_STAYS: u64 = 2500 * MS
+
+/// Shows a line of text for a moment.
+pub fn Overlay.note(mut o: Overlay, text: str, at: u64) {
+    o.card = .Some(.Note(text.clone()))
+    o.until = at + NOTE_STAYS
+}
+
+/// Decides what to show at the time `at`. With the live viewer open, `has_viewer`, there is no map: the viewer shows the same one.
+pub fn Overlay.follow(mut o: Overlay, n: Now, x: bloodpad.config.Settings, at: u64, has_viewer: bool = false) {
+    if n.opened != o.opened {
+        o.opened = n.opened
+        o.opened_at = at
+        o.touched = false
+        o.last = n.layer.clone()
+        o.slid = .None
+        o.steps = 0
+        if !(o.card is .Some(.Note(_))) { o.card = .None }
+    }
+    if n.slides != o.slides {
+        o.slides = n.slides
+        if n.slide is .Some(x) { o.count_steps(x) }
+    }
+    if n.layer is .Some(_) {
+        if n.touches.len() > 0 { o.touched = true }
+        if n.touched() is .Some(z) {
+            match z.kind {
+                .Slider => if z.controls is .Some(control) && n.needs_card(control) {
+                    o.card = .Some(o.slide_card(n, z, control))
+                    o.until = at + STAYS
+                },
+                .Button => if o.card is .Some(.Press { done: true, .. }) {
+                    // A long press is over long before the finger lifts.
+                    if n.how is .Long && n.touched_at() == n.pressed { o.until = std.num.max(o.until, at + 80 * MS) }
+                } else {
+                    o.card = .Some(.Press { name: label(z.name), what: words_of(z, .Single), done: false })
+                    o.take_action(tap_action(z, .Single))
+                    o.until = at + 80 * MS
+                },
+                .Draw => {},
+            }
+        }
+        if n.is_drawing {
+            o.card = .Some(.Stroke { label: "", what: "", good: false })
+            o.until = at + STAYS
+        } else if !o.touched && x.map && !has_viewer && at.saturating_sub(o.opened_at) >= x.map_ms * MS && o.card is .None {
+            o.card = .Some(.Map)
+        }
+        if o.card is .Some(.Map) {
+            o.until = at + 50 * MS
+            if o.touched || has_viewer { o.card = .None }
+        }
+    } else if o.card is .Some(.Map) {
+        o.card = .None
+    }
+    // What was done stays for a moment, also when the key is up already.
+    if n.presses != o.presses {
+        o.presses = n.presses
+        // Letting go of the key gives the single tap that waited for a second one, and closes the layer at the same moment.
+        let layer = if n.pressed_in is .Some(_) { n.pressed_in.clone() } else if n.layer is .Some(_) { n.layer.clone() } else { o.last.clone() }
+        if zone_in(layer, n.pressed) is .Some(z) {
+            o.card = .Some(.Press { name: label(z.name), what: words_of(z, n.how), done: true })
+            o.take_action(tap_action(z, n.how))
+            o.until = at + STAYS
+        }
+    }
+    if n.shapes != o.shapes {
+        o.shapes = n.shapes
+        if n.seen is .Some(seen) {
+            let (label, good) = seen_words(seen)
+            let action: Option<bloodpad.core.Action> = if seen is .Recognized { name, .. } { shape_action(n, name) } else { .None }
+            let what = if action is .Some(a) { action_words(a) } else { "" }
+            if !(seen is .NotWhole) {
+                o.card = .Some(.Stroke { label, what, good })
+                o.take_action(action)
+                o.until = at + STAYS
+            } else if o.card is .Some(.Stroke { .. }) {
+                o.card = .None
+            }
+        }
+    }
+    if at >= o.until || !x.may_show(o.card) { o.card = .None }
+}
+
+/// Whether the user wants to see this card.
+priv fn bloodpad.config.Settings.may_show(x: bloodpad.config.Settings, card: Option<Card>) -> bool {
+    match card {
+        .None | .Some(.Map) | .Some(.Note(_)) => x.overlay,
+        .Some(_) => x.overlay && x.cards,
+    }
+}
+
+/// What a button does on this kind of tap.
+priv fn words_of(z: bloodpad.core.Zone, how: bloodpad.core.TapKind) -> str { if tap_action(z, how) is .Some(a) { action_words(a) } else { "" } }
+
+priv fn tap_action(z: bloodpad.core.Zone, how: bloodpad.core.TapKind) -> Option<bloodpad.core.Action> {
+    match how {
+        .Single => z.action.clone(),
+        .Double => z.double.clone(),
+        .Long => z.long.clone(),
+    }
+}
+
+/// What the card shows a picture of.
+fn Overlay.take_action(mut o: Overlay, a: Option<bloodpad.core.Action>) {
+    o.app = app_of(a)
+    o.place = place_glyph(a)
+}
+
+priv fn app_of(a: Option<bloodpad.core.Action>) -> str { if a is .Some(.OpenApp(v)) { v.clone() } else { "" } }
+
+/// The session counts the steps of one slider until another one moves.
+priv fn Overlay.count_steps(mut o: Overlay, x: bloodpad.session.Slide) {
+    let before = if o.slid == .Some(x.zone) { o.steps } else { 0 }
+    if x.steps != before { o.went_up = x.steps > before }
+    o.slid = .Some(x.zone)
+    o.steps = x.steps
+}
+
+/// A slider that presses keys has no level: its card shows both keys, and the one it pressed last.
+priv fn Overlay.slide_card(o: Overlay, n: Now, z: bloodpad.core.Zone, control: bloodpad.core.Control) -> Card {
+    if !(control is .Keys) { return .Slide { name: label(z.name), control } }
+    let key = if o.slid is .None || o.slid != n.touched_at() { "" } else { key_signs((if o.went_up { z.up.clone() } else { z.down.clone() }) ?? "") }
+    .Slide { name: label(z.name), control, keys: slide_signs(z), key }
+}
+
+priv fn shape_action(n: Now, name: str) -> Option<bloodpad.core.Action> {
+    let l = n.layer.clone()?
+    let at = l.shapes.find_index({ s => s.shape == name })?
+    .Some(l.shapes[at].action.clone())
+}
+
+/// Whether the overlay has to be looked at again soon.
+pub fn Overlay.is_busy(o: Overlay, n: Now) -> bool { o.card is .Some(_) || n.layer is .Some(_) }
+
+/// Whether something on the screen may change with every frame.
+pub fn State.is_moving(s: State) -> bool { s.overlay.is_busy(s.live) || s.lesson is .Some(_) || s.presses is .Some(_) }
+
+/// Whether moving this slider shows a card of ours.
+priv fn Now.needs_card(n: Now, control: bloodpad.core.Control) -> bool {
+    match control {
+        .Volume => n.own_volume,
+        .Brightness => n.own_brightness,
+        .Scroll | .Zoom | .Keys => true,
+    }
+}
+
+/// The level that belongs to a slider's card. Scrolling and zooming have none.
+pub fn Now.level(n: Now, control: bloodpad.core.Control) -> Option<f64> {
+    match control {
+        .Volume => n.volume,
+        .Brightness => n.brightness,
+        .Scroll | .Zoom | .Keys => .None,
+    }
+}

@@ -1,0 +1,96 @@
+/// The first-run screen. It asks macOS for a permission only when its button is clicked.
+namespace bloodpad.app
+
+pub fn draw_welcome(s: State, mut v: ui.View<Msg>) {
+    let l = Look.of(s.dark)
+    v.key(.Char(119), ui.Mods { cmd: true }, .Closed(.Welcome))
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: 34.0, top: 44.0, right: 34.0, bottom: 24.0 }, style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        v.row("head", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            logo(mut v, l, 56.0)
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.text("title", "Your trackpad can do more", v.style(ink(22.0, ui.FACE_SEMIBOLD, l.text)))
+                quiet(mut v, l, "what", "Hold a key, and parts of the trackpad become sliders, buttons and a place to draw. Let go, and it is a normal trackpad again.")
+            }
+        }
+        group(mut v, l, "permissions") { mut v =>
+            permission(mut v, l, "listen", "Input Monitoring", "To notice when you hold the key. Bloodpad doesn't record what you type.", s.can_listen, true, .Listen)
+            rule(mut v, l, "r")
+            permission(mut v, l, "control", "Accessibility", "To press keys, type, scroll, change the brightness and move windows. Without it, volume and opening apps, files and websites still work.", s.can_control, s.can_listen, .Control)
+            if !s.can_listen || !s.can_control {
+                rule(mut v, l, "r2")
+                again(mut v, s, l)
+            }
+        }
+        heading(mut v, l, "try-title", "Try it")
+        group(mut v, l, "try") { mut v =>
+            let first = s.live.opened > 0
+            let second = s.live.slides > 0
+            let keys = if s.this_layer() is .Some(x) { hold_text(x.hold.clone()) } else { "the key" }
+            step(mut v, l, "one", "Hold $keys. The pointer stands still.", first)
+            rule(mut v, l, "r")
+            step(mut v, l, "two", "Slide a finger up and down the right edge: ${right_edge(s)}.", second)
+            if !s.can_listen { v.row("wait", ui.Box { pad: ui.Insets { left: 28.0, bottom: 10.0 } }) { mut v => quiet(mut v, l, "words", "This works as soon as Input Monitoring is allowed.") } }
+        }
+        quiet(mut v, l, "safe", "The pointer is always given back when you let go. In an emergency press Ctrl+Opt+Cmd+Esc.")
+        quiet(mut v, l, "trust", TRUST)
+        v.spacer("room", .Fill, .Fill)
+        v.row("end", ui.Box { align: .Center }) { mut v =>
+            tag(mut v, l, "where", "Bloodpad lives in the menu bar.")
+            v.space()
+            press(mut v, l, "done", if s.can_listen { "Done" } else { "Later" }, if s.can_listen && s.can_control { .Main } else { .Plain }, .Welcomed)
+        }
+    }
+}
+
+/// macOS mostly tells only a newly started program about a new permission. An entry in its list may also belong to an older version.
+priv fn again(mut v: ui.View<Msg>, s: State, l: Look) {
+    v.col("again", ui.Box { gap: 6.0, pad: ui.Insets { left: 28.0, top: 9.0, right: SOLID, bottom: 10.0 } }) { mut v =>
+        if s.can_reopen {
+            v.row("restart", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                body(mut v, l, "words", "Already allowed? Bloodpad notices once you reopen it.")
+                press(mut v, l, "reopen", "Reopen Bloodpad", .Plain, .Reopen)
+            }
+        } else { body(mut v, l, "words", "Already allowed? Quit Bloodpad and open it again.") }
+        quiet(mut v, l, "old", "Still not allowed? Remove the old Bloodpad from the list in System Settings with –, then add it again with +.")
+    }
+}
+
+priv fn right_edge(s: State) -> str {
+    if s.this_layer() is .Some(x) {
+        for z in x.zones { if z.kind is .Slider && z.rect.x > 0.7 { return lower(if z.controls is .Some(c) { control_name(c) } else { "" }) } }
+    }
+    "a slider"
+}
+
+priv fn step(mut v: ui.View<Msg>, l: Look, key: str, text: str, done: bool) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center, min_h: 34.0 }) { mut v =>
+        glyph(mut v, "sign", if done { .Done } else { .Ring }, 16.0, if done { l.accent } else { l.subtle })
+        v.describe(0u8, if done { "Done" } else { "Not done yet" })
+        body(mut v, l, "text", text)
+    }
+}
+
+priv fn permission(mut v: ui.View<Msg>, l: Look, key: str, name: str, why: str, given: bool, is_next: bool, what: Permission) {
+    line(mut v, l, key, if what is .Listen { .Keys } else { .Pointer }, name, why, if given { SOLID } else { VALUE }) { mut v =>
+        if given {
+            v.row("state", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                glyph(mut v, "sign", .Done, 16.0, l.accent)
+                v.text("word", "Allowed", v.style(ink(13.0, ui.FACE_MEDIUM, l.text)))
+            }
+        } else {
+            v.row("state", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                press(mut v, l, "ask", "Allow…", if is_next { .Main } else { .Plain }, .Ask(what))
+                press(mut v, l, "settings", "System Settings", .Quiet, .OpenPrivacy(what))
+            }
+        }
+    }
+}
+
+/// The mark of the app, drawn from the numbers in `assets/logo/icon.svg`.
+priv fn logo<M>(mut v: ui.View<M>, l: Look, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x1d0c10)), radius: size * 0.23 })
+    v.stack("logo", ui.Box { style: st, w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.canvas_static("mark", ui.Size { w: size, h: size }, { mut c => paint_logo(mut c, size, rgb(0xe0213a), l.cream) })
+        v.decorative()
+    }
+}

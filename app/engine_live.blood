@@ -1,0 +1,85 @@
+/// The engine on the real keyboard and trackpad. Starts it again when it failed, and when a permission came.
+namespace bloodpad.app
+
+pub layer Engine.Live: Engine needs {
+    bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics,
+    bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad, std.sys.Clock, std.tasks.Tasks,
+} {
+    fn run(w: Works) { run_engine(w) }
+}
+
+pub fn run_engine(w: Works) needs {
+    bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics,
+    bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad, std.sys.Clock, std.tasks.Tasks,
+} {
+    let last: Health = .Starting
+    while !w.is_stopping() {
+        w.again.store(false, .SeqCst)
+        let health = if bloodpad.platform.Access.can_listen() { run_once(w) } else { Health.NoAccess }
+        if w.is_stopping() { return }
+        // `Works.panic` told that one, in a way that can't get lost.
+        if health != last && !(health is .Panic) { w.tell(.Health(health.clone())) }
+        last = health.clone()
+        match health {
+            // Only the user ends this one, maybe before the run was over.
+            .Panic => while !w.is_stopping() && !w.is_wanted_again() { w.nap(1000 * MS) },
+            .NoAccess => w.nap(1000 * MS),
+            .Failed(_) => {
+                let from = std.sys.Clock.now()
+                while !w.is_stopping() && !w.again.load(.SeqCst) {
+                    let waited = std.sys.Clock.now().saturating_sub(from)
+                    if waited >= w.retry_ns { break }
+                    w.nap(w.retry_ns - waited)
+                }
+                // The next run may work, or fail in the same way.
+                last = .Starting
+            },
+            .Starting | .Running => {},
+        }
+    }
+}
+
+/// Whether the panic shortcut was used. `Control.is_barred` says so after every run, because a normal end bars the pointer, too.
+priv fn has_panicked(c: bloodpad.platform.Control) -> bool { c.lease.count(.Barred) > 0 }
+
+/// One run, from start to end. Says why it ended. A panic counts more than any error that came with it.
+priv fn run_once(w: Works) -> Health needs {
+    bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics,
+    bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad, std.tasks.Tasks,
+} {
+    let (limits, blocks) = w.wanted.with { mut x => (x.settings.limits(), x.settings.blocks_input) }
+    let c = bloodpad.platform.Control.new(limits)
+    let session = w.connect()
+    let told = false
+    let result = try c.run(move session, bloodpad.platform.RunOptions { blocks_input: blocks }, { => told = mind(w, c, blocks) })
+    if has_panicked(c) {
+        // Only once: the user may have turned Bloodpad on again since `mind` told it.
+        if !told { w.panic() }
+        return .Panic
+    }
+    match result {
+        .Ok(_) => .Starting,
+        .Err(.NoAccess) => .NoAccess,
+        .Err(.Used) => .Failed("it was started twice"),
+        .Err(.Failed(text)) => .Failed(text.clone()),
+    }
+}
+
+/// The part of a run that belongs to the app: passes on new limits, and says when it is over. True if it told of a panic.
+priv fn mind(w: Works, c: bloodpad.platform.Control, blocks: bool) -> bool {
+    w.tell(.Health(.Running))
+    let told = false
+    while c.is_running() && !w.is_stopping() && !w.again.load(.SeqCst) && !has_panicked(c) {
+        w.nap(250 * MS)
+        c.lease.set_limits(w.wanted.with({ mut x => x.settings.limits() }))
+        if blocks && !told {
+            let state = c.blocking()
+            told = !(state is .Off | .On)
+            if told { w.tell(.NotBlocking(if state is .NoAccess { "Clicks can't be blocked without the Accessibility permission." } else { "macOS doesn't let Bloodpad block clicks right now." })) }
+        }
+    }
+    if !has_panicked(c) { return false }
+    // At once: ending the run may take a while.
+    w.panic()
+    true
+}

@@ -1,0 +1,43 @@
+/// Bloodpad.app: menu bar item, overlay, settings window, live viewer, first-run screen, and the wiring of everything else.
+Package {
+    name: "bloodpad.app"
+    entry: "bloodpad.app.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    // `std.sys.Host` has all of them.
+    test_caps: [.Net, .Random, .Tty]
+    deps: [
+        Dep { name: "bloodpad.actions", caps: [.Clock, .Scheduler] }
+        Dep { name: "bloodpad.config", caps: [.Clock, .Env, .Fs, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "bloodpad.core" }
+        Dep { name: "bloodpad.platform", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bloodpad.session", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bloodpad.system", caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bp_app_*", "_dispatch_main_q", "dispatch_async_f", "_exit",
+            "objc_allocateClassPair", "objc_getClass", "objc_registerClassPair", "class_addMethod", "sel_registerName",
+            "objc_setAssociatedObject", "objc_getAssociatedObject", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            // classes
+            "NSAlert", "NSAppleEventManager", "NSApplication", "NSBundle", "NSData", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSNotificationCenter",
+            "NSStatusBar", "NSString", "NSURL", "NSWorkspace", "SMAppService",
+            // methods
+            "alloc", "init", "retain", "release", "stringWithUTF8String:", "UTF8String", "count", "objectAtIndex:",
+            "sharedApplication", "setApplicationIconImage:", "windows", "isMiniaturized", "deminiaturize:", "sharedAppleEventManager",
+            "setEventHandler:andSelector:forEventClass:andEventID:", "setActivationPolicy:", "finishLaunching", "hide:", "effectiveAppearance", "name",
+            "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:", "postEvent:atStart:",
+            "systemStatusBar", "statusItemWithLength:", "removeStatusItem:", "button", "dataWithBytes:length:", "initWithData:",
+            "setTemplate:", "setImage:", "setAppearsDisabled:", "setAccessibilityLabel:", "setToolTip:", "setMenu:",
+            "setAutoenablesItems:", "addItemWithTitle:action:keyEquivalent:", "addItem:", "separatorItem", "setTarget:", "setTag:",
+            "tag", "setState:", "setTitle:", "setEnabled:", "setHidden:", "setMessageText:", "setInformativeText:", "runModal",
+            "sharedWorkspace", "notificationCenter", "defaultCenter", "addObserver:selector:name:object:", "frontmostApplication",
+            "runningApplications", "activationPolicy", "bundleIdentifier", "localizedName", "bundleURL", "path", "openURL:",
+            "selectFile:inFileViewerRootedAtPath:", "URLWithString:", "fileURLWithPath:", "mainBundle", "bundlePath",
+            "objectForInfoDictionaryKey:", "mainAppService", "status", "registerAndReturnError:", "unregisterAndReturnError:",
+        ]
+        macos: Link { frameworks: ["AppKit", "ServiceManagement"] }
+    }
+}
