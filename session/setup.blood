@@ -1,0 +1,86 @@
+/// What a session works with. Making a `Setup` ready takes a few ms, so it happens before the touch task gets it.
+namespace bloodpad.session
+
+/// Which number of a contact stands for pressure.
+@derive(Copy, Eq, std.Show)
+pub enum PressureField { Size, Force, Density, Major, Minor }
+
+/// `bloodpad-check pressure` shows which one is best. On the one Mac measured so far it is the force, with 70 to 108 for light presses and 166 to
+/// 311 for firm ones. The levels in `bloodpad.core.FirmLevel` belong to it.
+pub const PRESSURE: PressureField = .Force
+
+pub const PRESSURE_FIELDS: [PressureField; 5] = [.Size, .Force, .Density, .Major, .Minor]
+
+pub fn PressureField.of(f: PressureField, c: bloodpad.platform.Contact) -> f64 {
+    match f {
+        .Size => c.size.to_f64(),
+        .Force => c.force.to_f64(),
+        .Density => c.density.to_f64(),
+        .Major => c.major.to_f64(),
+        .Minor => c.minor.to_f64(),
+    }
+}
+
+/// Check `layout` with `Layout.problems` and `Layout.unknown_shapes` first.
+pub struct Setup {
+    pub layout: bloodpad.core.Layout,
+    pub settings: bloodpad.core.Settings = bloodpad.core.Settings {},
+    pub learned: Vec<bloodpad.core.LearnedShape> = [],
+    pub limits: bloodpad.core.ShapeLimits = bloodpad.core.ShapeLimits {},
+    pub pressure: PressureField = PRESSURE,
+    pub haptics: bloodpad.core.HapticStrength = .Medium,
+}
+
+/// The most points of a stroke that a session keeps.
+pub const MOST_POINTS: u64 = 1024
+
+/// A `Setup` that the touch task can take over at once.
+priv struct Ready {
+    /// Counts the setups of one session, from 1.
+    revision: u64,
+    engine: bloodpad.core.Engine,
+    settings: bloodpad.core.Settings,
+    shapes: bloodpad.core.ShapeSet,
+    limits: bloodpad.core.ShapeLimits,
+    pressure: PressureField,
+    haptics: bloodpad.core.HapticStrength,
+}
+
+priv fn make_ready(move s: Setup, revision: u64) -> Ready {
+    let Setup { layout, settings, learned, limits, pressure, haptics } = move s
+    settings.stroke_points = std.num.min(settings.stroke_points, MOST_POINTS)
+    Ready {
+        revision,
+        engine: bloodpad.core.Engine.new(move layout, settings.clone()),
+        settings,
+        shapes: bloodpad.core.ShapeSet.new(learned.view_of()),
+        limits,
+        pressure,
+        haptics,
+    }
+}
+
+/// The contact as the engine wants it.
+pub fn PressureField.contact(f: PressureField, c: bloodpad.platform.Contact) -> bloodpad.core.Contact {
+    bloodpad.core.Contact {
+        id: c.id, at: bloodpad.core.Point { x: c.x, y: c.y }, pressure: f.of(c), size: c.size.to_f64(), width: c.major.to_f64(),
+    }
+}
+
+priv const KEY_NAMES: [(bloodpad.platform.HoldKey, bloodpad.core.Modifier); 9] = [
+    (.LeftCmd, .LeftCmd), (.RightCmd, .RightCmd), (.LeftOption, .LeftOption), (.RightOption, .RightOption), (.LeftShift, .LeftShift),
+    (.RightShift, .RightShift), (.LeftControl, .LeftCtrl), (.RightControl, .RightCtrl), (.Fn, .Fn),
+]
+
+/// The same keys in the engine's words.
+pub fn mods_of(held: bloodpad.platform.HoldSet) -> bloodpad.core.Mods {
+    let keys = [bloodpad.core.Modifier.Fn; 9]
+    let n: u64 = 0
+    for (key, modifier) in KEY_NAMES {
+        if held.contains(key) && n < 9 {
+            keys[n] = modifier
+            n += 1
+        }
+    }
+    bloodpad.core.Mods.of(keys[0..n])
+}

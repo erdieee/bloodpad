@@ -1,0 +1,9 @@
+/// Connects the engine in `bloodpad.core` with `bloodpad.platform`: the heart of the app, without any window.
+Package {
+    name: "bloodpad.session"
+    caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "bloodpad.core" }
+        Dep { name: "bloodpad.platform", caps: [.Env, .Scheduler], allow_ffi: true }
+    ]
+}

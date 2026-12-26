@@ -1,0 +1,516 @@
+/// The whole way from touches and keys to orders, freeze and picture.
+namespace bloodpad.session
+
+test "a hold freezes, a slider gives steps and ticks, and the key ends it" {
+    let r = rig()
+    touch(mut r, [])
+    keys(mut r, [.RightCmd])
+    assert r.frozen && look(mut r) && r.picture.layer == .Some(0) && r.picture.opened == 1 && r.picture.is_on
+    assert r.picture.held.text() == "right_cmd"
+    slide_up(mut r)
+    let got = orders(mut r)
+    assert steps_in(got) == 6 && got[0] == "Control.Volume 1 x 0.1"
+    // Fewer ticks than steps, because they have a shortest gap.
+    assert r.ticks == 3 && look(mut r) && r.picture.slides == got.len()
+    assert r.picture.slide is .Some(l) && l.zone == 0 && l.steps == 6 && l.control == .Volume && l.step == 0.1
+    tap_next(mut r)
+    assert orders(mut r) == ["{\"do\":\"media\",\"key\":\"next\"} by next"]
+    assert look(mut r) && r.picture.presses == 1 && r.picture.pressed == .Some(1)
+    keys(mut r, [])
+    assert !r.frozen && look(mut r) && r.picture.layer == .None && r.picture.closed == .Some(.KeyUp)
+    end(move r)
+}
+
+test "every hold ends with one order, after its last slide and before the next one" {
+    // Key up, another hold key, another key, a revoked hold, Off, and the end of the run.
+    for way in 0..6u64 {
+        let r = rig()
+        for hold in 1..=2u64 {
+            keys(mut r, [.RightCmd])
+            trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], false)
+            let slides = r.s.sink.orders.len()
+            assert slides > 0 && r.s.sink.ends.len() == hold - 1
+            match way {
+                0 => {},
+                1 => keys(mut r, [.RightCmd, .LeftShift]),
+                2 => other_key(mut r),
+                3 => revoke(mut r, .Idle),
+                4 => {
+                    r.remote.set_on(false)
+                    tick(mut r)
+                    r.remote.set_on(true)
+                },
+                _ => break,
+            }
+            trace_path(mut r, [(0.95, 0.2), (0.95, 0.9)], true)
+            tick(mut r)
+            if way == 0 { assert r.s.sink.ends.len() == hold - 1 }
+            let _ = orders(mut r)
+            keys(mut r, [])
+            tick(mut r)
+            assert r.s.sink.ends.len() == hold && (way == 0 || r.s.sink.ends[hold - 1] == slides)
+        }
+        end(move r)
+    }
+}
+
+test "the end of a hold waits for room, and no slide of the next hold goes before it" {
+    let r = rig_with(Setup { layout: test_layout(), pressure: .Force }, 2)
+    keys(mut r, [.RightCmd])
+    slide_up(mut r)
+    keys(mut r, [])
+    tick(mut r)
+    assert r.s.sink.orders.len() == 2 && r.s.sink.ends.is_empty()
+    // Room again: the next slide brings the end with it.
+    let _ = orders(mut r)
+    keys(mut r, [.RightCmd])
+    slide_up(mut r)
+    assert r.s.sink.ends == [0] && !orders(mut r).is_empty()
+    // Without a next slide, the next tick does.
+    slide_up(mut r)
+    keys(mut r, [])
+    assert r.s.sink.ends.len() == 1
+    let _ = orders(mut r)
+    tick(mut r)
+    tick(mut r)
+    assert r.s.sink.ends == [0, 0]
+    end(move r)
+}
+
+/// The kinds of orders that wait in `queue`.
+priv fn kinds_in(queue: std.sync.Channel<Order>) -> Vec<str> {
+    let kinds: Vec<str> = []
+    while queue.try_recv() is .Ok(order) { kinds.push(if order is .Slide { .. } { "slide" } else if order is .HoldEnded { .. } { "end" } else { "act" }) }
+    kinds
+}
+
+test "a run that stops in the middle of a hold ends it, and one without a hold says nothing" {
+    for held in [true, false] {
+        let queue = order_queue()
+        let (s, remote) = connect(Setup { layout: test_layout(), pressure: .Force }, OrderQueue.new(queue))
+        if held { let _ = bloodpad.platform.Consumer.keys(mut s, bloodpad.platform.HoldSet.of([.RightCmd]), 5_000_000_000) }
+        s.close()
+        remote.close()
+        let kinds = kinds_in(queue)
+        assert kinds == (if held { ["end"] } else { [] })
+        std.sync.Channel.release(move queue)
+    }
+}
+
+test "nothing comes after a close, whatever closed the layer, until the keys were up" {
+    let reasons: Vec<Option<bloodpad.core.Lease.Reason>> = [.None, .None, .None]
+    for why in bloodpad.core.Lease.REASONS { reasons.push(.Some(why)) }
+    for i in 0..reasons.len() {
+        let r = rig()
+        keys(mut r, [.RightCmd])
+        // In the middle of a stroke, with a second finger on the slider.
+        draw_check(mut r, false)
+        touch(mut r, [(0.6, 0.3), (0.95, 0.9)])
+        assert r.frozen && look(mut r) && r.picture.is_drawing
+        let _ = orders(mut r)
+        let want: bloodpad.core.CloseReason = match i {
+            0 => {
+                keys(mut r, [])
+                .KeyUp
+            },
+            1 => {
+                keys(mut r, [.RightCmd, .LeftShift])
+                .OtherModifier
+            },
+            2 => {
+                other_key(mut r)
+                .OtherKey
+            },
+            _ => {
+                revoke(mut r, reasons[i] ?? .Closed)
+                .Revoked
+            },
+        }
+        assert !r.frozen && look(mut r) && r.picture.closed == .Some(want) && r.picture.layer == .None && !r.picture.is_drawing
+        if reasons[i] is .Some(_) { assert r.picture.revoked == reasons[i] }
+        // The stroke was cancelled, and whatever the fingers do now, nothing comes of it.
+        assert r.s.sink.log.len() == 1 && r.picture.shape == .Some(.NotWhole)
+        touch(mut r, [(0.7, 0.3), (0.95, 0.2)])
+        touch(mut r, [])
+        slide_up(mut r)
+        tap_next(mut r)
+        draw_check(mut r, true)
+        tick(mut r)
+        assert orders(mut r).is_empty() && !r.frozen && r.freezes == 1
+        // The next hold works again.
+        keys(mut r, [])
+        keys(mut r, [.RightCmd])
+        slide_up(mut r)
+        assert r.frozen && steps_in(orders(mut r)) == 6
+        end(move r)
+    }
+}
+
+test "typing with left Option fires nothing, and the layer stays closed until Option is up" {
+    let l = test_layout()
+    l.layers.truncate(1)
+    l.layers[0].hold = [.LeftOption]
+    // Option+L or Option+arrow, Option+Shift, and Option+Cmd, each while a finger rests in every kind of zone.
+    for chord in 0..3u64 {
+        for at in [(0.95f64, 0.5f64), (0.5, 0.1), (0.5, 0.5)] {
+            let r = rig_with(Setup { layout: l.clone(), pressure: .Force }, 1000)
+            keys(mut r, [.LeftOption])
+            touch(mut r, [at])
+            assert r.frozen
+            match chord {
+                0 => other_key(mut r),
+                1 => keys(mut r, [.LeftOption, .LeftShift]),
+                _ => keys(mut r, [.LeftOption, .LeftCmd]),
+            }
+            assert !r.frozen && look(mut r) && r.picture.layer == .None
+            if chord != 0 {
+                other_key(mut r)
+                keys(mut r, [.LeftOption])
+            }
+            // The finger lifts, and then others do what would work in an open layer.
+            touch(mut r, [])
+            slide_up(mut r)
+            tap_next(mut r)
+            draw_check(mut r, true)
+            tick(mut r)
+            assert orders(mut r).is_empty() && r.ticks == 0 && !r.frozen && r.freezes == 1
+            keys(mut r, [])
+            keys(mut r, [.LeftOption])
+            slide_up(mut r)
+            assert r.frozen && steps_in(orders(mut r)) == 6
+            end(move r)
+        }
+    }
+}
+
+test "letting go of two keys one by one doesn't open the layer of one" {
+    let r = rig()
+    keys(mut r, [.Fn])
+    assert !r.frozen
+    keys(mut r, [.Fn, .LeftOption])
+    assert r.frozen && look(mut r) && r.picture.layer == .Some(1)
+    assert r.remote.layer(r.picture) is .Some(l) && l.name == "move"
+    keys(mut r, [.Fn])
+    assert !r.frozen
+    end(move r)
+}
+
+test "a shape runs its action, and an unclear or cancelled stroke does nothing" {
+    let r = rig()
+    keys(mut r, [.RightCmd])
+    draw_check(mut r, true)
+    assert orders(mut r) == ["{\"do\":\"macro\",\"name\":\"new_note\"} by shape check"]
+    assert look(mut r) && r.picture.strokes == 1 && r.picture.shapes == 1 && r.picture.shape is .Some(.Recognized { name, score })
+        && name == "check" && score > 0.75
+    // The whole stroke is there to be drawn.
+    let first = r.picture.stroke[0]
+    let last = r.picture.stroke[r.picture.stroke.len() - 1]
+    assert r.picture.stroke.len() > 20 && (first.x - 0.25).abs() < 0.03 && (last.x - 0.6).abs() < 0.03 && (last.y - 0.3).abs() < 0.03
+    // To and fro.
+    trace_path(mut r, [(0.2, 0.5), (0.6, 0.5), (0.2, 0.52), (0.6, 0.54)], true)
+    assert orders(mut r).is_empty() && look(mut r) && r.picture.strokes == 2 && r.picture.shapes == 2
+    assert !(r.picture.shape is .Some(.Recognized { .. })) && r.s.sink.log.len() == 2
+    // The key goes up before the finger.
+    draw_check(mut r, false)
+    keys(mut r, [])
+    touch(mut r, [])
+    assert orders(mut r).is_empty() && look(mut r) && r.picture.shape == .Some(.NotWhole)
+    end(move r)
+}
+
+test "a full sink loses orders and counts them, and nothing else changes" {
+    let r = rig_with(Setup { layout: test_layout(), pressure: .Force }, 2)
+    keys(mut r, [.RightCmd])
+    slide_up(mut r)
+    slide_up(mut r)
+    draw_check(mut r, true)
+    assert look(mut r) && r.picture.slides + 1 == r.picture.lost + 2 && r.s.sink.orders.len() == 2 && r.frozen
+    // There is room again.
+    let _ = orders(mut r)
+    tap_next(mut r)
+    assert orders(mut r).len() == 1
+    end(move r)
+}
+
+/// The test layout with only one layer, and that on left Cmd.
+priv fn left_layout() -> bloodpad.core.Layout {
+    let l = test_layout()
+    l.layers.truncate(1)
+    l.layers[0].hold = [.LeftCmd]
+    l.layers[0].name = "left"
+    l
+}
+
+test "a new layout waits until no hold key is down" {
+    let r = rig()
+    keys(mut r, [.RightCmd])
+    r.remote.replace(Setup { layout: test_layout(), pressure: .Force })
+    // Of two, the last one counts.
+    r.remote.replace(Setup { layout: left_layout(), pressure: .Force, haptics: .Off })
+    tick(mut r)
+    slide_up(mut r)
+    assert r.frozen && steps_in(orders(mut r)) == 6 && look(mut r) && r.picture.revision == 1
+    assert r.remote.layer(r.picture) is .Some(l) && l.name == "media"
+    // Not between two keys either.
+    keys(mut r, [.RightCmd, .Fn])
+    tick(mut r)
+    assert look(mut r) && r.picture.revision == 1
+    let ticks = r.ticks
+    keys(mut r, [])
+    tick(mut r)
+    assert look(mut r) && r.picture.revision == 3
+    keys(mut r, [.RightCmd])
+    assert !r.frozen
+    keys(mut r, [])
+    keys(mut r, [.LeftCmd])
+    assert r.frozen && look(mut r)
+    assert r.remote.layer(r.picture) is .Some(l) && l.name == "left"
+    slide_up(mut r)
+    assert steps_in(orders(mut r)) == 6 && r.ticks == ticks
+    end(move r)
+}
+
+test "a finger that was there before the new layout still belongs to no zone" {
+    let r = rig()
+    touch(mut r, [(0.95, 0.9)])
+    r.remote.replace(Setup { layout: test_layout(), pressure: .Force })
+    tick(mut r)
+    keys(mut r, [.RightCmd])
+    // It was still, so it sent no frames in between.
+    slide_up(mut r)
+    assert orders(mut r).is_empty() && r.frozen
+    slide_up(mut r)
+    assert steps_in(orders(mut r)) == 6
+    end(move r)
+}
+
+test "switched off: no freeze and no orders, and on again only counts from the next press" {
+    let r = rig()
+    keys(mut r, [.RightCmd])
+    draw_check(mut r, false)
+    r.remote.set_on(false)
+    tick(mut r)
+    assert !r.frozen && look(mut r) && !r.picture.is_on && r.picture.layer == .None && r.picture.closed == .Some(.Revoked)
+    touch(mut r, [])
+    slide_up(mut r)
+    // Another key joins and goes while it is off.
+    keys(mut r, [.RightCmd, .LeftCmd])
+    keys(mut r, [.RightCmd])
+    r.remote.set_on(true)
+    tick(mut r)
+    slide_up(mut r)
+    assert orders(mut r).is_empty() && !r.frozen && r.freezes == 1 && look(mut r) && r.picture.is_on
+    // Pressed while off, and nothing else happens before it is on again.
+    keys(mut r, [])
+    r.remote.set_on(false)
+    keys(mut r, [.RightCmd])
+    r.remote.set_on(true)
+    slide_up(mut r)
+    tick(mut r)
+    draw_check(mut r, true)
+    assert orders(mut r).is_empty() && !r.frozen && r.freezes == 1 && look(mut r) && r.picture.layer == .None
+    // Off and on between two holds.
+    keys(mut r, [])
+    r.remote.set_on(false)
+    keys(mut r, [.RightCmd])
+    slide_up(mut r)
+    other_key(mut r)
+    revoke(mut r, .Idle)
+    r.remote.set_on(true)
+    tick(mut r)
+    draw_check(mut r, true)
+    assert orders(mut r).is_empty() && !r.frozen && r.freezes == 1 && r.ticks == 0
+    keys(mut r, [])
+    keys(mut r, [.RightCmd])
+    slide_up(mut r)
+    assert r.frozen && steps_in(orders(mut r)) == 6
+    end(move r)
+}
+
+test "the front app changes what a zone does, but not in an open layer" {
+    let r = rig()
+    keys(mut r, [.RightCmd])
+    r.remote.front_app("com.apple.Safari")
+    tick(mut r)
+    tap_next(mut r)
+    assert orders(mut r) == ["{\"do\":\"media\",\"key\":\"next\"} by next"] && look(mut r)
+    assert r.remote.layer(r.picture) is .Some(l) && l.zones[1].action == .Some(.Media(.Next))
+    keys(mut r, [])
+    keys(mut r, [.RightCmd])
+    tap_next(mut r)
+    assert orders(mut r) == ["{\"do\":\"keys\",\"keys\":\"cmd+t\"} by next"] && look(mut r)
+    assert r.remote.layer(r.picture) is .Some(l) && l.zones[1].action == .Some(.Keys("cmd+t"))
+    // The one that was pressed is still known when the layer is closed and another app is in front.
+    keys(mut r, [])
+    r.remote.front_app("com.example.other")
+    tick(mut r)
+    assert look(mut r) && r.remote.layer(r.picture) is .None
+    assert r.remote.pressed_layer(r.picture) is .Some(l) && l.name == "media" && l.zones[1].action == .Some(.Keys("cmd+t"))
+    r.remote.front_app("com.apple.Safari")
+    tick(mut r)
+    // A new layout keeps it.
+    r.remote.replace(Setup { layout: test_layout(), pressure: .Force })
+    tick(mut r)
+    assert look(mut r) && r.remote.pressed_layer(r.picture) is .None
+    keys(mut r, [.RightCmd])
+    tap_next(mut r)
+    assert orders(mut r).len() == 1 && look(mut r)
+    assert r.remote.layer(r.picture) is .Some(l) && l.zones[1].action == .Some(.Keys("cmd+t"))
+    end(move r)
+}
+
+test "an app that comes to the front together with the hold key is the one of the picture" {
+    let r = rig()
+    tick(mut r)
+    r.remote.front_app("com.apple.Safari")
+    // No turn in between.
+    keys(mut r, [.RightCmd])
+    tap_next(mut r)
+    assert orders(mut r) == ["{\"do\":\"keys\",\"keys\":\"cmd+t\"} by next"] && look(mut r)
+    assert r.remote.layer(r.picture) is .Some(l) && l.zones[1].action == .Some(.Keys("cmd+t"))
+    assert r.remote.pressed_layer(r.picture) is .Some(p) && p.zones[1].action == .Some(.Keys("cmd+t"))
+    end(move r)
+}
+
+test "the picture shows each touch with its pressure and zone" {
+    let r = rig()
+    keys(mut r, [.RightCmd])
+    for i in 0..12u64 { press(mut r, [(0.95, 0.9 - i.to_f64() * 0.02), (0.85, 0.05)], 0.75) }
+    assert look(mut r) && r.picture.touches.len() == 2
+    let t = r.picture.touches[0]
+    assert t.zone == .Some(0) && t.pressure == 0.75 && t.at.x == 0.95 && !t.is_firm && !t.is_palm
+    // Between the button and the slider there is nothing.
+    assert r.picture.touches[1].zone == .None
+    press(mut r, [(0.95, 0.6), (0.85, 0.05)], 200.0)
+    assert look(mut r) && r.picture.touches[0].is_firm && !look(mut r)
+    end(move r)
+}
+
+test "a recording plays through a session as it does through the engine alone" {
+    let text = "bloodpad-recording 1\n1000000000 keys none\n1001000000 frame\n1002000000 keys right_cmd\n"
+    let at: u64 = 1_010_000_000
+    for i in 0..40u64 {
+        text.push("$at frame 7 0.95 ${0.9 - i.to_f64() * 0.02} 0.5 0.5 9.0\n")
+        at += 8_000_000
+    }
+    text.push("$at frame\n${at + 1} other_key\n${at + 2} tick\n${at + 3} keys none\n")
+    let inputs = bloodpad.core.read_recording(text)?
+    let alone = bloodpad.core.replay(test_layout(), bloodpad.core.Settings {}, inputs)
+    let want: i64 = 0
+    for line in alone.lines() {
+        let words = line.split_whitespace()
+        if words.len() > 4 && words[1] == "slide" { want += std.num.parse_i64(words[4]) ?? 0 }
+    }
+    let r = rig()
+    for i in inputs {
+        let a: bloodpad.platform.Answer = match i.event {
+            .Frame(contacts) => {
+                let frame = bloodpad.platform.Frame { at_ns: i.at_ns, contacts: [] }
+                for c in contacts {
+                    frame.contacts.push(bloodpad.platform.Contact {
+                        id: c.id, x: c.at.x, y: c.at.y, size: c.size.to_f32(), major: c.width.to_f32(), minor: 1.0, angle: 0.0, density: 0.0,
+                        force: c.pressure.to_f32(),
+                    })
+                }
+                bloodpad.platform.Consumer.touches(mut r.s, frame)
+            },
+            .Keys(held) => {
+                let set = if held.is_empty() { bloodpad.platform.HoldSet {} } else { bloodpad.platform.HoldSet.of([.RightCmd]) }
+                bloodpad.platform.Consumer.keys(mut r.s, set, i.at_ns)
+            },
+            .OtherKey => bloodpad.platform.Consumer.other_key(mut r.s, i.at_ns),
+            .HoldRevoked => bloodpad.platform.Consumer.revoked(mut r.s, .Idle, i.at_ns),
+            .FrontApp(_) => bloodpad.platform.Answer {},
+            .Tick => bloodpad.platform.Consumer.tick(mut r.s, i.at_ns),
+        }
+        obey(mut r, a)
+    }
+    assert want == 7 && steps_in(orders(mut r)) == want && !r.frozen && r.freezes == 1
+    end(move r)
+}
+
+/// The test layout, whose button also has a double tap and a long press.
+priv fn rich_layout() -> bloodpad.core.Layout {
+    let l = test_layout()
+    l.layers[0].zones[1].double = .Some(.Media(.Previous))
+    l.layers[0].zones[1].long = .Some(.Media(.Mute))
+    l
+}
+
+test "a tap that waits for a second one goes out when the key goes up, and after no other end" {
+    let next = "{\"do\":\"media\",\"key\":\"next\"} by next"
+    for i in 0..bloodpad.core.Lease.REASONS.len() + 5 {
+        let r = rig_with(Setup { layout: rich_layout(), pressure: .Force }, 1000)
+        keys(mut r, [.RightCmd])
+        tap_next(mut r)
+        assert orders(mut r).is_empty()
+        match i {
+            0 => keys(mut r, []),
+            1 => keys(mut r, [.RightCmd, .LeftShift]),
+            2 => other_key(mut r),
+            3 => {
+                r.remote.set_on(false)
+                tick(mut r)
+            },
+            // Off, and the key at the same moment.
+            4 => {
+                r.remote.set_on(false)
+                keys(mut r, [])
+            },
+            _ => revoke(mut r, bloodpad.core.Lease.REASONS[i - 5]),
+        }
+        let got = orders(mut r)
+        assert if i == 0 { got == [next.clone()] } else { got.is_empty() }
+        r.remote.set_on(true)
+        keys(mut r, [])
+        for _ in 0..20u64 {
+            r.now += 50 * MS
+            tick(mut r)
+        }
+        keys(mut r, [.RightCmd])
+        assert orders(mut r).is_empty() && r.frozen
+        // In the next hold it is a first tap again.
+        tap_next(mut r)
+        assert orders(mut r).is_empty()
+        r.now += 24 * MS
+        tap_next(mut r)
+        assert orders(mut r) == ["{\"do\":\"media\",\"key\":\"previous\"} by next"]
+        end(move r)
+    }
+}
+
+test "each strength has its tick, and off has none" {
+    for strength in [bloodpad.core.HapticStrength.Off, .Light, .Medium, .Strong] {
+        let r = rig_with(Setup { layout: test_layout(), pressure: .Force, haptics: strength }, 1000)
+        keys(mut r, [.RightCmd])
+        slide_up(mut r)
+        assert (r.ticks > 0) == (strength != .Off) && r.tick_id == bloodpad.platform.tick_for(strength)
+        end(move r)
+    }
+}
+
+test "a slider that presses keys gives its steps with its own keys, before the end of the hold" {
+    let l = test_layout()
+    let seek = bloodpad.core.Zone { controls: .Some(.Keys), up: .Some("right"), down: .Some("left"), ..l.layers[0].zones[0].clone() }
+    l.layers[0].zones[0] = seek.clone()
+    l.layers[0].zones.push(bloodpad.core.Zone {
+        name: "undo", rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.1, h: 1.0 }, up: .Some("cmd+shift+z"), down: .Some("cmd+z"), ..seek
+    })
+    let r = rig_with(Setup { layout: l, pressure: .Force }, 1000)
+    for hold in 1..=2u64 {
+        keys(mut r, [.RightCmd])
+        slide_up(mut r)
+        assert r.ticks > 0 && look(mut r) && r.picture.lost == 0
+        assert r.picture.slide is .Some(s) && s.control == .Keys && s.steps == 6
+        let got = orders(mut r)
+        assert !got.is_empty() && got.all({ o => o.starts_with("keys of 0.0 ") && o.ends_with(" x right | left") })
+        trace_path(mut r, [(0.05, 0.2), (0.05, 0.8)], true)
+        let slides = r.s.sink.orders.len()
+        assert r.s.sink.ends.len() == hold - 1
+        keys(mut r, [])
+        assert r.s.sink.ends.len() == hold && r.s.sink.ends[hold - 1] == slides
+        let back = orders(mut r)
+        assert !back.is_empty() && back.all({ o => o.starts_with("keys of 0.3 -") && o.ends_with(" x cmd+shift+z | cmd+z") })
+    }
+    end(move r)
+}

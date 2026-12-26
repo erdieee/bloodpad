@@ -1,0 +1,51 @@
+/// What a session wants done, and where it goes.
+namespace bloodpad.session
+
+/// Why an action has to run, for logs and the viewer.
+@derive(Eq, std.Show)
+pub enum Cause { Button { zone: str }, Shape { name: str, score: f64 } }
+
+/// `at_ns` is the time of the touch, on the clock of `Machine.now_ns`.
+@derive(Eq, std.Show)
+pub enum Order {
+    Act { action: bloodpad.core.Action, cause: Cause, at_ns: u64 },
+    /// `steps` steps of size `step`; more than 0 is up or right.
+    Slide { control: bloodpad.core.Control, steps: i64, step: f64, at_ns: u64 },
+    /// The same for a slider that presses keys: `up` or `down` once for each step, written as in `Action.Keys`. Within a hold,
+    /// `zone` tells several sliders apart.
+    SlideKeys { zone: bloodpad.core.ZoneId, up: str, down: str, steps: i64, at_ns: u64 },
+    /// The layer closed, for whatever reason. After every slide of its hold, and before any of the next one.
+    HoldEnded { at_ns: u64 },
+}
+
+/// Takes what a session wants done. All calls come from the touch task, while the pointer may be frozen: they must not
+/// wait, and must not trap.
+pub trait OrderSink {
+    /// False when there is no room. Then the order is lost, and counted in `Picture.lost`. Only `HoldEnded` is offered again.
+    fn offer(mut s: Self, move order: Order) -> bool
+    /// Everything the engine says, before the session acts on it. For logs.
+    fn saw(mut s: Self, at_ns: u64, engine: bloodpad.core.Engine, output: bloodpad.core.Output) {}
+    /// What a finished stroke was taken for. For logs.
+    fn judged(mut s: Self, at_ns: u64, result: bloodpad.core.StrokeResult) {}
+    /// The session is over.
+    fn close(move s: Self)
+}
+
+/// How many orders can wait in a queue made with `order_queue`.
+pub const MOST_ORDERS: u64 = 64
+
+/// Puts orders into a bounded channel, which takes no lock while it is used this way. One task has to read the other end,
+/// and hand on what it gets to `bloodpad.actions`.
+pub struct OrderQueue { priv orders: std.sync.Sink<Order> }
+
+pub fn order_queue() -> std.sync.Channel<Order> { std.sync.Channel.new<Order>(MOST_ORDERS) }
+
+pub fn OrderQueue.new(orders: std.sync.Channel<Order>) -> OrderQueue { OrderQueue { orders: orders.sink() } }
+
+impl OrderSink for OrderQueue {
+    fn offer(mut s: Self, move order: Order) -> bool { s.orders.try_send(move order) is .Ok(_) }
+    fn close(move s: Self) {
+        let OrderQueue { orders } = move s
+        std.sync.Sink.release(move orders)
+    }
+}

@@ -1,0 +1,306 @@
+/// Feeds the engine with what `bloodpad.platform` sees, and turns what the engine says into a freeze, haptic ticks, orders
+/// and a picture. Everything here runs on the touch task while the pointer may be frozen: nothing waits, and no input may
+/// trap. What it keeps has a fixed size.
+namespace bloodpad.session
+
+pub struct Session<S> {
+    priv board: Shared<Board>,
+    priv sink: S,
+    priv ready: Ready,
+    priv box: bloodpad.core.Outbox,
+    /// What the engine was last told.
+    priv held: bloodpad.platform.HoldSet,
+    priv contacts: Vec<bloodpad.core.Contact>,
+    priv front_app: (u64, str),
+    priv is_on: bool,
+    /// The points of the stroke that is drawn now, or was last.
+    priv stroke: Vec<bloodpad.core.Point>,
+    priv shown: Shown,
+    priv result: Option<bloodpad.core.StrokeResult>,
+    /// The end of the last hold has not been handed over yet, for want of room.
+    priv owes_end: bool,
+}
+
+/// What the picture needs beside the engine's own live state.
+priv struct Shown {
+    app: u64 = 0,
+    opened: u64 = 0,
+    closed: u64 = 0,
+    revoked: u64 = 0,
+    slides: u64 = 0,
+    slide: Option<Slide> = .None,
+    presses: u64 = 0,
+    pressed: u64 = 0,
+    pressed_in: u64 = 0,
+    strokes: u64 = 0,
+    is_drawing: bool = false,
+    /// Points of the stroke that are in the picture already.
+    points: u64 = 0,
+    shapes: u64 = 0,
+    lost: u64 = 0,
+    /// The picture is out of date.
+    is_stale: bool = true,
+}
+
+/// A session for `Control.run`, and the end that the app keeps. It starts switched on.
+pub fn connect<S: ?Discard + OrderSink + std.Portable>(move setup: Setup, move sink: S) -> (Session<S>, Remote) {
+    let layout = setup.layout.clone()
+    let ready = make_ready(move setup, 1)
+    let board = Shared.new(Board {
+        is_on: Atomic.new<bool>(true),
+        has_mail: Atomic.new<bool>(false),
+        mail: Mutex.new(Mail {}),
+        names: Mutex.new(Names { layouts: [(1, layout)], apps: [], revision: 1, app: 0 }),
+        canvas: new_canvas(),
+        revision: Atomic.new<u64>(1),
+        app: Atomic.new<u64>(0),
+    })
+    let remote = Remote { board: board.share() }
+    let session = Session {
+        board,
+        sink,
+        ready,
+        box: bloodpad.core.Outbox.new(),
+        held: bloodpad.platform.HoldSet {},
+        contacts: Vec.with_capacity(bloodpad.core.MOST_CONTACTS),
+        front_app: (0, ""),
+        is_on: true,
+        stroke: Vec.with_capacity(MOST_POINTS),
+        shown: Shown {},
+        result: .None,
+        owes_end: false,
+    }
+    session.publish()
+    (move session, move remote)
+}
+
+/// Lets go of what the session shares. Not on the touch task while the pointer is frozen.
+pub fn Session.close<S: ?Discard + OrderSink>(move s: Session<S>) {
+    let Session { board, sink, ready: _, box, held: _, contacts: _, front_app: _, is_on: _, stroke: _, shown: _, result: _, owes_end } = move s
+    // The run can end in the middle of a hold.
+    if owes_end || box.live.layer is .Some(_) { let _ = sink.offer(.HoldEnded { at_ns: 0 }) }
+    OrderSink.close(move sink)
+    leave_board(move board)
+}
+
+/// Hands over the end of the last hold, if that is still to be done. False when there is no room.
+priv fn Session.pay_end<S: ?Discard + OrderSink>(mut s: Session<S>, at_ns: u64) -> bool {
+    if s.owes_end && s.sink.offer(.HoldEnded { at_ns }) { s.owes_end = false }
+    !s.owes_end
+}
+
+/// Gives the engine one input. Unless `quiet`, acts on what comes out.
+priv fn Session.step<S: ?Discard + OrderSink>(mut s: Session<S>, move event: bloodpad.core.Event, at_ns: u64, quiet: bool, mut answer: bloodpad.platform.Answer) {
+    let input = bloodpad.core.Input { at_ns, event }
+    s.ready.engine.step(input, mut s.box)
+    if input.event is .Frame(_) {
+        // The list is used again for the next frame.
+        if move input.event is .Frame(contacts) { s.contacts = move contacts }
+    }
+    s.shown.is_stale = true
+    if quiet { return }
+    for i in 0..s.box.events.len() {
+        let output = s.box.events[i]
+        s.sink.saw(at_ns, s.ready.engine, output)
+        match output {
+            .LayerOpened(_) => {
+                // It opens for the app that the engine knows, which may have come in this same turn.
+                s.shown.app = s.front_app.0
+                answer.pointer = .Freeze
+                s.shown.opened = s.shown.opened.wrapping_add(1)
+                s.shown.slide = .None
+            },
+            .LayerClosed { layer: _, reason } => {
+                answer.pointer = .Release
+                s.shown.closed = closing_code(reason)
+                s.owes_end = true
+                let _ = s.pay_end(at_ns)
+            },
+            .Slid { zone, control, steps, step } => {
+                let before: i64 = if s.shown.slide is .Some(last) && last.zone == zone.zone { last.steps } else { 0 }
+                s.shown.slide = .Some(Slide { zone: zone.zone, control, steps: before.wrapping_add(steps), step })
+                s.shown.slides = s.shown.slides.wrapping_add(1)
+                let order = Order.Slide { control, steps, step, at_ns }
+                if control is .Keys && s.ready.engine.zone(zone) is .Some(z) {
+                    order = .SlideKeys { zone, up: z.up.clone() ?? "", down: z.down.clone() ?? "", steps, at_ns }
+                }
+                if !s.pay_end(at_ns) || !s.sink.offer(move order) { s.shown.lost = s.shown.lost.wrapping_add(1) }
+            },
+            .HapticTick => {
+                let id = bloodpad.platform.tick_for(s.ready.haptics)
+                if id is .Some(_) {
+                    answer.tick = true
+                    answer.tick_id = id
+                }
+            },
+            .Pressed { zone, action, how: _ } => {
+                s.shown.presses = s.shown.presses.wrapping_add(1)
+                s.shown.pressed = zone.zone.wrapping_add(1)
+                // The layer may be closed, and another app in front, by the time somebody looks.
+                s.shown.pressed_in = s.shown.app << 16 | (zone.layer.wrapping_add(1) & 0xffff)
+                let name = if s.ready.engine.zone(zone) is .Some(z) { z.name.clone() } else { "" }
+                if !s.sink.offer(.Act { action: action.clone(), cause: .Button(name), at_ns }) { s.shown.lost = s.shown.lost.wrapping_add(1) }
+            },
+            .StrokeStarted { zone: _, at } => {
+                s.stroke.clear()
+                s.stroke.push(at)
+                s.shown.points = 0
+                s.shown.is_drawing = true
+                s.shown.strokes = s.shown.strokes.wrapping_add(1)
+            },
+            .StrokePoint(at) => if s.stroke.len() < MOST_POINTS { s.stroke.push(at) },
+            .StrokeEnded { zone, how } => {
+                s.shown.is_drawing = false
+                s.shown.shapes = s.shown.shapes.wrapping_add(1)
+                let result: bloodpad.core.StrokeResult = if s.ready.engine.layer(zone.layer) is .Some(layer) {
+                    layer.finish_stroke(s.ready.shapes, s.stroke.view_of(), how, s.ready.settings, s.ready.limits)
+                } else {
+                    .Nothing(.NotLifted(how))
+                }
+                s.sink.judged(at_ns, result)
+                if result is .Act { shape, score, action } {
+                    let cause = Cause.Shape { name: shape.clone(), score }
+                    if !s.sink.offer(.Act { action: action.clone(), cause, at_ns }) { s.shown.lost = s.shown.lost.wrapping_add(1) }
+                }
+                s.result = .Some(result)
+            },
+        }
+    }
+}
+
+/// Follows the switch, and takes what came from the app.
+priv fn Session.catch_up<S: ?Discard + OrderSink>(mut s: Session<S>, now: u64, mut answer: bloodpad.platform.Answer) {
+    let on = s.board.with { b => b.is_on.load(.SeqCst) }
+    if on != s.is_on {
+        // Closes the layer, and none opens until the keys are up.
+        if s.is_on { s.step(.HoldRevoked, now, false, mut answer) }
+        s.is_on = on
+        s.shown.is_stale = true
+    }
+    let may_swap = s.held.is_empty()
+    let Mail { next, front_app } = s.board.with { b => fetch_mail(b, may_swap) }
+    if move next is .Some(ready) {
+        s.ready = move ready
+        // Its layers have other numbers.
+        s.shown.pressed_in = 0
+        s.step(.FrontApp(s.front_app.1.clone()), now, true, mut answer)
+        // It has to know which fingers are there already: they belong to no zone.
+        let fingers = std.mem.replace(mut s.contacts, [])
+        s.step(.Frame(move fingers), now, true, mut answer)
+    }
+    if move front_app is .Some(app) {
+        s.front_app = move app
+        s.step(.FrontApp(s.front_app.1.clone()), now, true, mut answer)
+    }
+}
+
+/// Puts the state into the picture, if it changed.
+priv fn Session.publish<S: ?Discard + OrderSink>(mut s: Session<S>) {
+    if !s.shown.is_stale { return }
+    s.shown.is_stale = false
+    // An open layer still is as it was for the app in front when it opened.
+    if s.box.live.layer is .None { s.shown.app = s.front_app.0 }
+    let shown = s.shown
+    s.board.with { b =>
+        b.revision.store(s.ready.revision, .SeqCst)
+        b.app.store(shown.app, .SeqCst)
+        begin_drawing(b.canvas)
+        put(b.canvas, AT_ON, if s.is_on { 1 } else { 0 })
+        put(b.canvas, AT_HELD, s.held.bits.to_u64())
+        put(b.canvas, AT_REVISION, s.ready.revision)
+        put(b.canvas, AT_APP, shown.app)
+        put(b.canvas, AT_LAYER, if s.box.live.layer is .Some(i) { i.wrapping_add(1) } else { 0 })
+        put(b.canvas, AT_OPENED, shown.opened)
+        put(b.canvas, AT_CLOSED, shown.closed)
+        put(b.canvas, AT_REVOKED, shown.revoked)
+        let count = std.num.min(s.box.live.touches.len(), bloodpad.core.MOST_CONTACTS)
+        put(b.canvas, AT_TOUCHES, count)
+        for i in 0..count {
+            let t = s.box.live.touches[i]
+            let at = AT_TOUCH + i * TOUCH_WORDS
+            put(b.canvas, at, t.at.x.to_bits())
+            put(b.canvas, at + 1, t.at.y.to_bits())
+            put(b.canvas, at + 2, pressure_at(s.contacts.view_of(), t.at).to_bits())
+            let zone = if t.zone is .Some(z) { std.num.min(z, 0xffff_ffff) + 1 } else { 0 }
+            put(b.canvas, at + 3, zone << 2 | (if t.is_palm { 2 } else { 0 }) | (if t.is_firm { 1 } else { 0 }))
+        }
+        put(b.canvas, AT_SLIDES, shown.slides)
+        if shown.slide is .Some(l) {
+            put(b.canvas, AT_SLIDE, l.zone.wrapping_add(1))
+            put(b.canvas, AT_SLIDE + 1, control_code(l.control))
+            put(b.canvas, AT_SLIDE + 2, l.steps.to_u64())
+            put(b.canvas, AT_SLIDE + 3, l.step.to_bits())
+        } else {
+            put(b.canvas, AT_SLIDE, 0)
+        }
+        put(b.canvas, AT_PRESSES, shown.presses)
+        put(b.canvas, AT_PRESSED, shown.pressed)
+        put(b.canvas, AT_PRESSED_IN, shown.pressed_in)
+        put(b.canvas, AT_STROKES, shown.strokes)
+        for i in shown.points..s.stroke.len() { put(b.canvas, AT_STROKE + i, packed(s.stroke[i])) }
+        put(b.canvas, AT_POINTS, s.stroke.len())
+        put(b.canvas, AT_DRAWING, if shown.is_drawing { 1 } else { 0 })
+        put(b.canvas, AT_SHAPES, shown.shapes)
+        if s.result is .Some(r) { put_seen(b.canvas, r) }
+        put(b.canvas, AT_LOST, shown.lost)
+        end_drawing(b.canvas)
+    }
+    s.shown.points = s.stroke.len()
+    s.result = .None
+}
+
+/// The pressure of the contact at `at`. The engine's live touches don't say which contact they are.
+priv fn pressure_at(contacts: [bloodpad.core.Contact], at: bloodpad.core.Point) -> f64 {
+    for c in contacts {
+        if c.at.on_pad() is .Some(p) && p == at { return c.pressure }
+    }
+    0.0
+}
+
+impl<S: ?Discard + OrderSink> bloodpad.platform.Consumer for Session<S> {
+    fn keys(mut c: Self, held: bloodpad.platform.HoldSet, at_ns: u64) -> bloodpad.platform.Answer {
+        let answer = bloodpad.platform.Answer {}
+        c.catch_up(at_ns, mut answer)
+        c.held = held
+        c.step(.Keys(mods_of(held)), at_ns, !c.is_on, mut answer)
+        // The engine follows the keys, but opens nothing before all are up.
+        if !c.is_on { c.step(.HoldRevoked, at_ns, true, mut answer) }
+        c.publish()
+        answer
+    }
+    fn other_key(mut c: Self, at_ns: u64) -> bloodpad.platform.Answer {
+        let answer = bloodpad.platform.Answer {}
+        c.step(.OtherKey, at_ns, !c.is_on, mut answer)
+        c.publish()
+        answer
+    }
+    fn revoked(mut c: Self, why: bloodpad.core.Lease.Reason, now: u64) -> bloodpad.platform.Answer {
+        let answer = bloodpad.platform.Answer {}
+        c.shown.revoked = why.code().wrapping_add(1)
+        c.step(.HoldRevoked, now, !c.is_on, mut answer)
+        c.publish()
+        answer
+    }
+    fn touches(mut c: Self, frame: bloodpad.platform.Frame) -> bloodpad.platform.Answer {
+        let answer = bloodpad.platform.Answer {}
+        let contacts = std.mem.replace(mut c.contacts, [])
+        contacts.clear()
+        for t in frame.contacts { contacts.push(c.ready.pressure.contact(t)) }
+        c.step(.Frame(move contacts), frame.at_ns, !c.is_on, mut answer)
+        c.publish()
+        answer
+    }
+    fn tick(mut c: Self, now: u64) -> bloodpad.platform.Answer {
+        let answer = bloodpad.platform.Answer {}
+        c.catch_up(now, mut answer)
+        let _ = c.pay_end(now)
+        let was_stale = c.shown.is_stale
+        let before = c.box.live.touches.len()
+        c.step(.Tick, now, !c.is_on, mut answer)
+        // Most ticks change nothing.
+        c.shown.is_stale = was_stale || !c.box.events.is_empty() || c.box.live.touches.len() != before
+        c.publish()
+        answer
+    }
+    fn close(move c: Self) { Session.close(move c) }
+}

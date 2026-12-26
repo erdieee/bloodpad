@@ -1,0 +1,194 @@
+/// A pretend platform for the tests: it calls the session as the touch task does, and keeps track of the pointer.
+namespace bloodpad.session
+
+priv const MS: u64 = 1_000_000
+
+/// Keeps the first `room` orders as text. `ends` says after how many of them a hold ended.
+priv struct Basket { room: u64, orders: Vec<str>, log: Vec<str>, ends: Vec<u64> = [] }
+
+impl OrderSink for Basket {
+    fn offer(mut s: Self, move order: Order) -> bool {
+        if s.orders.len() >= s.room { return false }
+        if order is .HoldEnded { .. } {
+            s.ends.push(s.orders.len())
+            return true
+        }
+        s.orders.push(match order {
+            .Act { action, cause, at_ns: _ } => "${std.json.encode(action)} by ${match cause {
+                .Button(zone) => zone.clone(),
+                .Shape { name, score: _ } => "shape $name",
+            }}",
+            .Slide { control, steps, step, at_ns: _ } => "$control $steps x $step",
+            .SlideKeys { zone, up, down, steps, at_ns: _ } => "keys of ${zone.layer}.${zone.zone} $steps x $up | $down",
+            .HoldEnded { .. } => "",
+        })
+        true
+    }
+    fn judged(mut s: Self, at_ns: u64, result: bloodpad.core.StrokeResult) {
+        s.log.push(match result {
+            .Act { shape, score: _, action: _ } => shape.clone(),
+            .Nothing(why) => "$why",
+        })
+    }
+    fn close(move s: Self) {}
+}
+
+priv fn zone(name: str, kind: bloodpad.core.Kind, x: f64, y: f64, w: f64, h: f64) -> bloodpad.core.Zone {
+    bloodpad.core.Zone { name: name.clone(), kind, rect: bloodpad.core.Rect { x, y, w, h }, fine: false }
+}
+
+/// Right Cmd: a volume slider on the right, a button at the top and a canvas. Fn and left Option: a scroll slider.
+/// In Safari the button does something else.
+priv fn test_layout() -> bloodpad.core.Layout {
+    let volume = zone("volume", .Slider, 0.9, 0.0, 0.1, 1.0)
+    volume.controls = .Some(.Volume)
+    volume.step = 0.1
+    let next = zone("next", .Button, 0.4, 0.0, 0.2, 0.18)
+    next.action = .Some(.Media(.Next))
+    let canvas = zone("canvas", .Draw, 0.1, 0.2, 0.7, 0.8)
+    let scroll = zone("scroll", .Slider, 0.0, 0.0, 1.0, 0.5)
+    scroll.controls = .Some(.Scroll)
+    bloodpad.core.Layout {
+        version: 1,
+        layers: [
+            bloodpad.core.Layer {
+                name: "media", hold: [.RightCmd], zones: [volume, next, canvas],
+                shapes: [
+                    bloodpad.core.Shape { shape: "circle", action: .OpenApp("Safari") },
+                    bloodpad.core.Shape { shape: "check", action: .Macro("new_note") },
+                ],
+            },
+            bloodpad.core.Layer { name: "move", hold: [.Fn, .LeftOption], zones: [scroll], shapes: [] },
+        ],
+        apps: [bloodpad.core.App {
+            name: "safari", bundle_id: "com.apple.Safari",
+            layers: [bloodpad.core.LayerChange {
+                name: "media", remove: [], shapes: [],
+                zones: [bloodpad.core.ZoneChange { name: "next", action: .Some(.Keys("cmd+t")) }],
+            }],
+        }],
+        macros: [],
+    }
+}
+
+priv struct Rig {
+    s: Session<Basket>,
+    remote: Remote,
+    now: u64 = 5_000_000_000,
+    /// What the platform would do with the answers.
+    frozen: bool = false,
+    freezes: u64 = 0,
+    ticks: u64 = 0,
+    /// Which one the last tick was.
+    tick_id: Option<u32> = .None,
+    picture: Picture,
+}
+
+priv fn rig_with(move setup: Setup, room: u64) -> Rig {
+    let (s, remote) = connect(move setup, Basket { room, orders: [], log: [] })
+    Rig { s: move s, remote: move remote, picture: Picture.new() }
+}
+
+priv fn rig() -> Rig { rig_with(Setup { layout: test_layout(), pressure: .Force }, 1000) }
+
+priv fn end(move r: Rig) {
+    let Rig { s, remote, now: _, frozen: _, freezes: _, ticks: _, tick_id: _, picture: _ } = move r
+    s.close()
+    remote.close()
+}
+
+priv fn obey(mut r: Rig, a: bloodpad.platform.Answer) {
+    match a.pointer {
+        .Keep => {}
+        .Freeze => {
+            r.frozen = true
+            r.freezes += 1
+        }
+        .Release => r.frozen = false
+    }
+    if a.tick {
+        r.ticks += 1
+        r.tick_id = a.tick_id
+    }
+}
+
+/// The hold keys are now `keys`.
+priv fn keys(mut r: Rig, keys: [bloodpad.platform.HoldKey]) {
+    r.now += MS
+    // macOS ends a freeze itself with every change.
+    r.frozen = false
+    let a = bloodpad.platform.Consumer.keys(mut r.s, bloodpad.platform.HoldSet.of(keys), r.now)
+    obey(mut r, a)
+}
+
+priv fn other_key(mut r: Rig) {
+    r.now += MS
+    let a = bloodpad.platform.Consumer.other_key(mut r.s, r.now)
+    obey(mut r, a)
+}
+
+priv fn revoke(mut r: Rig, why: bloodpad.core.Lease.Reason) {
+    r.now += MS
+    let a = bloodpad.platform.Consumer.revoked(mut r.s, why, r.now)
+    obey(mut r, a)
+}
+
+priv fn tick(mut r: Rig) {
+    r.now += MS
+    let a = bloodpad.platform.Consumer.tick(mut r.s, r.now)
+    obey(mut r, a)
+}
+
+/// One finger is at each of these places, pressed with `force`.
+priv fn press(mut r: Rig, fingers: [(f64, f64)], force: f32) {
+    r.now += 8 * MS
+    let contacts: Vec<bloodpad.platform.Contact> = []
+    for i in 0..fingers.len() {
+        contacts.push(bloodpad.platform.Contact {
+            id: (i + 1).to_i32(), x: fingers[i].0, y: fingers[i].1, size: 0.5, major: 9.0, minor: 8.0, angle: 0.0, density: 0.5, force,
+        })
+    }
+    let a = bloodpad.platform.Consumer.touches(mut r.s, bloodpad.platform.Frame { at_ns: r.now, contacts })
+    obey(mut r, a)
+}
+
+priv fn touch(mut r: Rig, fingers: [(f64, f64)]) { press(mut r, fingers, 0.5) }
+
+/// One finger lands, goes through all these places in small steps, and lifts if `lifts`.
+priv fn trace_path(mut r: Rig, path: [(f64, f64)], lifts: bool) {
+    for i in 0..path.len() {
+        let to = path[i]
+        let from = path[i.saturating_sub(1)]
+        for k in 1..=12u64 {
+            let part = k.to_f64() / 12.0
+            touch(mut r, [(from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part)])
+        }
+    }
+    if lifts { touch(mut r, []) }
+}
+
+/// Up the volume slider: always the same six steps.
+priv fn slide_up(mut r: Rig) { trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], true) }
+
+priv fn tap_next(mut r: Rig) {
+    for _ in 0..5u64 { touch(mut r, [(0.5, 0.1)]) }
+    touch(mut r, [])
+}
+
+/// A check mark on the canvas.
+priv fn draw_check(mut r: Rig, lifts: bool) { trace_path(mut r, [(0.25, 0.6), (0.35, 0.85), (0.6, 0.3)], lifts) }
+
+/// The orders since the last call.
+priv fn orders(mut r: Rig) -> Vec<str> { std.mem.replace(mut r.s.sink.orders, []) }
+
+/// The slider steps in `orders`, added up.
+priv fn steps_in(orders: Vec<str>) -> i64 {
+    let sum: i64 = 0
+    for o in orders {
+        let words = o.split_whitespace()
+        if words.len() == 4 { sum += std.num.parse_i64(words[1]) ?? 0 }
+    }
+    sum
+}
+
+priv fn look(mut r: Rig) -> bool { r.remote.look(mut r.picture) }

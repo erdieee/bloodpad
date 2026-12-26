@@ -1,0 +1,152 @@
+/// The other end of a session: what the app uses, from any thread but the touch task's.
+namespace bloodpad.session
+
+/// Between the app and the touch task.
+priv struct Mail { next: Option<Ready> = .None, front_app: Option<(u64, str)> = .None }
+
+/// What the numbers in a `Picture` stand for. The touch task never looks at it.
+priv struct Names { layouts: Vec<(u64, bloodpad.core.Layout)>, apps: Vec<(u64, str)>, revision: u64, app: u64 }
+
+/// What both ends share. The touch task only uses atomics, and `mail` when nobody else has it right now.
+priv struct Board {
+    is_on: Atomic<bool>,
+    has_mail: Atomic<bool>,
+    mail: Mutex<Mail>,
+    names: Mutex<Names>,
+    canvas: Canvas,
+    /// The setup and the front app that the touch task works with.
+    revision: Atomic<u64>,
+    app: Atomic<u64>,
+}
+
+/// The front apps and layouts that are remembered at most.
+priv const MOST_NAMES: u64 = 32
+
+/// Has to be closed with `Remote.close`.
+pub struct Remote { priv board: Shared<Board> }
+
+/// Another one, for another thread.
+pub fn Remote.share(r: Remote) -> Remote { Remote { board: r.board.share() } }
+
+pub fn Remote.close(move r: Remote) {
+    let Remote { board } = move r
+    leave_board(move board)
+}
+
+priv fn leave_board(move board: Shared<Board>) {
+    board.release_with { move b =>
+        let Board { mail, names, canvas: _, is_on: _, has_mail: _, revision: _, app: _ } = move b
+        let _ = Mutex.into_inner(move mail)
+        let _ = Mutex.into_inner(move names)
+    }
+}
+
+/// Off: nothing freezes and nothing is done, within 50 ms. Turned on while a hold key is down, it starts with the next press.
+pub fn Remote.set_on(r: Remote, on: bool) { r.board.with { b => b.is_on.store(on, .SeqCst) } }
+
+pub fn Remote.is_on(r: Remote) -> bool { r.board.with { b => b.is_on.load(.SeqCst) } }
+
+/// Hands over new layouts, settings and shapes. The session takes them when no hold key is down; of several, only the
+/// last one. Takes a few ms.
+pub fn Remote.replace(r: Remote, move setup: Setup) {
+    let layout = setup.layout.clone()
+    let revision = r.board.with { b => next_revision(b) }
+    // The slow part, without any lock.
+    let ready = Option.Some(make_ready(move setup, revision))
+    r.board.with { b => remember_layout(b, revision, layout) }
+    r.board.with { b => post_setup(b, revision, mut ready) }
+}
+
+/// Tells which app is in front now. An open layer stays as it is until it closes.
+pub fn Remote.front_app(r: Remote, bundle_id: str) {
+    let number = r.board.with { b => remember_app(b, bundle_id) }
+    r.board.with { b => post_app(b, number, bundle_id) }
+}
+
+priv fn next_revision(b: Board) -> u64 {
+    b.names.with { mut n =>
+        n.revision += 1
+        n.revision
+    }
+}
+
+priv fn remember_layout(b: Board, revision: u64, layout: bloodpad.core.Layout) {
+    let in_use = b.revision.load(.SeqCst)
+    b.names.with { mut n =>
+        n.layouts.retain { l => l.0 >= in_use }
+        if n.layouts.len() >= MOST_NAMES { n.layouts.truncate(1) }
+        n.layouts.push((revision, layout.clone()))
+    }
+}
+
+priv fn remember_app(b: Board, bundle_id: str) -> u64 {
+    let in_use = b.app.load(.SeqCst)
+    b.names.with { mut n =>
+        n.app += 1
+        n.apps.retain { a => a.0 >= in_use }
+        if n.apps.len() >= MOST_NAMES { n.apps.truncate(1) }
+        n.apps.push((n.app, bundle_id.clone()))
+        n.app
+    }
+}
+
+/// Two threads may do this at once. Then the later number stays.
+priv fn post_setup(b: Board, revision: u64, mut ready: Option<Ready>) {
+    b.mail.with { mut m =>
+        let is_later = if m.next is .Some(other) { other.revision < revision } else { true }
+        if is_later { m.next = std.mem.replace(mut ready, .None) }
+        b.has_mail.store(true, .SeqCst)
+    }
+}
+
+priv fn post_app(b: Board, number: u64, bundle_id: str) {
+    b.mail.with { mut m =>
+        let is_later = if m.front_app is .Some(other) { other.0 < number } else { true }
+        if is_later { m.front_app = .Some((number, bundle_id.clone())) }
+        b.has_mail.store(true, .SeqCst)
+    }
+}
+
+/// Brings `p` up to date without holding up the touch task. False when there is nothing new.
+pub fn Remote.look(r: Remote, mut p: Picture) -> bool {
+    if !r.board.with({ b => copy_words(b.canvas, mut p) }) { return false }
+    decode_picture(mut p)
+    true
+}
+
+/// The layer that is open in `p`, as it is for the app in front. `None` if there is none.
+pub fn Remote.layer(r: Remote, p: Picture) -> Option<bloodpad.core.Layer> { r.layer_at(p.layer?, p.revision, p.app) }
+
+/// The layer that `p.pressed` is in, open or not. `None` if no button was pressed yet.
+pub fn Remote.pressed_layer(r: Remote, p: Picture) -> Option<bloodpad.core.Layer> { r.layer_at(p.pressed_layer?, p.revision, p.pressed_app) }
+
+priv fn Remote.layer_at(r: Remote, index: u64, revision: u64, app: u64) -> Option<bloodpad.core.Layer> {
+    let layers = r.board.with { b => layers_in(b, revision, app) }
+    if index < layers.len() { .Some(layers[index].clone()) } else { .None }
+}
+
+priv fn layers_in(b: Board, revision: u64, app: u64) -> Vec<bloodpad.core.Layer> {
+    b.names.with { mut n =>
+        let name = ""
+        for a in n.apps {
+            if a.0 == app { name = a.1.clone() }
+        }
+        let layers: Vec<bloodpad.core.Layer> = []
+        for l in n.layouts {
+            if l.0 == revision { layers = l.1.layers_for(name) }
+        }
+        layers
+    }
+}
+
+/// What came in the mail. A setup stays there until `may_swap`. Never waits: if the app is just putting something in, the
+/// next turn gets it.
+priv fn fetch_mail(b: Board, may_swap: bool) -> Mail {
+    if !b.has_mail.load(.SeqCst) { return Mail {} }
+    b.mail.try_with({ mut m =>
+        let front_app = std.mem.replace(mut m.front_app, .None)
+        let next: Option<Ready> = if may_swap { std.mem.replace(mut m.next, .None) } else { .None }
+        b.has_mail.store(m.next is .Some(_), .SeqCst)
+        Mail { next, front_app }
+    }) ?? Mail {}
+}

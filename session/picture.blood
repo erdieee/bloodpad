@@ -1,0 +1,311 @@
+/// The latest state for the overlay and the viewer.
+///
+/// The touch task writes it as plain numbers into atomics and never waits. A reader copies them and looks at a version
+/// before and after: if the touch task wrote in between, it copies again.
+namespace bloodpad.session
+
+@derive(Copy, Eq, std.Show)
+pub struct Touch {
+    pub at: bloodpad.core.Point,
+    pub pressure: f64,
+    /// A place in the open layer's `zones`. `None` while it isn't decided, and for touches that belong to none.
+    pub zone: Option<u64>,
+    pub is_firm: bool,
+    pub is_palm: bool,
+}
+
+/// The slider that moved last.
+@derive(Copy, Eq, std.Show)
+pub struct Slide {
+    pub zone: u64,
+    pub control: bloodpad.core.Control,
+    /// All steps on this slider since the layer opened or another slider moved.
+    pub steps: i64,
+    pub step: f64,
+}
+
+/// What the last stroke was taken for. Names are cut after 32 bytes.
+@derive(Eq, std.Show)
+pub enum Seen {
+    Recognized { name: str, score: f64 },
+    TooShort,
+    /// `nearest` is empty when nothing looks like it at all.
+    NoMatch { nearest: str, score: f64 },
+    /// It looks more like a shape that the layer doesn't use.
+    OtherShape { name: str, score: f64 },
+    TooClose { first: str, second: str, margin: f64 },
+    /// It was cancelled or got too long.
+    NotWhole,
+}
+
+/// Make one with `Picture.new` and give it to `Remote.look` again and again.
+pub struct Picture {
+    pub is_on: bool = false,
+    /// The hold keys that are down.
+    pub held: bloodpad.core.Mods = bloodpad.core.Mods.none(),
+    /// Which setup and which front app `layer` belongs to: see `Remote.layer`.
+    pub revision: u64 = 0,
+    pub app: u64 = 0,
+    /// The open layer.
+    pub layer: Option<u64> = .None,
+    /// Layers opened so far, and why the last one closed.
+    pub opened: u64 = 0,
+    pub closed: Option<bloodpad.core.CloseReason> = .None,
+    /// Why the pointer was let go although the keys were down, the last time that happened.
+    pub revoked: Option<bloodpad.core.Lease.Reason> = .None,
+    pub touches: Vec<Touch> = [],
+    /// Counts slider movements, and shows the last one.
+    pub slides: u64 = 0,
+    pub slide: Option<Slide> = .None,
+    /// Counts pressed buttons, and shows the zone of the last one.
+    pub presses: u64 = 0,
+    pub pressed: Option<u64> = .None,
+    /// The layer and the app that this zone belongs to, also after the layer closed: see `Remote.pressed_layer`.
+    priv pressed_layer: Option<u64> = .None,
+    priv pressed_app: u64 = 0,
+    /// Counts strokes, and shows the points of the last one, as fractions of the trackpad.
+    pub strokes: u64 = 0,
+    pub stroke: Vec<bloodpad.core.Point> = [],
+    pub is_drawing: bool = false,
+    /// Counts judged strokes, and shows the last one.
+    pub shapes: u64 = 0,
+    pub shape: Option<Seen> = .None,
+    /// Orders that were lost because the queue was full.
+    pub lost: u64 = 0,
+    priv version: u64 = 0,
+    priv raw: Vec<u64> = [],
+}
+
+pub fn Picture.new() -> Picture { Picture { raw: Vec.filled(WORDS, 0u64) } }
+
+// Where each number is. Where "or 0" can be meant, the value is one more than what it stands for.
+priv const AT_ON: u64 = 0
+priv const AT_HELD: u64 = 1
+priv const AT_REVISION: u64 = 2
+priv const AT_APP: u64 = 3
+priv const AT_LAYER: u64 = 4
+priv const AT_OPENED: u64 = 5
+priv const AT_CLOSED: u64 = 6
+priv const AT_REVOKED: u64 = 7
+priv const AT_TOUCHES: u64 = 8
+priv const AT_SLIDES: u64 = 9
+/// Zone, control, steps, step.
+priv const AT_SLIDE: u64 = 10
+priv const AT_PRESSES: u64 = 14
+priv const AT_PRESSED: u64 = 15
+priv const AT_STROKES: u64 = 16
+priv const AT_POINTS: u64 = 17
+priv const AT_DRAWING: u64 = 18
+priv const AT_SHAPES: u64 = 19
+/// Kind, score or margin, and two names.
+priv const AT_SHAPE: u64 = 20
+priv const AT_LOST: u64 = 30
+/// The layer, or 0, in the lower 16 bits, and the app above them.
+priv const AT_PRESSED_IN: u64 = 31
+priv const AT_TOUCH: u64 = 32
+priv const TOUCH_WORDS: u64 = 4
+priv const AT_STROKE: u64 = 96
+priv const WORDS: u64 = 1120
+
+priv const NAME_WORDS: u64 = 4
+
+priv struct Canvas { version: Atomic<u64>, words: Vec<Atomic<u64>> }
+
+priv fn new_canvas() -> Canvas { Canvas { version: Atomic.new<u64>(0), words: Vec.zeroed_atomic_u64(WORDS) } }
+
+/// Touch task only. An odd version means that a change is under way.
+priv fn begin_drawing(c: Canvas) { c.version.store(c.version.load(.SeqCst) | 1, .SeqCst) }
+priv fn end_drawing(c: Canvas) { c.version.store((c.version.load(.SeqCst) | 1).wrapping_add(1), .SeqCst) }
+
+priv fn put(c: Canvas, at: u64, value: u64) {
+    let words: [Atomic<u64>] = c.words.view_of()
+    if at < words.len() { words[at].store(value, .SeqCst) }
+}
+
+/// Up to 32 bytes of `name`; what is left of the space is 0.
+priv fn put_name(c: Canvas, at: u64, name: str) {
+    let bytes: [u8] = name
+    for w in 0..NAME_WORDS {
+        let word: u64 = 0
+        for b in 0..8u64 {
+            let i = w * 8 + b
+            if i < bytes.len() { word |= bytes[i].to_u64() << (b * 8) }
+        }
+        put(c, at + w, word)
+    }
+}
+
+/// Two numbers that need no more than single precision.
+priv fn packed(p: bloodpad.core.Point) -> u64 {
+    (p.x.to_f32().to_bits().to_u64() << 32) | p.y.to_f32().to_bits().to_u64()
+}
+
+priv fn put_seen(c: Canvas, result: bloodpad.core.StrokeResult) {
+    let kind: u64 = 0
+    let score: f64 = 0.0
+    let first = ""
+    let second = ""
+    match result {
+        .Act { shape, score: s, action: _ } => {
+            kind = 1
+            score = s
+            first = shape.clone()
+        },
+        .Nothing(why) => match why {
+            .NotLifted(_) => kind = 5,
+            .Unclear(what) => match what {
+                .TooShort => kind = 2,
+                .LowScore { nearest, score: s } => {
+                    kind = 3
+                    score = s
+                    if nearest is .Some(name) { first = name.clone() }
+                },
+                .OtherShape { name, score: s } => {
+                    kind = 6
+                    score = s
+                    first = name.clone()
+                },
+                .TooClose { first: a, second: b, margin } => {
+                    kind = 4
+                    score = margin
+                    first = a.clone()
+                    second = b.clone()
+                },
+            },
+        },
+    }
+    put(c, AT_SHAPE, kind)
+    put(c, AT_SHAPE + 1, score.to_bits())
+    put_name(c, AT_SHAPE + 2, first)
+    put_name(c, AT_SHAPE + 2 + NAME_WORDS, second)
+}
+
+/// How often a reader tries again before it leaves the picture as it was.
+priv const TRIES: u64 = 50
+
+/// Copies the numbers. False when nothing changed since the last time, or when the touch task was always faster.
+priv fn copy_words(c: Canvas, mut p: Picture) -> bool {
+    let words: [Atomic<u64>] = c.words.view_of()
+    for _ in 0..TRIES {
+        let version = c.version.load(.SeqCst)
+        if version == p.version && version != 0 { return false }
+        if version & 1 == 1 { continue }
+        let points: u64 = 0
+        for i in 0..std.num.min(words.len(), p.raw.len()) {
+            if i >= AT_STROKE + points { break }
+            p.raw[i] = words[i].load(.SeqCst)
+            if i == AT_POINTS { points = std.num.min(p.raw[i], MOST_POINTS) }
+        }
+        if c.version.load(.SeqCst) == version {
+            p.version = version
+            return true
+        }
+    }
+    false
+}
+
+priv fn Picture.word(p: Picture, at: u64) -> u64 { p.raw.get(at) ?? 0 }
+
+/// The number that was stored with one added, or `None` for 0.
+priv fn Picture.maybe(p: Picture, at: u64) -> Option<u64> {
+    let v = p.word(at)
+    if v == 0 { .None } else { .Some(v - 1) }
+}
+
+priv fn Picture.name(p: Picture, at: u64) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..NAME_WORDS * 8 {
+        let b = (p.word(at + i / 8) >> (i % 8 * 8)) & 255
+        if b == 0 { break }
+        bytes.push(b.to_u8())
+    }
+    // A long name may be cut in the middle of a letter.
+    for _ in 0..4u64 {
+        match try std.text.from_utf8_slice(bytes.view_of()) {
+            .Ok(name) => return name,
+            .Err(_) => bytes.truncate(bytes.len().saturating_sub(1)),
+        }
+    }
+    ""
+}
+
+/// Turns the copied numbers into what they mean.
+priv fn decode_picture(mut p: Picture) {
+    p.is_on = p.word(AT_ON) == 1
+    p.held = mods_of(bloodpad.platform.HoldSet { bits: p.word(AT_HELD).to_u16() })
+    p.revision = p.word(AT_REVISION)
+    p.app = p.word(AT_APP)
+    p.layer = p.maybe(AT_LAYER)
+    p.opened = p.word(AT_OPENED)
+    p.closed = if p.maybe(AT_CLOSED) is .Some(i) && i < CLOSINGS.len() { .Some(CLOSINGS[i]) } else { .None }
+    p.revoked = if p.maybe(AT_REVOKED) is .Some(i) { .Some(bloodpad.core.Lease.Reason.at(i)) } else { .None }
+    p.touches.clear()
+    for i in 0..std.num.min(p.word(AT_TOUCHES), bloodpad.core.MOST_CONTACTS) {
+        let at = AT_TOUCH + i * TOUCH_WORDS
+        let info = p.word(at + 3)
+        p.touches.push(Touch {
+            at: bloodpad.core.Point { x: std.f64.from_bits(p.word(at)), y: std.f64.from_bits(p.word(at + 1)) },
+            pressure: std.f64.from_bits(p.word(at + 2)),
+            zone: if info >> 2 == 0 { .None } else { .Some((info >> 2) - 1) },
+            is_firm: info & 1 == 1,
+            is_palm: info & 2 == 2,
+        })
+    }
+    p.slides = p.word(AT_SLIDES)
+    p.slide = if p.maybe(AT_SLIDE) is .Some(zone) {
+        .Some(Slide {
+            zone,
+            control: CONTROLS[std.num.min(p.word(AT_SLIDE + 1), CONTROLS.len() - 1)],
+            steps: p.word(AT_SLIDE + 2).to_i64(),
+            step: std.f64.from_bits(p.word(AT_SLIDE + 3)),
+        })
+    } else {
+        .None
+    }
+    p.presses = p.word(AT_PRESSES)
+    p.pressed = p.maybe(AT_PRESSED)
+    let pressed_in = p.word(AT_PRESSED_IN)
+    p.pressed_layer = if pressed_in & 0xffff == 0 { .None } else { .Some((pressed_in & 0xffff) - 1) }
+    p.pressed_app = pressed_in >> 16
+    p.strokes = p.word(AT_STROKES)
+    p.is_drawing = p.word(AT_DRAWING) == 1
+    p.stroke.clear()
+    for i in 0..std.num.min(p.word(AT_POINTS), MOST_POINTS) {
+        let v = p.word(AT_STROKE + i)
+        p.stroke.push(bloodpad.core.Point { x: std.f32.from_bits((v >> 32).to_u32()).to_f64(), y: std.f32.from_bits((v & 0xffff_ffff).to_u32()).to_f64() })
+    }
+    p.shapes = p.word(AT_SHAPES)
+    let score = std.f64.from_bits(p.word(AT_SHAPE + 1))
+    p.shape = match p.word(AT_SHAPE) {
+        1 => .Some(.Recognized { name: p.name(AT_SHAPE + 2), score }),
+        2 => .Some(.TooShort),
+        3 => .Some(.NoMatch { nearest: p.name(AT_SHAPE + 2), score }),
+        4 => .Some(.TooClose { first: p.name(AT_SHAPE + 2), second: p.name(AT_SHAPE + 2 + NAME_WORDS), margin: score }),
+        5 => .Some(.NotWhole),
+        6 => .Some(.OtherShape { name: p.name(AT_SHAPE + 2), score }),
+        _ => .None,
+    }
+    p.lost = p.word(AT_LOST)
+}
+
+priv const CLOSINGS: [bloodpad.core.CloseReason; 4] = [.KeyUp, .OtherModifier, .OtherKey, .Revoked]
+priv const CONTROLS: [bloodpad.core.Control; 5] = [.Volume, .Brightness, .Scroll, .Zoom, .Keys]
+
+priv fn closing_code(r: bloodpad.core.CloseReason) -> u64 {
+    match r {
+        .KeyUp => 1,
+        .OtherModifier => 2,
+        .OtherKey => 3,
+        .Revoked => 4,
+    }
+}
+
+priv fn control_code(c: bloodpad.core.Control) -> u64 {
+    match c {
+        .Volume => 0,
+        .Brightness => 1,
+        .Scroll => 2,
+        .Zoom => 3,
+        .Keys => 4,
+    }
+}

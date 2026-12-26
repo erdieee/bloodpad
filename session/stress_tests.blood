@@ -1,0 +1,142 @@
+/// Random input, many threads, long runs.
+namespace bloodpad.session
+
+priv fn random_place(mut t: std.Tape) -> f64 {
+    match t.pick(12) {
+        0 => std.f64.NAN,
+        1 => 1.0e300,
+        2 => -0.02,
+        n => n.to_f64() / 11.0,
+    }
+}
+
+test "random input never freezes without a layer, and never gives an order without one" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let r = rig()
+    let all = [
+        bloodpad.platform.HoldKey.RightCmd, .RightCmd, .RightCmd, .Fn, .LeftOption, .LeftShift, .LeftCmd,
+    ]
+    let held: Vec<bloodpad.platform.HoldKey> = []
+    for _ in 0..3000u64 {
+        let was_open = look(mut r) && r.picture.layer is .Some(_) || r.picture.layer is .Some(_)
+        match t.pick(16) {
+            0 | 1 => {
+                let key = all[t.pick(all.len())]
+                if held.contains(key) { held.retain { k => k != key } } else { held.push(key) }
+                keys(mut r, held.view_of())
+            },
+            2 => held.clear(),
+            3 => if t.pick(4) == 0 { other_key(mut r) },
+            4 => if t.pick(4) == 0 { revoke(mut r, bloodpad.core.Lease.REASONS[t.pick(16)]) },
+            5 => tick(mut r),
+            6 => if t.pick(6) == 0 { r.remote.set_on(t.pick(3) > 0) },
+            7 => if t.pick(8) == 0 { r.remote.replace(Setup { layout: if t.pick(2) == 0 { test_layout() } else { left_layout() }, pressure: .Force }) },
+            8 => r.remote.front_app(if t.pick(2) == 0 { "com.apple.Safari" } else { "" }),
+            9 => draw_check(mut r, t.pick(2) == 0),
+            10 => slide_up(mut r),
+            _ => {
+                let fingers = [(random_place(mut t), random_place(mut t)) for _ in 0..t.pick(4)]
+                press(mut r, fingers.view_of(), t.pick(4).to_f32())
+            },
+        }
+        let _ = look(mut r)
+        assert !r.frozen || r.picture.layer is .Some(_)
+        // No layer before and none after: then nothing may have happened.
+        if !was_open && !(r.picture.layer is .Some(_)) { assert r.s.sink.orders.is_empty() }
+        let _ = orders(mut r)
+    }
+    assert r.freezes > 0
+    end(move r)
+}
+
+test "frames cost no memory" {
+    let r = rig()
+    // Touches come and go for a while first.
+    for _ in 0..5u64 { slide_up(mut r) }
+    touch(mut r, [(0.3, 0.5), (0.6, 0.5)])
+    let contact = bloodpad.platform.Contact { id: 1, x: 0.3, y: 0.5, size: 0.5, major: 9.0, minor: 8.0, angle: 0.0, density: 0.5, force: 0.5 }
+    let frame = bloodpad.platform.Frame { at_ns: r.now, contacts: [contact] }
+    let _ = bloodpad.platform.Consumer.touches(mut r.s, frame)
+    let before = std.perf.heap_allocs()
+    for _ in 0..1000u64 {
+        frame.at_ns += 8 * MS
+        let _ = bloodpad.platform.Consumer.touches(mut r.s, frame)
+        let _ = bloodpad.platform.Consumer.tick(mut r.s, frame.at_ns)
+    }
+    let after = std.perf.heap_allocs()
+    assert after - before <= 10
+    end(move r)
+}
+
+/// Writes pictures whose parts all say the same number, as fast as it can.
+priv fn write_pictures(c: Canvas, stop: Atomic<bool>) -> u64 {
+    let n: u64 = 0
+    while !stop.load(.SeqCst) && n < 100_000_000 {
+        n += 1
+        begin_drawing(c)
+        for i in 0..AT_POINTS { put(c, i, n) }
+        put(c, AT_POINTS, MOST_POINTS)
+        for i in AT_TOUCH..AT_STROKE + 200 { put(c, i, n) }
+        end_drawing(c)
+        // A real one comes every 8 ms at most, but this one leaves hardly any room.
+        for _ in 0..2000u64 { let _ = c.version.load(.SeqCst) }
+    }
+    n
+}
+
+test "a reader never gets half of a new picture" {
+    let c = new_canvas()
+    let stop = Atomic.new<bool>(false)
+    let p = Picture.new()
+    let good: u64 = 0
+    let torn: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let writer = fork { write_pictures(c, stop) }
+            for _ in 0..200_000u64 {
+                if !copy_words(c, mut p) { continue }
+                good += 1
+                let n = p.raw[0]
+                for i in 0..AT_POINTS { if p.raw[i] != n { torn += 1 } }
+                for i in AT_TOUCH..AT_STROKE + 200 { if p.raw[i] != n { torn += 1 } }
+            }
+            stop.store(true, .SeqCst)
+            let _ = writer.join_ok()
+        }
+    }
+    assert torn == 0 && good > 10
+}
+
+test "the queue gives orders to another task, in order, and refuses the one too many" {
+    let queue = order_queue()
+    let (s, remote) = connect(Setup { layout: test_layout() }, OrderQueue.new(queue))
+    let took: u64 = 0
+    let refused: u64 = 0
+    for i in 0..MOST_ORDERS + 5 {
+        let order = Order.Slide { control: .Zoom, steps: i.to_i64(), step: 0.1, at_ns: i }
+        if OrderSink.offer(mut s.sink, move order) { took += 1 } else { refused += 1 }
+    }
+    assert took >= MOST_ORDERS && refused > 0 && took + refused == MOST_ORDERS + 5
+    let next: i64 = 0
+    while queue.try_recv() is .Ok(order) {
+        assert order is .Slide { steps, .. } && steps == next
+        next += 1
+    }
+    assert next.to_u64() == took
+    s.close()
+    remote.close()
+    std.sync.Channel.release(move queue)
+}
+
+test "names in a picture survive, and long ones are cut at a whole letter" {
+    let c = new_canvas()
+    let p = Picture.new()
+    for (name, want) in [("circle", "circle"), ("", ""), ("abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnopqrstuvwxyz012345"), ("abcdefghijklmnopqrstuvwxyz01234\u{e9}", "abcdefghijklmnopqrstuvwxyz01234")] {
+        begin_drawing(c)
+        put_seen(c, .Act { shape: name.clone(), score: 0.5, action: .Macro("m") })
+        end_drawing(c)
+        assert copy_words(c, mut p)
+        decode_picture(mut p)
+        assert p.shape == .Some(.Recognized { name: want.clone(), score: 0.5 })
+    }
+}
