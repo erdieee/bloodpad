@@ -112,6 +112,35 @@ test "an own place begins where the window would be, and a wrong number never ge
     }
 }
 
+test "an own place begins as the main screen has it, also when that is higher than wide" {
+    provide { std.sys.Host } { on_button { mut s => check_own_start(mut s) } }
+}
+
+priv fn check_own_start(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let w = Works.new(s, s.folder.path, s.folder.path, bloodpad.config.Surroundings.read())
+    defer w.close()
+    let l = Link.new()
+    defer Link.close(move l)
+    let mac = Shared.new_mutex(Pretend {})
+    defer Shared.release_mutex(move mac)
+    let wide = bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    let tall = bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1080.0, h: 1920.0 }
+    // Only the first one is the main screen.
+    for (main, other, name, want) in [
+        (wide, tall, "first_third", [0.0f64, 0.0, 33.33, 100.0]), (tall, wide, "first_third", [0.0, 0.0, 100.0, 33.33]),
+        (tall, wide, "last_fourth", [0.0, 75.0, 100.0, 25.0]), (tall, wide, "left_half", [0.0, 0.0, 50.0, 100.0]), (wide, tall, "last_fourth", [75.0, 0.0, 25.0, 100.0]),
+    ] {
+        mac.with_mutex { mut m => m.screens = [bloodpad.actions.Screen { full: main, free: main }, bloodpad.actions.Screen { full: other, free: other }] }
+        provide { DemoDesktop(mac.share()) } { let _ = s.catch_up(w, mut l, 1u64 << DESK.to_u64(), std.sys.Clock.now()) }
+        send(mut s, .ActionKind { of: .Zone, kind: 6 })
+        send(mut s, .ActionPick { of: .Zone, at: place_at(name) ?? 0 })
+        // The picture in the list stays.
+        assert place_glyph(s.action_of(.Zone)) is .Some(.Area(r)) && bloodpad.core.WINDOW_PLACES[place_at(name) ?? 0].area == .Some(r)
+        send(mut s, .OwnPlace(.Zone))
+        assert s.message == "" && s.action_of(.Zone) == .Some(own_action(want))
+    }
+}
+
 test "an own place shows its picture and numbers, and gives way to another place again" {
     provide { std.sys.Host } {
         on_button { mut s =>

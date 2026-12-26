@@ -9,6 +9,7 @@ priv struct Pretend {
     felt: Vec<bloodpad.core.HapticStrength> = [],
     /// The web pages that were to be opened.
     pages: Vec<str> = [],
+    screens: Vec<bloodpad.actions.Screen> = [],
 }
 
 priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.System {
@@ -60,7 +61,7 @@ priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop {
     fn login() -> Login { p.with_mutex { mut x => if x.login { .On } else { .Off } } }
     fn set_login(on: bool) { p.with_mutex { mut x => x.login = on } }
     fn feel(strength: bloodpad.core.HapticStrength) { p.with_mutex { mut x => x.felt.push(strength) } }
-    fn desk() -> bloodpad.actions.Desk { bloodpad.actions.Desk { keys: bloodpad.actions.KeyMap.us(), screens: [] } }
+    fn desk() -> bloodpad.actions.Desk { bloodpad.actions.Desk { keys: bloodpad.actions.KeyMap.us(), screens: p.with_mutex({ mut x => x.screens.clone() }) } }
 }
 
 /// Plays with the fingers, or, if `idle`, does nothing at all.

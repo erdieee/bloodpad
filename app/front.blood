@@ -130,6 +130,7 @@ fn State.catch_up(mut s: State, w: Works, mut l: Link, bits: u64, now: u64) -> b
     if has(bits, DESK) || has(bits, FRONT) {
         let desk = Desktop.desk()
         s.keys = desk.keys.clone()
+        s.is_tall = desk.screens.len() > 0 && desk.screens[0].free.h > desk.screens[0].free.w
         w.runner.set_desk(move desk)
     }
     if has(bits, FRONT) { w.set_front(l, Desktop.front_app()) }
@@ -301,9 +302,10 @@ priv fn reload_files(w: Works) { w.live.with { l => l.reload() } }
 /// Whether Bloodpad sets this level itself. Otherwise it presses the Mac's own keys, and macOS shows its bar, or it isn't known yet.
 priv fn sets_directly(w: Works, control: bloodpad.core.Control) -> bool { w.runner.bar(control) == .Some(.Own) }
 
-/// Touches, levels and the overlay.
+/// Touches, levels and the overlay. True when something that shows them has to be drawn again: the settings window alone shows none.
 priv fn State.look_at_touches(mut s: State, w: Works, mut l: Link, now: u64) -> bool needs { std.sys.Fs } {
     let (opened, shapes, slides) = (s.live.opened, s.live.shapes, s.live.slides)
+    let was_moving = s.is_moving()
     let changed = l.look(mut s.live)
     s.live.how = w.last_tap_kind()
     if s.live.opened != opened {
@@ -323,7 +325,8 @@ priv fn State.look_at_touches(mut s: State, w: Works, mut l: Link, now: u64) -> 
     if changed { s.watch(shapes) }
     let before = s.overlay.card.clone()
     s.overlay.follow(s.live, s.settings, now, s.viewer_open)
-    if s.overlay.card == before { return changed }
+    // What ended just now is drawn once more, without it.
+    if s.overlay.card == before { return changed && (s.viewer_open || s.welcome_open || was_moving || s.is_moving()) }
     // The next card goes to the display where the pointer is then.
     if s.overlay.card is .None { s.overlay_at = .None }
     true

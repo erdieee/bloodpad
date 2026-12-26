@@ -70,11 +70,12 @@ priv fn own_numbers(a: Option<bloodpad.core.Action>) -> Option<[f64; 4]> { if a 
 
 priv fn own_action(n: [f64; 4]) -> bloodpad.core.Action { .WindowAt { x: n[0], y: n[1], width: n[2], height: n[3] } }
 
-/// Gives `of` a place with own numbers. They begin as the place that it has now.
+/// Gives `of` a place with own numbers. They begin as the place that it has now on the main screen.
 fn State.own_place(mut s: State, of: Target) needs { std.sys.Fs } {
     let now = s.action_of(of)
-    if !(now is .Some(.Window(_))) { return }
-    let r = if place_glyph(now) is .Some(.Area(r)) { r } else { bloodpad.core.Rect { x: 0.1, y: 0.1, w: 0.8, h: 0.8 } }
+    let .Some(.Window(name)) = now else { return }
+    let part: Option<bloodpad.core.Rect> = if bloodpad.core.window_place_at(name) is .Some(i) { bloodpad.core.WINDOW_PLACES[i].area_on(s.is_tall) } else { .None }
+    let r = if part is .Some(r) { r } else if place_glyph(now) is .Some(.Area(r)) { r } else { bloodpad.core.Rect { x: 0.1, y: 0.1, w: 0.8, h: 0.8 } }
     let _ = s.put_action(of, own_action([whole(r.x * 100.0, 100.0), whole(r.y * 100.0, 100.0), whole(r.w * 100.0, 100.0), whole(r.h * 100.0, 100.0)]), .None)
 }
 

@@ -327,6 +327,8 @@ pub struct State {
     pub knows_apps: bool = false,
     /// The keyboard layout, to check shortcuts.
     pub keys: bloodpad.actions.KeyMap,
+    /// The main screen is higher than wide, without the menu bar and the Dock.
+    pub is_tall: bool = false,
     /// The last actions, the newest first.
     pub outcomes: Vec<bloodpad.actions.Outcome> = [],
     /// The last action that failed, until one works.

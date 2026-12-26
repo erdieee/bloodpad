@@ -81,7 +81,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
     s.draft = .None
     let open = std.mem.replace(mut s.list, .None)
     s.message = ""
-    s.act(msg, open)
+    // Dropping it is all that Undo does then: the change before it was a good one.
+    if !(msg is .Undo && had_draft && !saved) { s.act(msg, open) }
     if s.message.is_empty() { s.message = said }
     // The keys go to the list while it is open, and then back to its field.
     if s.list is .Some(_) { cmds.focus(list_keys()) } else if open is .Some(o) && !(o.from == ui.NO_KEY) { cmds.focus(o.from) }

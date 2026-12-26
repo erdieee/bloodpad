@@ -128,6 +128,31 @@ test "what can't be saved stays in the field and says why" {
     }
 }
 
+test "Undo beside a refused number only drops that number" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let start = s.layout_text.clone()
+            type_in(mut s, .Sensitivity, "2")
+            let good = s.layout_text.clone()
+            assert good != start && s.message == ""
+            // Refused before the click, or only by it.
+            for enters in [true, false] {
+                send(mut s, .Typed { field: .Step, text: "a lot" })
+                if enters { send(mut s, .Enter) }
+                send(mut s, .Undo)
+                assert s.draft is .None && s.message.contains("number") && s.layout_text == good && on_disk(s).layers[0].zones[0].sensitivity == 2.0
+            }
+            send(mut s, .Undo)
+            assert s.layout_text == start && s.message == "" && s.undo_name() is .None
+            // A number that can be saved is a change of its own, and that one is undone.
+            type_in(mut s, .Sensitivity, "2")
+            send(mut s, .Typed { field: .Step, text: "7" })
+            send(mut s, .Undo)
+            assert s.layout_text == good && s.message == ""
+        }
+    }
+}
+
 test "typing on in one field is one change, and a pause saves it" {
     provide { std.sys.Host } {
         with_state { mut s =>

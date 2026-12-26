@@ -480,6 +480,83 @@ test "Check for Updates… in the menu opens the release page once, and only aft
     }
 }
 
+test "a touch draws the windows again only when one of them shows it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        s.welcomed = true
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let l = Link.new()
+        defer Link.close(move l)
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        let p = Player { session: w.connect() }
+        provide { DemoDesktop(mac.share()) } {
+            s.start(w, l)
+            check_draws(w, mut s, mut l, mut p)
+        }
+        let Player { session, down: _ } = move p
+        session.close()
+    }
+}
+
+/// One more frame of a finger, and whether the windows have to be drawn again. The settings know of the touch in any case.
+priv fn draws(w: Works, mut s: State, mut l: Link, mut p: Player, at: u64, on: bool = true) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let x = if s.live.touches.len() > 0 && s.live.touches[0].at.x < 0.5 { 0.6 } else { 0.4 }
+    touch_at(mut p, x, 0.5, 90.0, on)
+    let changed = s.catch_up(w, mut l, 0, at)
+    assert s.live.touches.len() == (if on { 1 } else { 0 }) && (!on || (s.live.touches[0].at.x - x).abs() < 0.001)
+    changed
+}
+
+priv fn check_draws(w: Works, mut s: State, mut l: Link, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let at = std.sys.Clock.now()
+    s.settings_open = true
+    for _ in 0..3u64 { let _ = s.catch_up(w, mut l, 0, at) }
+    // Only the settings are open.
+    for on in [true, true, true, false, true] { assert !draws(w, mut s, mut l, mut p, at, on) }
+    s.viewer_open = true
+    assert draws(w, mut s, mut l, mut p, at)
+    s.viewer_open = false
+    s.welcome_open = true
+    assert draws(w, mut s, mut l, mut p, at)
+    s.welcome_open = false
+    s.page = .Shapes
+    s.lesson = .Some(Lesson {})
+    assert draws(w, mut s, mut l, mut p, at)
+    s.lesson = .None
+    assert !draws(w, mut s, mut l, mut p, at, false)
+    // The look that ends the recording of presses counts, too.
+    s.page = .General
+    s.presses = .Some(Presses {})
+    for i in 0..bloodpad.core.LEAST_PRESSES * 2 {
+        assert s.presses is .Some(_)
+        touch_at(mut p, 0.5, 0.5, if i < bloodpad.core.LEAST_PRESSES { 60.0 } else { 300.0 }, true)
+        assert s.catch_up(w, mut l, 0, at) && draws(w, mut s, mut l, mut p, at, false)
+    }
+    assert s.presses is .None && s.message.starts_with("Saved.")
+    let _ = s.catch_up(w, mut l, 0, at)
+    assert !draws(w, mut s, mut l, mut p, at) && !draws(w, mut s, mut l, mut p, at, false)
+    for overlay in [false, true] {
+        s.settings.overlay = overlay
+        hold(mut p, true)
+        assert s.catch_up(w, mut l, 0, at) && s.menu_facts().layer != "No pad open" && s.overlay.card is .None
+        assert draws(w, mut s, mut l, mut p, at) && draws(w, mut s, mut l, mut p, at, false)
+        // The pad closes without a card, and with one that goes later.
+        if overlay { s.overlay.note("Something", at) }
+        hold(mut p, false)
+        assert s.catch_up(w, mut l, 0, at) && s.menu_facts().layer == "No pad open" && s.overlay.card is .Some(_) == overlay
+        if overlay { assert draws(w, mut s, mut l, mut p, at) && s.catch_up(w, mut l, 0, at + NOTE_STAYS) && s.overlay.card is .None }
+        assert !draws(w, mut s, mut l, mut p, at) && !draws(w, mut s, mut l, mut p, at, false)
+    }
+}
+
 test "settings that can't be read at the start mean: no scripts" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bloodpad")?
