@@ -59,7 +59,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         .Pictures { from, to } => provide { ui.WindowHost } { if draw_pictures(from, to) == 0 { 0 } else { 1 } },
         .RemoveLogin => provide { Cocoa, std.mem.Arena } { remove_login() },
         .Demo(d) => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } { run_demo(d) },
-        .App => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } { run_app() },
+        .App => provide { Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Poll.Live, std.tasks.PoolTasks, ui.WindowHost } { run_app() },
     }
 }
 
@@ -121,7 +121,8 @@ priv fn run_all(w: Works, app: Obj, move s: State) -> bool needs {
 }
 
 priv fn run_app() -> u8 needs {
-    Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+    Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio,
+    std.tasks.Tasks, ui.WindowHost,
 } {
     let .Some(app) = start_app() else { return 1 }
     let home = std.sys.Env.var("HOME") ?? ""
@@ -144,7 +145,8 @@ priv fn run_app() -> u8 needs {
 
 /// Everything from the files to the last window.
 priv fn run_here(app: Obj, path: str, cache: str, home: str) -> Ended needs {
-    Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+    Cocoa, MainQueue, std.Unsafe, std.mem.Arena, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Process, std.sys.Stdio,
+    std.tasks.Tasks, ui.WindowHost,
 } {
     let opened = try bloodpad.config.Folder.open(path)
     let folder = match move opened {

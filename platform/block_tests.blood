@@ -470,7 +470,7 @@ test "random clicks and holds never leave a button down for the apps" (seed: u64
 }
 
 test "what a hold swallows and lets through is counted, and the counting tap swallows nothing" {
-    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking, KeyShim, KeySystem, Blocker.Live, Passed.Live } {
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking, KeyShim, KeySystem, Blocker.Live, Passed.Live, std.sys.Poll.Live } {
         reset()
         assert send(LEFT_DOWN)
         let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
@@ -548,7 +548,7 @@ priv fn pump(s: Shared<Mutex<Switches>>, role: u64) needs { BlockShim, EventFiel
 }
 
 /// A round of `Blocker.Live`. This thread has no tap, so the real pump finds nothing and returns at once.
-priv fn answer(s: Shared<Mutex<Switches>>) needs { BlockShim, EventFields, KeyShim, TapSwitch } {
+priv fn answer(s: Shared<Mutex<Switches>>) needs { BlockShim, EventFields, KeyShim, TapSwitch, std.sys.Poll } {
     pump(s, BLOCKER)
     assert !answer_once(0)
 }
@@ -578,7 +578,7 @@ test "our own switching is no loss, also when its notice comes in the next hold"
     let s = Shared.new_mutex(Switches { was_off: [true, true] })
     defer Shared.release_mutex(move s)
     provide {
-        BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Gate.Switched, Blocker.Live, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking,
+        BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Gate.Switched, Blocker.Live, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking, std.sys.Poll.Live,
     } {
         arm()
         // The notice of the switching when the tap was made arrives in the first hold.
@@ -617,7 +617,7 @@ test "a tap that macOS turned off is a loss, once, and also when our own notice 
     let s = Shared.new_mutex(Switches { was_off: [true, true] })
     defer Shared.release_mutex(move s)
     provide {
-        BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Gate.Switched, Blocker.Live, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking,
+        BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Gate.Switched, Blocker.Live, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking, std.sys.Poll.Live,
     } {
         arm()
         for round in 1u64..4 {
@@ -658,7 +658,7 @@ test "a tap that macOS turned off is a loss, once, and also when our own notice 
 test "the counting tap is never turned off by us, and one that macOS turned off is a gap and goes on" {
     let s = Shared.new_mutex(Switches { is_on: [true, false] })
     defer Shared.release_mutex(move s)
-    provide { BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Passed.Live } {
+    provide { BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Passed.Live, std.sys.Poll.Live } {
         arm()
         // A new tap is on, so opening switches nothing.
         assert keep_on(1) && s.with_mutex({ mut s => s.switched }) == 0

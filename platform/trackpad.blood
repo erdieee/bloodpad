@@ -9,6 +9,8 @@ pub shareable extern service TouchShim {
     fn bell() -> u64 = "bp_touch_bell"
     fn ring() = "bp_touch_ring"
     fn wait(seen: u64, timeout_ns: u64) = "bp_touch_wait"
+    /// Readable after a ring. Below 0 if macOS gave none.
+    fn queue() -> i32 = "bp_touch_queue"
     fn next(mut out: [u8]) -> i32 = "bp_touch_next"
     fn dropped() -> u64 = "bp_touch_dropped"
 }
@@ -29,13 +31,13 @@ pub shareable service Trackpad {
     fn dropped() -> u64
 }
 
-pub layer Trackpad.Live: Trackpad needs { TouchShim } {
+pub layer Trackpad.Live: Trackpad needs { TouchShim, std.sys.Poll } {
     fn start() -> i32 { TouchShim.start() }
     fn stop() { TouchShim.stop() }
     fn is_running() -> bool { TouchShim.running() }
     fn bell() -> u64 { TouchShim.bell() }
     fn ring() { TouchShim.ring() }
-    fn wait(seen: u64, timeout_ns: u64) { TouchShim.wait(seen, timeout_ns) }
+    fn wait(seen: u64, timeout_ns: u64) { TouchShim.wait(seen, if TouchShim.bell() == seen { wait_first(TouchShim.queue(), timeout_ns) } else { 0 }) }
     fn next(mut out: [u8]) -> i32 { TouchShim.next(mut out) }
     fn dropped() -> u64 { TouchShim.dropped() }
 }
@@ -55,6 +57,7 @@ pub fn start_error(code: i32) -> str {
         2 => "MultitouchSupport.framework could not be loaded"
         3 => "no trackpad was found (MTDeviceCreateDefault returned NULL)"
         4 => "the trackpad refused to start (MTDeviceStart failed)"
+        5 => "macOS gave no kqueue"
         _ => {
             let index = code.to_i64() - 10
             if index >= 0 && index < 7 {

@@ -426,13 +426,13 @@ priv fn close_tap(tap: u64) needs { KeySystem } {
 }
 
 /// One round of `Blocker.wait`: the callback answers an event, and what it was told about the taps is looked into after it.
-priv fn answer_once(timeout_ns: u64) -> bool needs { BlockShim, KeyShim, TapSwitch } {
-    let is_alive = KeyShim.pump(timeout_ns) != RUN_FINISHED
+priv fn answer_once(timeout_ns: u64) -> bool needs { BlockShim, KeyShim, TapSwitch, std.sys.Poll } {
+    let is_alive = pump_once(timeout_ns) != RUN_FINISHED
     note_losses()
     is_alive
 }
 
-pub layer Blocker.Live: Blocker needs { BlockShim, KeyShim, KeySystem } {
+pub layer Blocker.Live: Blocker needs { BlockShim, KeyShim, KeySystem, std.sys.Poll } {
     fn open() -> bool {
         let _ = BlockShim.set_quality(QUICK, 0)
         for word in 0u32..WORDS { BlockShim.set(word, 0) }
@@ -441,6 +441,7 @@ pub layer Blocker.Live: Blocker needs { BlockShim, KeyShim, KeySystem } {
         let main = if leftover == 0 { 0 } else { BlockShim.start(tap_mask(false), BlockShim.answer(), BLOCKER) }
         if main == 0 {
             close_tap(leftover)
+            KeyShim.done()
             return false
         }
         BlockShim.set(LEFTOVER_TAP, leftover)
@@ -474,6 +475,7 @@ pub layer Blocker.Live: Blocker needs { BlockShim, KeyShim, KeySystem } {
         BlockShim.set(LEFTOVER_TAP, 0)
         close_tap(main)
         close_tap(leftover)
+        KeyShim.done()
     }
 }
 
@@ -510,14 +512,14 @@ priv fn mend_count() -> bool needs { BlockShim, TapSwitch } {
     keep_on(tap)
 }
 
-pub layer Passed.Live: Passed needs { BlockShim, KeyShim, KeySystem } {
+pub layer Passed.Live: Passed needs { BlockShim, KeyShim, KeySystem, std.sys.Poll } {
     fn open() -> bool {
         for word in 0u32..WORDS { BlockShim.set(word, 0) }
         let tap = BlockShim.start_count(tap_mask(false), BlockShim.answer(), COUNTER)
         BlockShim.set(MAIN_TAP, tap)
         tap != 0 && provide { TapSwitch.Live } { keep_on(tap) }
     }
-    fn wait(timeout_ns: u64) -> bool { KeyShim.pump(timeout_ns) != RUN_FINISHED && provide { TapSwitch.Live } { mend_count() } }
+    fn wait(timeout_ns: u64) -> bool { pump_once(timeout_ns) != RUN_FINISHED && provide { TapSwitch.Live } { mend_count() } }
     fn count(group: EventGroup) -> u64 { BlockShim.get(PASSED + group.index()) }
     fn downs() -> u64 { BlockShim.get(PASSED_DOWNS) }
     fn gaps() -> u64 { BlockShim.get(TIMEOUTS) + BlockShim.get(CUT_OFF) }
@@ -525,5 +527,6 @@ pub layer Passed.Live: Passed needs { BlockShim, KeyShim, KeySystem } {
         let tap = BlockShim.get(MAIN_TAP)
         BlockShim.set(MAIN_TAP, 0)
         close_tap(tap)
+        KeyShim.done()
     }
 }

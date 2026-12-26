@@ -33,7 +33,7 @@ pub layer Machine.Live: Machine needs { Timer } {
         let with_sleep = Timer.read_ns(CLOCK_MONOTONIC_RAW)
         with_sleep.saturating_sub(Timer.now_ns())
     }
-    fn sleep_us(us: u32) { let _ = Timer.sleep_us(us) }
+    fn sleep_us(us: u32) { nap(us.to_u64() * 1000) }
     fn exit_now(code: i32) { Timer.exit_now(code) }
     fn thread() -> u64 { Timer.thread() }
 }

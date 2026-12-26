@@ -32,6 +32,8 @@ priv const CALL_NS: u64 = 300_000_000
 /// The files are looked at this often even if no change was seen, and more often when one is a link, because a change where that points isn't seen.
 priv const LOOK_NS: u64 = 2_000_000_000
 priv const LOOK_LINK_NS: u64 = 500_000_000
+/// The time between two questions whether a change was seen.
+priv const WATCH_NS: u64 = 50_000_000
 /// How long one wait for the compiler takes while there may be other work.
 priv const BUILD_STEP_NS: u64 = 20_000_000
 
@@ -138,11 +140,13 @@ priv fn watch_once(l: Live) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fai
     let batch: Vec<watch.Event> = []
     let lost: Vec<watch.Overflow> = []
     while !l.stopped.is_set() {
-        let _ = w.next_batch(mut batch, 200)?
+        // Only what is there already. While `next_batch` waits, no other task could run in this one's place; `wait_timeout` gives it away.
+        let _ = w.next_batch(mut batch, 0)?
         let _ = w.take_overflow(mut lost)
         if batch.len() + lost.len() > 0 { l.look() }
         batch.clear()
         lost.clear()
+        let _ = l.stopped.wait_timeout(WATCH_NS)
     }
 }
 

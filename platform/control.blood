@@ -7,6 +7,8 @@
 /// - the watchdog releases the pointer when either of them stops renewing the lease. It uses only `Machine`, `Pointer`
 ///   and atomics. It allocates nothing and takes no lock.
 ///
+/// Once started, none of them ever waits for its turn: their waits give the place to other tasks, and take it back without asking (`waits.blood`).
+///
 /// A fourth one answers the taps of `block.blood`, if `RunOptions.blocks_input` is set. The other three never wait for it.
 ///
 /// Ctrl-C, SIGTERM, kill -9 and a trap on any thread end the process without a release, and macOS frees the pointer
@@ -203,6 +205,8 @@ priv const NO_THREADS: str = "the pump, touch task and watchdog did not all get 
 
 priv fn run_watchdog(c: Control) -> u64 needs { Machine, bloodpad.core.Pointer } {
     if c.is_misplaced() { return 0 }
+    // First the beat: from the next line on the run may count as started, and without a beat the first press would be refused.
+    c.lease.watch(Machine.now_ns())
     c.watch_thread.store(Machine.thread(), .SeqCst)
     let w = Watchdog.new()
     while w.turn(c) {}

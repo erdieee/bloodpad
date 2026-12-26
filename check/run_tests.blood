@@ -112,7 +112,7 @@ pub layer bloodpad.platform.Access.Play(move m: Shared<Mutex<Mac>>): bloodpad.pl
 pub layer bloodpad.platform.Machine.Play: bloodpad.platform.Machine needs { bloodpad.platform.Timer } {
     fn now_ns() -> u64 { bloodpad.platform.Timer.now_ns() }
     fn asleep_ns() -> u64 { 0 }
-    fn sleep_us(us: u32) { let _ = bloodpad.platform.Timer.sleep_us(us) }
+    fn sleep_us(us: u32) { bloodpad.platform.nap(us.to_u64() * 1000) }
     fn exit_now(code: i32) {}
     fn thread() -> u64 { bloodpad.platform.Timer.thread() }
 }
@@ -123,7 +123,7 @@ pub layer bloodpad.platform.Keyboard.Play(move m: Shared<Mutex<Mac>>): bloodpad.
     fn turn_on(tap: u64) -> bool { true }
     fn is_on(tap: u64) -> bool { true }
     fn wait(timeout_ns: u64) -> bool {
-        let _ = bloodpad.platform.Timer.sleep_us(1000)
+        bloodpad.platform.nap(MS)
         true
     }
     fn next(mut out: [u8]) -> i32 {
@@ -152,7 +152,7 @@ pub layer bloodpad.platform.Trackpad.Play(move m: Shared<Mutex<Mac>>): bloodpad.
     fn is_running() -> bool { true }
     fn bell() -> u64 { 0 }
     fn ring() {}
-    fn wait(seen: u64, timeout_ns: u64) { let _ = bloodpad.platform.Timer.sleep_us(1000) }
+    fn wait(seen: u64, timeout_ns: u64) { bloodpad.platform.nap(MS) }
     fn next(mut out: [u8]) -> i32 {
         let now = bloodpad.platform.Timer.now_ns()
         copy_out(m.with_mutex({ mut m => next_frame(mut m, now) }), mut out)

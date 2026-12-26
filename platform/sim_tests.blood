@@ -132,17 +132,17 @@ pub layer Machine.Sim(move m: Shared<Mutex<Mac>>): Machine {
     fn thread() -> u64 { 1 }
 }
 
-/// The real clock and real threads, for the tests that run them. It can't end the process.
+/// The real clock and real threads, for the tests that run them. It waits as `Machine.Live` does. It can't end the process.
 pub layer Machine.Real(move m: Shared<Mutex<Mac>>): Machine needs { Timer } {
     fn now_ns() -> u64 {
         // The waits of the other layers don't wait, so this keeps the loops from spinning.
-        let _ = Timer.sleep_us(100)
+        nap(100_000)
         let now = Timer.now_ns()
         m.with_mutex { mut m => m.now = now }
         now
     }
     fn asleep_ns() -> u64 { m.with_mutex { mut m => m.asleep } }
-    fn sleep_us(us: u32) { let _ = Timer.sleep_us(std.num.min(us, 2000)) }
+    fn sleep_us(us: u32) { nap(std.num.min(us, 2000).to_u64() * 1000) }
     fn exit_now(code: i32) { m.with_mutex { mut m => m.exit = code } }
     fn thread() -> u64 { if m.with_mutex({ mut m => m.same_thread }) { 1 } else { Timer.thread() } }
 }

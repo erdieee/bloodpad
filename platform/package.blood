@@ -14,6 +14,8 @@ Package {
             "dlopen", "dlsym", "@indirect",
             // tests only: marks an event that is never posted
             "CGEventSetIntegerValueField",
+            // tests only: a port of our own in place of a tap's
+            "CFMachPortCreate", "CFMachPortGetPort", "mach_msg_send",
         ]
         macos: Link {
             c_sources: ["shim.c"]

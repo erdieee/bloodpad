@@ -52,7 +52,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         provide {
             bloodpad.platform.AccessSystem, bloodpad.platform.BlockShim, bloodpad.platform.CursorSystem, bloodpad.platform.KeyShim,
             bloodpad.platform.KeySystem, bloodpad.platform.Timer, bloodpad.platform.TouchShim, DisplayList, ProcessInfo, std.Unsafe, std.os.Libc,
-            std.sys.Signals.Live,
+            std.sys.Poll.Live, std.sys.Signals.Live,
         } {
             let watcher = watch_signals(request)?
             defer drop_signals(move watcher)

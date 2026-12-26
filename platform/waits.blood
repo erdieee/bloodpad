@@ -1,0 +1,29 @@
+/// Waiting that keeps nobody else from running.
+///
+/// Blood runs only as many tasks at once as there are cores. A task in a C call that waits, such as `usleep` or a run loop, counts as running.
+/// On a Mac with 3 cores the pump, the touch task and the watchdog would be enough to shut out everybody else, or each other.
+/// The waits of Blood's own library give the place away first. Afterwards the task goes on at once, also when all places are taken: it never
+/// has to wait for one. So every wait of a task goes through one of these two, and a C call only gets what is ready.
+namespace bloodpad.platform
+
+/// Sleeps. It allocates nothing.
+pub fn nap(ns: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ns)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// Waits until the kqueue is readable, or `timeout_ns` have passed; may return early. Returns how long the caller's C call may still
+/// wait: 0, or all of it if this wait can't be had, for example because the process has too many files open.
+priv fn wait_first(queue: i32, timeout_ns: u64) -> u64 needs { std.sys.Poll } {
+    if queue < 0 || timeout_ns == 0 { return timeout_ns }
+    if (try wait_readable(queue, timeout_ns)) is .Ok(_) { 0 } else { timeout_ns }
+}
+
+priv fn wait_readable(queue: i32, timeout_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register(mut p, queue, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut p, mut ready, .Some(timeout_ns))?
+}

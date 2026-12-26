@@ -97,7 +97,8 @@ Actions may also start programs of macOS, such as `open`. They are stopped when 
 ## Tasks in the app
 
 - The main thread belongs to the windows. An open menu blocks it, so nothing about pointer safety runs there.
-- The pump, the touch task and the watchdog get a thread each. The app refuses to hold the pointer if they don't.
+- The pump, the touch task and the watchdog get a thread each. The app refuses to hold the pointer if they don't. While they wait, other tasks run in their place, and
+  they go on at once afterwards, so a Mac with few cores is enough (`platform/waits.blood`).
 - Actions run on workers, and each kind of slider on a task of its own, so a stuck action holds up only its own kind.
 - Bloodpad's own windows are the exception: macOS ends the process when a worker moves one. So the main thread makes each of those short calls,
   and the worker waits for it at most 0.7 s (`system/own_windows.blood`).

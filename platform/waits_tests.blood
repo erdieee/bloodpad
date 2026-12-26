@@ -1,0 +1,129 @@
+/// Waits that keep nobody else from running, whatever the number of cores.
+namespace bloodpad.platform
+
+shareable extern service TestPort {
+    @c_symbol("bp_test_message")
+    fn on_message() -> std.ffi.CFn<fn(u64, u64, i64, u64)>
+    fn create(allocator: u64, callback: std.ffi.CFn<fn(u64, u64, i64, u64)>, context: u64, frees_info: u64) -> u64 = "CFMachPortCreate"
+    fn name(port: u64) -> u32 = "CFMachPortGetPort"
+    fn send(message: [u8]) -> i32 = "mach_msg_send"
+}
+
+/// In place of a tap's callback.
+@c_fn("bp_test_message")
+priv fn on_message(port: u64, message: u64, size: i64, info: u64) {}
+
+@derive(Copy)
+priv enum Wait { Nap, Bell }
+
+/// So many tasks more than places. The runtime lends a place every 200 ms, so these would take 4 s.
+priv const EXTRA: u64 = 20
+priv const ALL_IN_NS: u64 = 2_000_000_000
+
+priv fn wait_once(what: Wait) needs { Machine, Trackpad } {
+    match what {
+        .Nap => Machine.sleep_us(50_000),
+        .Bell => Trackpad.wait(Trackpad.bell(), 50 * MS),
+    }
+}
+
+/// Starts `count` tasks that wait until all of them are in. Whether that happened in time.
+priv fn all_get_in(what: Wait, count: u64, all: u64, inside: std.sync.Atomic<u64>, until: u64) -> bool needs { Machine, Timer, Trackpad, std.tasks.Tasks } {
+    let ok = false
+    scope {
+        let t = fork {
+            let _ = inside.fetch_add(1, .SeqCst)
+            while inside.load(.SeqCst) < all && Timer.now_ns() < until { wait_once(what) }
+        }
+        if count > 1 { ok = all_get_in(what, count - 1, all, inside, until) } else {
+            while inside.load(.SeqCst) < all && Timer.now_ns() < until { nap(MS) }
+            ok = inside.load(.SeqCst) == all && Timer.now_ns() < until
+        }
+        t.join_ok()
+    }
+    ok
+}
+
+test "more tasks than places can wait at the same time" {
+    provide { Timer, TouchShim, std.sys.Poll.Live, std.tasks.PoolTasks } { provide { Machine.Live, Trackpad.Live } {
+        for what in [Wait.Nap, .Bell] {
+            let all = std.tasks.Tasks.width() + EXTRA
+            assert all_get_in(what, all, all, std.sync.Atomic.new<u64>(0), Timer.now_ns() + ALL_IN_NS)
+        }
+    } }
+}
+
+test "the queue of a tap is readable as long as an event waits, and gone after the tap" {
+    provide { KeyShim, KeySystem, TestPort, Timer, std.sys.Poll.Live } {
+        assert KeyShim.queue() == -1
+        let port = TestPort.create(0, TestPort.on_message(), 0, 0)
+        assert port != 0 && KeyShim.serve(port) == port && KeyShim.queue() >= 0
+        // Nothing there: it waits, and that isn't the end of the tap.
+        let from = Timer.now_ns()
+        assert pump_once(30 * MS) != RUN_FINISHED && Timer.now_ns() - from >= 25 * MS
+        // An empty message (mach_msg_header_t), with a right to send made from the port's own (MACH_MSG_TYPE_MAKE_SEND).
+        let message: [u8; 24] = [0u8; 24]
+        message[0] = 20
+        message[4] = 24
+        let name = TestPort.name(port)
+        for i in 0..4u64 { message[8 + i] = ((name >> (8 * i.to_u32())) & 0xff).to_u8() }
+        for _ in 0..3u64 { assert TestPort.send(message) == 0 }
+        // Three events, one in each round, without waiting.
+        for _ in 0..3u64 {
+            let from = Timer.now_ns()
+            assert wait_first(KeyShim.queue(), 5000 * MS) == 0 && Timer.now_ns() - from < 2500 * MS
+            assert KeyShim.pump(0) == HANDLED
+        }
+        let from = Timer.now_ns()
+        assert pump_once(30 * MS) != RUN_FINISHED && Timer.now_ns() - from >= 25 * MS
+        KeySystem.port_invalidate(port)
+        assert pump_once(30 * MS) == RUN_FINISHED
+        KeySystem.release(port)
+        KeyShim.done()
+        assert KeyShim.queue() == -1
+    }
+}
+
+/// kCFRunLoopRunHandledSource.
+priv const HANDLED: i32 = 4
+
+/// Runs `main` while `count` tasks work and sit in C calls in turn, without ever giving a place away.
+priv fn with_busy(count: u64, over: std.sync.Atomic<u64>, main: () -> ()) needs { Timer, std.tasks.Tasks } {
+    if count == 0 { return main() }
+    scope {
+        let t = fork {
+            while over.load(.SeqCst) == 0 {
+                let from = Timer.now_ns()
+                while Timer.now_ns() - from < MS {}
+                let _ = Timer.sleep_us(3000)
+            }
+        }
+        with_busy(count - 1, over, main)
+        t.join_ok()
+    }
+}
+
+test "a run starts, holds and lets go while other tasks keep all other places" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let over = std.sync.Atomic.new<u64>(0)
+    let error = "didn't run"
+    let ok = false
+    provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+        with_busy(std.tasks.Tasks.width() - 1, over) {
+            // Until each of them has its place.
+            nap(100 * MS)
+            error = run_once(m, c, true) {
+                m.with_mutex { mut m => m.press(.RightCmd, true) }
+                let froze = comes(m, true)
+                m.with_mutex { mut m => m.press(.RightCmd, false) }
+                ok = froze && comes(m, false)
+            }
+            over.store(1, .SeqCst)
+        }
+    }
+    let frozen = m.with_mutex { mut m => m.frozen }
+    Shared.release_mutex(move m)
+    assert error == ""
+    assert ok && !frozen
+}

@@ -119,7 +119,7 @@ test "the time limit of the second process works without a fault" {
 priv layer bloodpad.platform.Blocker.Idle: bloodpad.platform.Blocker needs { bloodpad.platform.Timer } {
     fn open() -> bool { true }
     fn wait(timeout_ns: u64) -> bool {
-        let _ = bloodpad.platform.Timer.sleep_us(5000)
+        bloodpad.platform.nap(5 * MS)
         true
     }
     fn disarm() {}

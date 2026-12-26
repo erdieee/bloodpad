@@ -5,6 +5,11 @@ namespace bloodpad.platform
 pub shareable extern service KeyShim {
     fn start() -> u64 = "bp_keys_start"
     fn pump(timeout_ns: u64) -> i32 = "bp_keys_pump"
+    /// Has this thread's run loop and its queue notice a tap. The taps of `start` have that already.
+    fn serve(tap: u64) -> u64 = "bp_keys_serve"
+    /// Readable when a tap of this thread has an event. Below 0 without taps.
+    fn queue() -> i32 = "bp_keys_queue"
+    fn done() = "bp_keys_done"
     fn next(mut out: [u8]) -> i32 = "bp_keys_next"
     fn dropped() -> u64 = "bp_keys_dropped"
 }
@@ -52,18 +57,26 @@ priv const ESC: u16 = 0x35
 /// kCFRunLoopRunFinished: the pump returned at once because the tap's source is gone.
 priv const RUN_FINISHED: i32 = 1
 
-pub layer Keyboard.Live: Keyboard needs { KeyShim, KeySystem } {
-    fn open() -> u64 { KeyShim.start() }
+/// Takes one event of this thread's taps, or waits this long. The result is CFRunLoopRunInMode's.
+priv fn pump_once(timeout_ns: u64) -> i32 needs { KeyShim, std.sys.Poll } { KeyShim.pump(wait_first(KeyShim.queue(), timeout_ns)) }
+
+pub layer Keyboard.Live: Keyboard needs { KeyShim, KeySystem, std.sys.Poll } {
+    fn open() -> u64 {
+        let tap = KeyShim.start()
+        if tap == 0 { KeyShim.done() }
+        tap
+    }
     fn close(tap: u64) {
         KeySystem.port_invalidate(tap)
         KeySystem.release(tap)
+        KeyShim.done()
     }
     fn turn_on(tap: u64) -> bool {
         KeySystem.tap_enable(tap, true)
         KeySystem.tap_enabled(tap)
     }
     fn is_on(tap: u64) -> bool { KeySystem.tap_enabled(tap) }
-    fn wait(timeout_ns: u64) -> bool { KeyShim.pump(timeout_ns) != RUN_FINISHED }
+    fn wait(timeout_ns: u64) -> bool { pump_once(timeout_ns) != RUN_FINISHED }
     fn next(mut out: [u8]) -> i32 { KeyShim.next(mut out) }
     fn flags() -> u64 { KeySystem.flags(HID_STATE) }
     // This call is wrong for the Cmd keys. For Esc it was right (DECISIONS.md).

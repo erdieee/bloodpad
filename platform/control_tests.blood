@@ -264,6 +264,20 @@ priv fn play_held(more: Vec<Do>) -> Vec<str> {
     play(script)
 }
 
+test "the watchdog has beaten before the run counts as started" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    // It ends before its first check.
+    c.watch_stop.store(true, .SeqCst)
+    provide { Machine.Sim(m.share()), bloodpad.core.Pointer.Sim(m.share()) } {
+        let now = Machine.now_ns()
+        c.lease.beat_touch(now, false)
+        assert run_watchdog(c) == 0 && c.watch_thread.load(.SeqCst) != 0
+        assert c.lease.begin(now) is .Ok(_)
+    }
+    Shared.release_mutex(move m)
+}
+
 test "right Cmd freezes and frees" {
     assert play([.Run(100), .Free, .Down(.RightCmd), .Run(20), .Held, .Run(3000), .Held, .Up(.RightCmd), .Run(10), .Free, .Run(500), .Free]) == [
         "frozen", "free: key up",
