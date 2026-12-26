@@ -107,7 +107,19 @@ identity() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 # Permissions given to another build don't count for this one, but System Settings goes on showing them as on. Without them macOS asks again.
 # Only for Bloodpad: the entries of other apps stay.
 forget_permissions() {
-    tccutil reset ListenEvent "$BUNDLE_ID" >/dev/null 2>&1 && tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1
+    forgotten=0
+    for permission in ListenEvent Accessibility; do forget "$permission" || forgotten=1; done
+    return "$forgotten"
+}
+
+# tccutil fails while macOS is still registering the app that was just put in place, so this tries for a few seconds.
+forget() {
+    tries=1
+    until tccutil reset "$1" "$BUNDLE_ID" >/dev/null 2>&1; do
+        [ "$tries" -lt 6 ] || return 1
+        tries=$((tries + 1))
+        sleep 1
+    done
 }
 
 choose_folder() {
