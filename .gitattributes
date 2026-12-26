@@ -1,6 +1,6 @@
 * text=auto eol=lf
 *.png binary
-*.gif binary
+*.webp binary
 
 # GitHub doesn't know Blood yet, and would call this a Shell project because of its few scripts.
 *.sh linguist-detectable=false

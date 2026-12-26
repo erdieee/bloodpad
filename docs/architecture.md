@@ -23,7 +23,7 @@ Every package says in its `package.blood` what it may use, and the compiler hold
 Every folder with a `package.blood` is a package. The others:
 
 - `docs/` has the guides, `docs/samples/` the default files and ready-made pads (also a small package, so that the compiler checks `config.blood`), and
-  `docs/images/src/` the programs that draw the pictures and the film.
+  `docs/images/src/` the programs that draw the pictures.
 - `scripts/` installs, builds and packs a release. `assets/logo/` has the logo.
 
 ## From a finger to an action
