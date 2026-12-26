@@ -53,6 +53,49 @@ test "more tasks than places can wait at the same time" {
     } }
 }
 
+/// Rings while this thread waits for the bell. Whether that ended the wait, long before its time was up.
+priv fn ring_ends_wait() -> bool needs { Timer, Trackpad, std.tasks.Tasks } {
+    let seen = Trackpad.bell()
+    // A ring from before would end the wait as well.
+    Trackpad.wait(seen + 1, 0)
+    let rang = std.sync.Atomic.new<u64>(0)
+    let ended: u64 = 0
+    scope {
+        let t = fork {
+            nap(20 * MS)
+            rang.store(Timer.now_ns(), .SeqCst)
+            Trackpad.ring()
+        }
+        Trackpad.wait(seen, 1000 * MS)
+        ended = Timer.now_ns()
+        t.join_ok()
+    }
+    let at = rang.load(.SeqCst)
+    ended >= at && ended - at < 500 * MS
+}
+
+/// As if the process had too many files open.
+priv layer std.sys.Poll.Full: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { fail std.sys.io(.Invalid, "<poll>") }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { 0 }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+test "a ring ends the wait for the bell" {
+    provide { Timer, TouchShim, std.sys.Poll.Live, std.tasks.PoolTasks } { provide { Trackpad.Live } { assert ring_ends_wait() } }
+}
+
+test "a ring ends the wait for the bell in C as well" {
+    provide { Timer, TouchShim, std.sys.Poll.Full, std.tasks.PoolTasks } {
+        // All of the time is left for the C call.
+        assert wait_first(TouchShim.queue(), MS) == MS
+        provide { Trackpad.Live } { assert ring_ends_wait() }
+    }
+}
+
 test "the queue of a tap is readable as long as an event waits, and gone after the tap" {
     provide { KeyShim, KeySystem, TestPort, Timer, std.sys.Poll.Live } {
         assert KeyShim.queue() == -1

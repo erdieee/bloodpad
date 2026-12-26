@@ -5,7 +5,8 @@
 /// - the pump owns the event tap and is the only one that freezes the pointer;
 /// - the touch task reads the trackpad and calls the consumer;
 /// - the watchdog releases the pointer when either of them stops renewing the lease. It uses only `Machine`, `Pointer`
-///   and atomics. It allocates nothing and takes no lock.
+///   and atomics. Its own checks allocate nothing and take no lock. Its sleep may wake or start a thread for tasks that wait for one, but it never
+///   waits for a place or for the scheduler's lock (`nap`).
 ///
 /// Once started, none of them ever waits for its turn: their waits give the place to other tasks, and take it back without asking (`waits.blood`).
 ///

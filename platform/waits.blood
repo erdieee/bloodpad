@@ -6,7 +6,8 @@
 /// has to wait for one. So every wait of a task goes through one of these two, and a C call only gets what is ready.
 namespace bloodpad.platform
 
-/// Sleeps. It allocates nothing.
+/// Sleeps. Before that it gives its place away, which may wake or start a thread for a task that waits for one: that can allocate, and tries the
+/// scheduler's lock. It never waits for that lock, nor for a place afterwards.
 pub fn nap(ns: u64) {
     let never = std.sync.WaitFlag.new()
     let _ = never.wait_timeout(ns)
