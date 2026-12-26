@@ -1,0 +1,45 @@
+# Ready-made pad: cutting video. Made for Final Cut Pro and DaVinci Resolve. Premiere Pro has the same keys, except for the cut: there it is
+# cmd+k. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.video_editing]
+hold = "right_option"
+
+# Slide down to undo, up to redo.
+[layer.video_editing.zone.undo_redo]
+kind = "slider"
+rect = [0.0, 0.0, 0.22, 1.0]
+controls = "keys"
+up = "cmd+shift+z"
+down = "cmd+z"
+step = 0.1
+
+[layer.video_editing.zone.previous_clip]
+kind = "button"
+rect = [0.22, 0.0, 0.26, 0.36]
+action = { keys = "up" }
+
+[layer.video_editing.zone.play_pause]
+kind = "button"
+rect = [0.48, 0.0, 0.26, 0.36]
+action = { keys = "space" }
+
+[layer.video_editing.zone.next_clip]
+kind = "button"
+rect = [0.74, 0.0, 0.26, 0.36]
+action = { keys = "down" }
+
+[layer.video_editing.zone.cut]
+kind = "button"
+rect = [0.22, 0.36, 0.78, 0.3]
+action = { keys = "cmd+b" }
+
+# One frame for each step.
+[layer.video_editing.zone.timeline]
+kind = "slider"
+rect = [0.22, 0.66, 0.78, 0.34]
+controls = "keys"
+up = "right"
+down = "left"
+step = 0.02

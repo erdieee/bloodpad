@@ -1,0 +1,1357 @@
+/// Written by bundle.sh, not by hand: the files Bloodpad carries with it.
+namespace bloodpad.config
+
+/// The one of scripts/version.txt.
+pub const VERSION: str = "0.1.0"
+
+priv const SAMPLE_LAYOUT: str = r##"# Bloodpad layout
+#
+# Hold a key, then use the trackpad as a control pad. This file says which key, and what each part of the
+# trackpad does. Save it and Bloodpad uses it at once. If something is wrong, Bloodpad says which line, and
+# keeps the last layout that worked. The settings window edits this same file and leaves your comments alone.
+
+version = 1
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Layer "media": hold the left Option key (⌥). Pressing any other key with it closes the layer at once, so typing
+# @, [ or | with Option works as before.
+#
+# hold can be: left_cmd, right_cmd, left_option, right_option, left_shift, right_shift, left_ctrl,
+# right_ctrl or fn. For two keys together, write "fn+left_option".
+# ---------------------------------------------------------------------------------------------------------
+
+[layer.media]
+hold = "left_option"
+
+# A zone is one part of the trackpad. Its rect is [left, top, width, height], as fractions of the trackpad:
+# 0.0, 0.0 is the top left corner (next to the keyboard) and 1.0 is the full width or height.
+#
+#    +----------------+----------------+----------------+
+#    |    previous    |   play_pause   |      next      |
+#    +------------+---+----------------+---+------------+
+#    | brightness |      draw a shape      |   volume   |
+#    +------------+------------------------+------------+
+#
+# The sliders go on up to the top edge, under the outer buttons: there, a tap is for the button and a slide
+# for the slider. Of two buttons in one place the last one written counts, and of two sliders too.
+
+# Left edge: slide one finger up or down.
+[layer.media.zone.brightness]
+kind = "slider"
+rect = [0.0, 0.0, 0.1, 1.0]
+controls = "brightness"     # volume, brightness, scroll, zoom or keys
+step = 0.02                 # how much one tick changes: 0.02 is 2 %
+
+# Right edge.
+[layer.media.zone.volume]
+kind = "slider"
+rect = [0.9, 0.0, 0.1, 1.0]
+controls = "volume"
+step = 0.02
+sensitivity = 1.0           # 2.0 needs half the finger movement
+fine = true                 # slow fingers make smaller changes
+reverse = false             # true: slide down for louder
+ticks = true                # feel a small tap at every step
+
+# A slider with controls = "keys" presses keys: also give it up = "right" and down = "left", or any others.
+
+# Top row: three buttons. A button can also have double = { ... } for a double tap, and long = { ... } for press and hold.
+# (A blank line under a comment keeps it when the zone below is deleted.)
+
+[layer.media.zone.previous]
+kind = "button"
+rect = [0.0, 0.0, 0.33, 0.18]
+action = { media = "previous" }
+
+[layer.media.zone.play_pause]
+kind = "button"
+rect = [0.33, 0.0, 0.34, 0.18]
+press = "light"             # any, light or firm
+action = { media = "play_pause" }
+
+[layer.media.zone.next]
+kind = "button"
+rect = [0.67, 0.0, 0.33, 0.18]
+action = { media = "next" }
+
+# Middle: draw a shape.
+[layer.media.zone.draw_here]
+kind = "draw"
+rect = [0.2, 0.2, 0.6, 0.8]
+
+# What each shape does. An action is one of:
+#   { open_app = "Safari" }        { open_url = "https://..." }     { open_file = "~/notes.txt" }
+#   { keys = "cmd+shift+t" }       { text = "Hello" }               { media = "play_pause" }
+#   { window = "left_half" }       { shortcut = "My Shortcut" }     { macro = "new_note" }
+#   { applescript = "beep" }       { shell = "say hi" }
+# applescript and shell do nothing until you turn scripts on in the settings (scripts = true in settings.toml).
+#
+# window can be:
+#   left_half, centre_half, right_half, top_half, bottom_half, top_left, top_right, bottom_left, bottom_right,
+#   first_third, centre_third, last_third, first_two_thirds, centre_two_thirds, last_two_thirds,
+#   first_fourth, second_fourth, third_fourth, last_fourth, first_three_fourths, last_three_fourths,
+#   top_left_sixth, top_centre_sixth, top_right_sixth, bottom_left_sixth, bottom_centre_sixth, bottom_right_sixth,
+#   maximise, almost_maximise, maximise_height, larger, smaller, restore (back to where you had it),
+#   centre, move_left, move_right, move_up, move_down, next_display, previous_display,
+#   minimise, close, next_tab, previous_tab, mission_control, app_expose or show_desktop,
+# or a place of your own, in percent of the screen:
+#   { window = { x = 0, y = 0, width = 60, height = 100 } }
+#
+# Shapes that work at once: circle, check, triangle, square, zigzag, caret, line_left, line_right, line_up and
+# line_down. You can record more in the settings window.
+[layer.media.shapes]
+circle = { open_app = "Safari" }
+check = { macro = "new_note" }
+square = { macro = "side_by_side" }
+triangle = { macro = "copy_to_note" }
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Apps: while this app is in front, change only what is written here. The rest stays as above.
+# ---------------------------------------------------------------------------------------------------------
+
+[app.safari]
+bundle_id = "com.apple.Safari"
+
+# In Safari the middle button reopens the last closed tab, and "next" is switched off.
+[app.safari.layer.media]
+remove = ["next"]
+
+[app.safari.layer.media.zone.play_pause]
+action = { keys = "cmd+shift+t" }
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Macros: several actions, one after the other. An app needs a moment to open, so give it a wait_ms.
+# A step with if_app only runs while that app is in front, and is left out otherwise. So if an app opens too
+# slowly, nothing happens in the wrong one. Then draw the shape again, or make the wait longer.
+# ---------------------------------------------------------------------------------------------------------
+
+[macro.new_note]
+timeout_ms = 3000           # give up after 3 seconds
+steps = [
+    { open_app = "Notes" },
+    { wait_ms = 400 },
+    { if_app = "com.apple.Notes", keys = "cmd+n" },   # only if Notes really is in front
+]
+
+# Safari on the left, Notes on the right.
+[macro.side_by_side]
+timeout_ms = 15000
+steps = [
+    { open_app = "Safari" },
+    { wait_ms = 1500 },
+    { if_app = "com.apple.Safari", window = "left_half" },
+    { open_app = "Notes" },
+    { wait_ms = 1500 },
+    { if_app = "com.apple.Notes", window = "right_half" },
+]
+
+# Select some text first, in any app. It goes into a new note, and replaces what was on the clipboard.
+# If nothing is selected, the note gets what was on your clipboard before.
+[macro.copy_to_note]
+timeout_ms = 10000
+steps = [
+    { keys = "cmd+c" },
+    { wait_ms = 300 },
+    { open_app = "Notes" },
+    { wait_ms = 1500 },
+    { if_app = "com.apple.Notes", keys = "cmd+n" },
+    { wait_ms = 500 },
+    { if_app = "com.apple.Notes", keys = "cmd+v" },
+]
+"##
+
+priv const SAMPLE_SETTINGS: str = r##"# Bloodpad settings
+#
+# These belong to this Mac. A layout, also one from somebody else, can't change them. The settings window edits
+# this same file and leaves your comments alone. Bloodpad uses a change as soon as the file is saved.
+
+version = 1
+
+# Where the layout comes from: "toml" is layout.toml, "blood" is config.blood (for people who write Blood).
+layout = "toml"
+
+# The Blood compiler for config.blood, such as "/Users/me/.blood/bin/blood". Empty: Bloodpad looks for it.
+blood = ""
+
+# Whether layouts may run shell commands and AppleScript. Turn it on only if you know every one in your layout.
+scripts = false
+
+# Feel a small tap at every step of a slider, and when a long press works: "off", "light", "medium" or "strong".
+haptics = "medium"
+
+# For buttons with a double tap: the second tap has to follow within this many milliseconds (150 to 600). A single tap
+# on such a button waits for that long. For buttons with a long press: how long the finger has to rest (300 to 1200).
+double_ms = 300
+long_ms = 500
+
+# The pointer comes back by itself after this many seconds without a finger on the trackpad (at most 10), and
+# after this many seconds in any case (at most 60).
+idle_limit_s = 10
+hold_limit_s = 60
+
+# When a touch is a palm (its size, and its width in millimetres), and when a press is firm. These numbers come from one Mac
+# and one hand. "How hard a firm press is > Set up" in the settings window, under General, Advanced, adjusts the last two to yours.
+palm_size = 5.2
+palm_width = 21.0
+firm_on = 157.0
+firm_off = 128.0
+
+# Popups at the bottom of the screen. With overlay = false there is never one, and the next three lines count for nothing.
+# cards: a small card says what was done. map: the zones, when you hold the key without touching the trackpad for map_ms
+# milliseconds (200 to 3000).
+overlay = true
+cards = true
+map = true
+map_ms = 1500
+
+# Experimental: clicks and scrolling don't reach the app below while a layer is open. If it ever goes wrong, press
+# Ctrl+Opt+Cmd+Esc.
+blocks_input = false
+
+# The icon is in the Dock while a window of Bloodpad is open. With dock = true it is always there.
+dock = false
+"##
+
+priv const SAMPLE_BLOOD: str = r##"// Bloodpad layout, written in Blood. Optional: Bloodpad uses it instead of layout.toml once you choose "config.blood" in the settings.
+// It runs in a program of its own that can't reach your files or the network, and that Bloodpad stops when it takes too long. How much memory
+// it uses has no limit, so be careful with loops that keep adding to a list, and with a config.blood from somebody you don't know.
+namespace config
+
+fn layout(mut pad: Pad) {
+    // Hold the left Option key. A rect is left, top, width, height; 0,0 is the top left corner.
+    pad.layer("left_option") { media =>
+        media.slider("brightness", rect(0.0, 0.0, 0.1, 1.0))
+        media.slider("volume", rect(0.9, 0.0, 0.1, 1.0), fingers: 1)
+
+        // The outer buttons lie over the sliders: a tap is for the button, a slide for the slider.
+        media.button("previous", rect(0.0, 0.0, 0.33, 0.18)) { ctx => ctx.media("previous") }
+        media.button_with("play_pause", rect(0.33, 0.0, 0.34, 0.18), .{ press: .Light }) { ctx => ctx.media("play_pause") }
+        media.button("next", rect(0.67, 0.0, 0.33, 0.18)) { ctx => ctx.media("next") }
+
+        media.draw_area(rect(0.2, 0.2, 0.6, 0.8))
+        media.shape("circle") { ctx => ctx.open_app("Safari") }
+        media.shape("check") { ctx => ctx.run_macro("new_note") }
+        media.shape("square") { ctx => ctx.run_macro("side_by_side") }
+        media.shape("triangle") { ctx => ctx.run_macro("copy_to_note") }
+
+        // Decided when you draw it: from Safari it opens Notes, from anywhere else Safari.
+        media.shape("line_up") { ctx =>
+            if ctx.front_app() == "com.apple.Safari" { ctx.open_app("Notes") } else { ctx.open_app("Safari") }
+        }
+        media.shape("zigzag", tidy_up)
+    }
+
+    // In Safari the middle button reopens the last closed tab, and "next" is switched off.
+    pad.app("com.apple.Safari", "left_option") { safari =>
+        safari.remove("next")
+        safari.button("play_pause") { ctx => ctx.keys("cmd+shift+t") }
+    }
+
+    pad.steps("new_note", .{ timeout_ms: 3000 }) { it =>
+        it.run(open_app("Notes"))
+        it.wait(400)
+        it.if_app("com.apple.Notes", press_keys("cmd+n"))
+    }
+
+    // Safari on the left, Notes on the right. A step with if_app is left out while another app is in front.
+    pad.steps("side_by_side", .{ timeout_ms: 15000 }) { it =>
+        it.run(open_app("Safari"))
+        it.wait(1500)
+        it.if_app("com.apple.Safari", window("left_half"))
+        it.run(open_app("Notes"))
+        it.wait(1500)
+        it.if_app("com.apple.Notes", window("right_half"))
+    }
+
+    // The selected text goes into a new note, and replaces what was on the clipboard. If nothing is selected, the note gets what was on
+    // your clipboard before.
+    pad.steps("copy_to_note", .{ timeout_ms: 10000 }) { it =>
+        it.run(press_keys("cmd+c"))
+        it.wait(300)
+        it.run(open_app("Notes"))
+        it.wait(1500)
+        it.if_app("com.apple.Notes", press_keys("cmd+n"))
+        it.wait(500)
+        it.if_app("com.apple.Notes", press_keys("cmd+v"))
+    }
+}
+
+// A longer action can be a function of its own.
+fn tidy_up(mut ctx: Ctx) {
+    ctx.keys("cmd+option+h")
+    ctx.open_app("Finder")
+}
+"##
+
+priv const READY_MEDIA: str = r##"# Ready-made pad: volume, brightness and music. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.media]
+hold = "right_option"
+
+[layer.media.zone.brightness]
+kind = "slider"
+rect = [0.0, 0.0, 0.16, 1.0]
+controls = "brightness"
+
+[layer.media.zone.volume]
+kind = "slider"
+rect = [0.84, 0.0, 0.16, 1.0]
+controls = "volume"
+
+[layer.media.zone.previous]
+kind = "button"
+rect = [0.16, 0.0, 0.34, 0.3]
+action = { media = "previous" }
+
+[layer.media.zone.next]
+kind = "button"
+rect = [0.5, 0.0, 0.34, 0.3]
+action = { media = "next" }
+
+[layer.media.zone.play_pause]
+kind = "button"
+rect = [0.16, 0.3, 0.68, 0.42]
+action = { media = "play_pause" }
+
+[layer.media.zone.mute]
+kind = "button"
+rect = [0.16, 0.72, 0.68, 0.28]
+action = { media = "mute" }
+"##
+
+priv const READY_WINDOWS: str = r##"# Ready-made pad: moves the window in front. The trackpad is the screen: tap where the window should go.
+# Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.windows]
+hold = "right_option"
+
+[layer.windows.zone.top_left]
+kind = "button"
+rect = [0.0, 0.0, 0.33, 0.33]
+action = { window = "top_left" }
+
+[layer.windows.zone.top]
+kind = "button"
+rect = [0.33, 0.0, 0.34, 0.33]
+action = { window = "top_half" }
+
+[layer.windows.zone.top_right]
+kind = "button"
+rect = [0.67, 0.0, 0.33, 0.33]
+action = { window = "top_right" }
+
+[layer.windows.zone.left]
+kind = "button"
+rect = [0.0, 0.33, 0.33, 0.34]
+action = { window = "left_half" }
+
+[layer.windows.zone.full_size]
+kind = "button"
+rect = [0.33, 0.33, 0.34, 0.34]
+action = { window = "maximise" }
+
+[layer.windows.zone.right]
+kind = "button"
+rect = [0.67, 0.33, 0.33, 0.34]
+action = { window = "right_half" }
+
+[layer.windows.zone.bottom_left]
+kind = "button"
+rect = [0.0, 0.67, 0.33, 0.33]
+action = { window = "bottom_left" }
+
+[layer.windows.zone.bottom]
+kind = "button"
+rect = [0.33, 0.67, 0.34, 0.33]
+action = { window = "bottom_half" }
+
+[layer.windows.zone.bottom_right]
+kind = "button"
+rect = [0.67, 0.67, 0.33, 0.33]
+action = { window = "bottom_right" }
+"##
+
+priv const READY_BROWSER: str = r##"# Ready-made pad: tabs, back and forward, scrolling. Made for Safari, Chrome and Firefox, which share these shortcuts.
+# Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.browser]
+hold = "right_option"
+
+# Slide right for the next tab, left for the one before. Firefox can also go to the tab that was used last: a switch for Ctrl+Tab in its settings.
+[layer.browser.zone.tabs]
+kind = "slider"
+rect = [0.0, 0.0, 1.0, 0.2]
+controls = "keys"
+up = "ctrl+tab"
+down = "ctrl+shift+tab"
+step = 0.1
+
+# The arrows and not cmd+[ and cmd+], because many keyboards have no key of their own for [ and ]. While one types in a text field, these
+# two move the cursor there instead.
+[layer.browser.zone.back]
+kind = "button"
+rect = [0.0, 0.2, 0.29, 0.4]
+action = { keys = "cmd+left" }
+
+[layer.browser.zone.reload]
+kind = "button"
+rect = [0.29, 0.2, 0.3, 0.4]
+action = { keys = "cmd+r" }
+
+[layer.browser.zone.forward]
+kind = "button"
+rect = [0.59, 0.2, 0.29, 0.4]
+action = { keys = "cmd+right" }
+
+[layer.browser.zone.new_tab]
+kind = "button"
+rect = [0.0, 0.6, 0.29, 0.4]
+action = { keys = "cmd+t" }
+
+# The tab that was closed last.
+[layer.browser.zone.reopen_tab]
+kind = "button"
+rect = [0.29, 0.6, 0.3, 0.4]
+action = { keys = "cmd+shift+t" }
+
+[layer.browser.zone.close_tab]
+kind = "button"
+rect = [0.59, 0.6, 0.29, 0.4]
+action = { keys = "cmd+w" }
+
+[layer.browser.zone.scroll]
+kind = "slider"
+rect = [0.88, 0.2, 0.12, 0.8]
+controls = "scroll"
+"##
+
+priv const READY_VIDEO: str = r##"# Ready-made pad: cutting video. Made for Final Cut Pro and DaVinci Resolve. Premiere Pro has the same keys, except for the cut: there it is
+# cmd+k. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.video_editing]
+hold = "right_option"
+
+# Slide down to undo, up to redo.
+[layer.video_editing.zone.undo_redo]
+kind = "slider"
+rect = [0.0, 0.0, 0.22, 1.0]
+controls = "keys"
+up = "cmd+shift+z"
+down = "cmd+z"
+step = 0.1
+
+[layer.video_editing.zone.previous_clip]
+kind = "button"
+rect = [0.22, 0.0, 0.26, 0.36]
+action = { keys = "up" }
+
+[layer.video_editing.zone.play_pause]
+kind = "button"
+rect = [0.48, 0.0, 0.26, 0.36]
+action = { keys = "space" }
+
+[layer.video_editing.zone.next_clip]
+kind = "button"
+rect = [0.74, 0.0, 0.26, 0.36]
+action = { keys = "down" }
+
+[layer.video_editing.zone.cut]
+kind = "button"
+rect = [0.22, 0.36, 0.78, 0.3]
+action = { keys = "cmd+b" }
+
+# One frame for each step.
+[layer.video_editing.zone.timeline]
+kind = "slider"
+rect = [0.22, 0.66, 0.78, 0.34]
+controls = "keys"
+up = "right"
+down = "left"
+step = 0.02
+"##
+
+priv const READY_THIRDS: str = r##"# Ready-made pad: thirds of the screen for the window in front, for wide screens. On a screen that is higher than wide they go from top to bottom.
+# Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.window_thirds]
+hold = "right_option"
+
+[layer.window_thirds.zone.first_third]
+kind = "button"
+rect = [0.0, 0.0, 0.33, 0.4]
+action = { window = "first_third" }
+
+[layer.window_thirds.zone.centre_third]
+kind = "button"
+rect = [0.33, 0.0, 0.34, 0.4]
+action = { window = "centre_third" }
+
+[layer.window_thirds.zone.last_third]
+kind = "button"
+rect = [0.67, 0.0, 0.33, 0.4]
+action = { window = "last_third" }
+
+[layer.window_thirds.zone.first_two_thirds]
+kind = "button"
+rect = [0.0, 0.4, 0.5, 0.3]
+action = { window = "first_two_thirds" }
+
+[layer.window_thirds.zone.last_two_thirds]
+kind = "button"
+rect = [0.5, 0.4, 0.5, 0.3]
+action = { window = "last_two_thirds" }
+
+[layer.window_thirds.zone.smaller]
+kind = "button"
+rect = [0.0, 0.7, 0.33, 0.3]
+action = { window = "smaller" }
+
+[layer.window_thirds.zone.back]
+kind = "button"
+rect = [0.33, 0.7, 0.34, 0.3]
+action = { window = "restore" }
+
+[layer.window_thirds.zone.larger]
+kind = "button"
+rect = [0.67, 0.7, 0.33, 0.3]
+action = { window = "larger" }
+"##
+
+priv const CORE_PACKAGE: str = r##"/// What the fingers mean: layers, zones, sliders, pressure and the pointer lease. No macOS calls: `caps` is empty and there is no `ffi`.
+Package {
+    name: "bloodpad.core"
+    caps: []
+}
+"##
+
+priv const CORE_GEOMETRY: str = r##"/// Positions and sizes on the trackpad.
+namespace bloodpad.core
+
+/// A position on the trackpad: 0,0 is the top left corner, next to the keyboard.
+@derive(Copy, Eq, std.Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// Fractions of the trackpad: 0,0 is the top left corner, next to the keyboard.
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// 0.2 + 0.6 is not exactly 0.8, so edges that touch may cross by this much.
+priv const EDGE_SLACK: f64 = 0.000001
+
+/// How far outside 0 to 1 a finger at the edge may be reported. Anything further is not a position.
+priv const OVERSHOOT: f64 = 0.1
+
+/// Whether `p` is in `r`, edges included.
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x - EDGE_SLACK && p.x <= r.x + r.w + EDGE_SLACK && p.y >= r.y - EDGE_SLACK && p.y <= r.y + r.h + EDGE_SLACK
+}
+
+/// `p` moved onto the trackpad, or `None` when it is not a number or too far away to be a finger.
+pub fn Point.on_pad(p: Point) -> Option<Point> {
+    let low = -OVERSHOOT
+    let high = 1.0 + OVERSHOOT
+    if !(p.x >= low && p.x <= high && p.y >= low && p.y <= high) { return .None }
+    .Some(Point { x: limited(p.x, 0.0, 1.0), y: limited(p.y, 0.0, 1.0) })
+}
+
+/// `x` kept between `low` and `high`; `low` when `x` is not a number.
+priv fn limited(x: f64, low: f64, high: f64) -> f64 { if x > high { high } else if x > low { x } else { low } }
+"##
+
+priv const CORE_MODEL: str = r##"/// The one layout model. `layout.toml` and `config.blood` both turn into it. Plain data, not checked: see `Layout.problems`.
+namespace bloodpad.core
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Slider, Button, Draw }
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Press { Any, Light, Firm }
+
+/// What a slider changes. `Keys` presses `Zone.up` or `Zone.down` at every step.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Control { Volume, Brightness, Scroll, Zoom, Keys }
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MediaKey { Previous, PlayPause, Next, Mute, VolumeUp, VolumeDown }
+
+/// One thing Bloodpad can do. `Callback` only comes from config.blood.
+@derive(Eq, std.Show, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Action {
+    OpenApp { name: str },
+    OpenUrl { url: str },
+    OpenFile { path: str },
+    Keys { keys: str },
+    Text { text: str },
+    Media { key: MediaKey },
+    /// A name from `WINDOW_PLACES`.
+    Window { place: str },
+    /// A place of one's own, in percent of the screen without the menu bar and the Dock.
+    WindowAt { x: f64, y: f64, width: f64, height: f64 },
+    Shortcut { name: str },
+    Applescript { source: str },
+    Shell { command: str },
+    Macro { name: str },
+    Callback { id: str },
+}
+
+/// The `step` and `fine` of a slider that doesn't say. A key press is a larger step than 2 % of the volume.
+pub fn Control.usual_step(c: Control) -> f64 { if c is .Keys { 0.05 } else { 0.02 } }
+pub fn Control.usual_fine(c: Control) -> bool { !(c is .Keys) }
+
+/// `controls` to `ticks` only mean something for a slider, `action` to `long` only for a button.
+@derive(Eq, std.Show, std.Json)
+pub struct Zone {
+    pub name: str,
+    pub kind: Kind,
+    pub rect: Rect,
+    pub fingers: u64 = 1,
+    pub press: Press = .Any,
+    pub controls: Option<Control> = .None,
+    /// For `Control.Keys`: what one step up (or right) and one step down (or left) press, written as in `Action.Keys`.
+    pub up: Option<str> = .None,
+    pub down: Option<str> = .None,
+    /// How much one step changes: 0.02 is 2 %. For `Control.Keys` it is the part of the zone's length for one press.
+    pub step: f64 = 0.02,
+    pub sensitivity: f64 = 1.0,
+    pub fine: bool = true,
+    pub reverse: bool = false,
+    pub ticks: bool = true,
+    pub action: Option<Action> = .None,
+    /// Two quick taps. With it, `action` waits until no second tap can come any more.
+    pub double: Option<Action> = .None,
+    /// A finger that rests, while it is still down.
+    pub long: Option<Action> = .None,
+}
+
+/// `shape` is the name of a built-in shape, see `BUILT_IN_SHAPES`, or of a learned one.
+@derive(Eq, std.Show, std.Json)
+pub struct Shape { pub shape: str, pub action: Action }
+
+/// `zones` in the order they are written. Where they overlap, a tap or a firm press gets the last button that fits, and a movement the last slider
+/// or drawing area.
+@derive(Eq, std.Show, std.Json)
+pub struct Layer { pub name: str, pub hold: Vec<Modifier>, pub zones: Vec<Zone>, pub shapes: Vec<Shape> }
+
+/// What an app changes in one zone: every field that is `None` keeps the default layer's value.
+@derive(Eq, std.Show, std.Json)
+pub struct ZoneChange {
+    pub name: str,
+    pub kind: Option<Kind> = .None,
+    pub rect: Option<Rect> = .None,
+    pub fingers: Option<u64> = .None,
+    pub press: Option<Press> = .None,
+    pub controls: Option<Control> = .None,
+    pub up: Option<str> = .None,
+    pub down: Option<str> = .None,
+    pub step: Option<f64> = .None,
+    pub sensitivity: Option<f64> = .None,
+    pub fine: Option<bool> = .None,
+    pub reverse: Option<bool> = .None,
+    pub ticks: Option<bool> = .None,
+    pub action: Option<Action> = .None,
+    pub double: Option<Action> = .None,
+    pub long: Option<Action> = .None,
+}
+
+@derive(Eq, std.Show, std.Json)
+pub struct LayerChange { pub name: str, pub remove: Vec<str>, pub zones: Vec<ZoneChange>, pub shapes: Vec<Shape> }
+
+@derive(Eq, std.Show, std.Json)
+pub struct App { pub name: str, pub bundle_id: str, pub layers: Vec<LayerChange> }
+
+@derive(Eq, std.Show, std.Json)
+@std.Json(tag: "step", rename_all: "snake_case")
+pub enum Step {
+    Run { action: Action },
+    Wait { ms: u64 },
+    /// Runs `action` only while `app` (a bundle id) is in front.
+    IfApp { app: str, action: Action },
+}
+
+@derive(Eq, std.Show, std.Json)
+pub struct Macro { pub name: str, pub timeout_ms: u64, pub steps: Vec<Step> }
+
+@derive(Eq, std.Show, std.Json)
+pub struct Layout { pub version: u64, pub layers: Vec<Layer>, pub apps: Vec<App>, pub macros: Vec<Macro> }
+
+/// The zone `c` describes on its own, or `None` when it has no kind or no rect.
+pub fn ZoneChange.full(c: ZoneChange) -> Option<Zone> {
+    let kind = c.kind?
+    let rect = c.rect?
+    .Some(c.over(Zone { name: c.name.clone(), kind, rect }))
+}
+
+/// `base` with the fields `c` sets. A slider that begins or stops pressing keys starts with the usual step, because the old one meant
+/// something else.
+pub fn ZoneChange.over(c: ZoneChange, base: Zone) -> Zone {
+    let (step, fine) = (base.step, base.fine)
+    if c.controls is .Some(new) && (new is .Keys) != (base.controls is .Some(.Keys)) {
+        step = new.usual_step()
+        fine = new.usual_fine()
+    }
+    Zone {
+        name: c.name.clone(),
+        kind: c.kind ?? base.kind,
+        rect: c.rect ?? base.rect,
+        fingers: c.fingers ?? base.fingers,
+        press: c.press ?? base.press,
+        controls: if c.controls is .Some(v) { .Some(v) } else { base.controls },
+        up: if c.up is .Some(k) { .Some(k.clone()) } else { base.up.clone() },
+        down: if c.down is .Some(k) { .Some(k.clone()) } else { base.down.clone() },
+        step: c.step ?? step,
+        sensitivity: c.sensitivity ?? base.sensitivity,
+        fine: c.fine ?? fine,
+        reverse: c.reverse ?? base.reverse,
+        ticks: c.ticks ?? base.ticks,
+        action: if c.action is .Some(a) { .Some(a.clone()) } else { base.action.clone() },
+        double: if c.double is .Some(a) { .Some(a.clone()) } else { base.double.clone() },
+        long: if c.long is .Some(a) { .Some(a.clone()) } else { base.long.clone() },
+    }
+}
+
+/// `base` as it looks while an app that makes `change` is in front.
+pub fn LayerChange.over(change: LayerChange, base: Layer) -> Layer {
+    let zones: Vec<Zone> = []
+    for z in base.zones {
+        if change.remove.contains(z.name) { continue }
+        let at = change.zones.find_index({ c => c.name == z.name })
+        zones.push(if at is .Some(i) { change.zones[i].over(z) } else { z.clone() })
+    }
+    for c in change.zones {
+        if base.zones.any({ z => z.name == c.name }) { continue }
+        if c.full() is .Some(z) { zones.push(z.clone()) }
+    }
+    let shapes: Vec<Shape> = []
+    for s in base.shapes {
+        let at = change.shapes.find_index({ c => c.shape == s.shape })
+        shapes.push(if at is .Some(i) { change.shapes[i].clone() } else { s.clone() })
+    }
+    for c in change.shapes {
+        if !base.shapes.any({ s => s.shape == c.shape }) { shapes.push(c.clone()) }
+    }
+    Layer { name: base.name.clone(), hold: base.hold.clone(), zones, shapes }
+}
+
+/// The layers in force while the app `bundle_id` is in front.
+pub fn Layout.layers_for(l: Layout, bundle_id: str) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    for base in l.layers {
+        let layer = base.clone()
+        for app in l.apps {
+            if app.bundle_id != bundle_id { continue }
+            for change in app.layers {
+                if change.name == base.name { layer = change.over(layer) }
+            }
+        }
+        out.push(layer)
+    }
+    out
+}
+"##
+
+priv const CORE_WINDOWS: str = r##"/// Where `Action.Window` can put a window, and what else it can do with it.
+namespace bloodpad.core
+
+/// For lists and menus, in the order of `WINDOW_PLACES`.
+@derive(Copy, Eq, std.Show)
+pub enum PlaceGroup { Halves, Quarters, Thirds, Fourths, Sixths, Size, Move, Window, Mac }
+
+/// The heading over a group.
+pub fn PlaceGroup.label(g: PlaceGroup) -> str {
+    match g {
+        .Halves => "Halves",
+        .Quarters => "Quarters",
+        .Thirds => "Thirds",
+        .Fourths => "Fourths",
+        .Sixths => "Sixths",
+        .Size => "Size",
+        .Move => "Move",
+        .Window => "Window and tabs",
+        .Mac => "The whole Mac",
+    }
+}
+
+@derive(Eq, std.Show)
+pub struct WindowPlace {
+    /// As written in `layout.toml`.
+    pub name: str,
+    pub group: PlaceGroup,
+    /// For people.
+    pub label: str,
+    /// The part of the screen it fills, without the menu bar and the Dock. `None` if that depends on the window, or if it moves none.
+    pub area: Option<Rect> = .None,
+    /// The same on a screen that is higher than wide, where thirds and fourths go from top to bottom. `None` if it is `area` there too.
+    pub tall: Option<Rect> = .None,
+}
+
+pub fn WindowPlace.area_on(p: WindowPlace, is_tall: bool) -> Option<Rect> { if is_tall && p.tall is .Some(r) { .Some(r) } else { p.area } }
+
+/// Every place there is. American spellings of the names work too, see `window_place_at`.
+pub const WINDOW_PLACES: [WindowPlace; 47] = [
+    WindowPlace { name: "left_half", group: .Halves, label: "Left half", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.5, h: 1.0 }) },
+    WindowPlace { name: "centre_half", group: .Halves, label: "Centre half", area: .Some(Rect { x: 0.25, y: 0.0, w: 0.5, h: 1.0 }) },
+    WindowPlace { name: "right_half", group: .Halves, label: "Right half", area: .Some(Rect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 }) },
+    WindowPlace { name: "top_half", group: .Halves, label: "Top half", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_half", group: .Halves, label: "Bottom half", area: .Some(Rect { x: 0.0, y: 0.5, w: 1.0, h: 0.5 }) },
+    WindowPlace { name: "top_left", group: .Quarters, label: "Top left", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "top_right", group: .Quarters, label: "Top right", area: .Some(Rect { x: 0.5, y: 0.0, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "bottom_left", group: .Quarters, label: "Bottom left", area: .Some(Rect { x: 0.0, y: 0.5, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "bottom_right", group: .Quarters, label: "Bottom right", area: .Some(Rect { x: 0.5, y: 0.5, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "first_third", group: .Thirds, label: "First third", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 / 3.0 }),
+    },
+    WindowPlace { name: "centre_third", group: .Thirds, label: "Centre third", area: .Some(Rect { x: 1.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 1.0 / 3.0, w: 1.0, h: 1.0 / 3.0 }),
+    },
+    WindowPlace { name: "last_third", group: .Thirds, label: "Last third", area: .Some(Rect { x: 2.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 2.0 / 3.0, w: 1.0, h: 1.0 / 3.0 }),
+    },
+    WindowPlace { name: "first_two_thirds", group: .Thirds, label: "First two thirds", area: .Some(Rect { x: 0.0, y: 0.0, w: 2.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 2.0 / 3.0 }),
+    },
+    WindowPlace { name: "centre_two_thirds", group: .Thirds, label: "Centre two thirds", area: .Some(Rect { x: 1.0 / 6.0, y: 0.0, w: 2.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 1.0 / 6.0, w: 1.0, h: 2.0 / 3.0 }),
+    },
+    WindowPlace { name: "last_two_thirds", group: .Thirds, label: "Last two thirds", area: .Some(Rect { x: 1.0 / 3.0, y: 0.0, w: 2.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 1.0 / 3.0, w: 1.0, h: 2.0 / 3.0 }),
+    },
+    WindowPlace { name: "first_fourth", group: .Fourths, label: "First fourth", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "second_fourth", group: .Fourths, label: "Second fourth", area: .Some(Rect { x: 0.25, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.25, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "third_fourth", group: .Fourths, label: "Third fourth", area: .Some(Rect { x: 0.5, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.5, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "last_fourth", group: .Fourths, label: "Last fourth", area: .Some(Rect { x: 0.75, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.75, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "first_three_fourths", group: .Fourths, label: "First three fourths", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.75, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.75 }),
+    },
+    WindowPlace { name: "last_three_fourths", group: .Fourths, label: "Last three fourths", area: .Some(Rect { x: 0.25, y: 0.0, w: 0.75, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.25, w: 1.0, h: 0.75 }),
+    },
+    WindowPlace { name: "top_left_sixth", group: .Sixths, label: "Top left sixth", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "top_centre_sixth", group: .Sixths, label: "Top centre sixth", area: .Some(Rect { x: 1.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "top_right_sixth", group: .Sixths, label: "Top right sixth", area: .Some(Rect { x: 2.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_left_sixth", group: .Sixths, label: "Bottom left sixth", area: .Some(Rect { x: 0.0, y: 0.5, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_centre_sixth", group: .Sixths, label: "Bottom centre sixth", area: .Some(Rect { x: 1.0 / 3.0, y: 0.5, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_right_sixth", group: .Sixths, label: "Bottom right sixth", area: .Some(Rect { x: 2.0 / 3.0, y: 0.5, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "maximise", group: .Size, label: "Full size", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }) },
+    WindowPlace { name: "almost_maximise", group: .Size, label: "Almost full size", area: .Some(Rect { x: 0.05, y: 0.05, w: 0.9, h: 0.9 }) },
+    WindowPlace { name: "maximise_height", group: .Size, label: "Full height" },
+    WindowPlace { name: "larger", group: .Size, label: "Larger" },
+    WindowPlace { name: "smaller", group: .Size, label: "Smaller" },
+    WindowPlace { name: "restore", group: .Size, label: "Back to the old place" },
+    WindowPlace { name: "centre", group: .Move, label: "Centre" },
+    WindowPlace { name: "move_left", group: .Move, label: "To the left edge" },
+    WindowPlace { name: "move_right", group: .Move, label: "To the right edge" },
+    WindowPlace { name: "move_up", group: .Move, label: "To the top edge" },
+    WindowPlace { name: "move_down", group: .Move, label: "To the bottom edge" },
+    WindowPlace { name: "next_display", group: .Move, label: "Next display" },
+    WindowPlace { name: "previous_display", group: .Move, label: "Previous display" },
+    WindowPlace { name: "minimise", group: .Window, label: "Minimise" },
+    WindowPlace { name: "close", group: .Window, label: "Close" },
+    WindowPlace { name: "next_tab", group: .Window, label: "Next tab" },
+    WindowPlace { name: "previous_tab", group: .Window, label: "Previous tab" },
+    WindowPlace { name: "mission_control", group: .Mac, label: "Mission Control" },
+    WindowPlace { name: "app_expose", group: .Mac, label: "App Exposé" },
+    WindowPlace { name: "show_desktop", group: .Mac, label: "Show desktop" },
+]
+
+/// Where `name` is in `WINDOW_PLACES`, with British or American spelling.
+pub fn window_place_at(name: str) -> Option<u64> {
+    let british = name.replace("center", "centre").replace("maximize", "maximise").replace("minimize", "minimise")
+    for i in 0..WINDOW_PLACES.len() {
+        if WINDOW_PLACES[i].name == british { return .Some(i) }
+    }
+    .None
+}
+
+pub fn is_window_place(name: str) -> bool { window_place_at(name) is .Some(_) }
+"##
+
+priv const CORE_MODIFIERS: str = r##"/// The keys that can hold a layer open. No other key has a name in this package.
+namespace bloodpad.core
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Modifier { LeftCmd, RightCmd, LeftOption, RightOption, LeftShift, RightShift, LeftCtrl, RightCtrl, Fn }
+
+pub const MODIFIERS: [Modifier; 9] = [
+    .LeftCmd, .RightCmd, .LeftOption, .RightOption, .LeftShift, .RightShift, .LeftCtrl, .RightCtrl, .Fn,
+]
+
+/// The name used in `layout.toml` and in recordings.
+pub fn Modifier.name(m: Modifier) -> str {
+    match m {
+        .LeftCmd => "left_cmd",
+        .RightCmd => "right_cmd",
+        .LeftOption => "left_option",
+        .RightOption => "right_option",
+        .LeftShift => "left_shift",
+        .RightShift => "right_shift",
+        .LeftCtrl => "left_ctrl",
+        .RightCtrl => "right_ctrl",
+        .Fn => "fn",
+    }
+}
+
+pub fn Modifier.from_name(name: str) -> Option<Modifier> {
+    for m in MODIFIERS {
+        if m.name() == name { return .Some(m) }
+    }
+    .None
+}
+
+priv fn Modifier.bit(m: Modifier) -> u16 {
+    match m {
+        .LeftCmd => 1,
+        .RightCmd => 2,
+        .LeftOption => 4,
+        .RightOption => 8,
+        .LeftShift => 16,
+        .RightShift => 32,
+        .LeftCtrl => 64,
+        .RightCtrl => 128,
+        .Fn => 256,
+    }
+}
+
+/// A set of modifiers.
+@derive(Copy, Eq)
+pub struct Mods { priv bits: u16 }
+
+pub fn Mods.none() -> Mods { Mods { bits: 0 } }
+
+pub fn Mods.of(keys: [Modifier]) -> Mods {
+    let bits: u16 = 0
+    for m in keys { bits |= m.bit() }
+    Mods { bits }
+}
+
+pub fn Mods.is_empty(m: Mods) -> bool { m.bits == 0 }
+
+pub fn Mods.contains(m: Mods, key: Modifier) -> bool { m.bits & key.bit() != 0 }
+
+/// Whether every key of `part` is in `m`.
+pub fn Mods.contains_all(m: Mods, part: Mods) -> bool { m.bits & part.bits == part.bits }
+
+/// `fn+left_option` as in `layout.toml`, in a fixed order; `none` for the empty set.
+pub fn Mods.text(m: Mods) -> str {
+    if m.is_empty() { return "none" }
+    let names = [k.name() for k in MODIFIERS if m.contains(k)]
+    std.text.join(names, "+")
+}
+
+/// Reads what `Mods.text` writes, in any order. `None` when a name is unknown or there twice.
+pub fn Mods.parse(text: str) -> Option<Mods> {
+    if text == "none" { return .Some(Mods.none()) }
+    let all = Mods.none()
+    for part in text.split("+") {
+        let key = Modifier.from_name(part)?
+        if all.contains(key) { return .None }
+        all = Mods { bits: all.bits | key.bit() }
+    }
+    .Some(all)
+}
+
+impl std.Show for Mods {
+    fn show(m: Self, mut s: str) { s.push(m.text()) }
+}
+"##
+
+priv const PAD_PACKAGE: str = r##"/// What a config.blood builds its layout with. It shares that file's namespace, so `rect(..)` needs no prefix there.
+Package {
+    name: "pad"
+    caps: []
+    deps: [Dep { name: "bloodpad.core" }]
+}
+"##
+
+priv const PAD_PAD: str = r##"/// The builder. Blood can't keep a closure, so none is kept: the whole layout function runs again for every callback, and only the
+/// closure that was asked for runs. That takes microseconds.
+namespace config
+
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> bloodpad.core.Rect { bloodpad.core.Rect { x, y, w, h } }
+
+/// What a shape or button does, decided when it is used.
+pub struct Ctx { priv front: str, priv asked: bool, priv actions: Vec<bloodpad.core.Action>, priv mistake: str }
+
+/// The bundle id of the app in front, such as "com.apple.Safari".
+pub fn Ctx.front_app(mut c: Ctx) -> str {
+    c.asked = true
+    c.front.clone()
+}
+pub fn Ctx.open_app(mut c: Ctx, name: str) { c.actions.push(open_app(name)) }
+pub fn Ctx.open_url(mut c: Ctx, url: str) { c.actions.push(open_url(url)) }
+pub fn Ctx.open_file(mut c: Ctx, path: str) { c.actions.push(open_file(path)) }
+pub fn Ctx.keys(mut c: Ctx, keys: str) { c.actions.push(press_keys(keys)) }
+pub fn Ctx.text(mut c: Ctx, text: str) { c.actions.push(type_text(text)) }
+/// "left_half", "first_third", "restore" and so on: the list is in layout.toml.
+pub fn Ctx.window(mut c: Ctx, place: str) {
+    if bloodpad.core.is_window_place(place) { c.actions.push(.Window(place.clone())) } else { c.mistake = "\"$place\" is not a window place." }
+}
+/// A place of your own, in percent of the screen without the menu bar and the Dock.
+pub fn Ctx.window_at(mut c: Ctx, x: f64, y: f64, width: f64, height: f64) { c.actions.push(window_at(x, y, width, height)) }
+pub fn Ctx.shortcut(mut c: Ctx, name: str) { c.actions.push(run_shortcut(name)) }
+/// Only runs if the user turned scripts on in Bloodpad's settings, like `shell`.
+pub fn Ctx.applescript(mut c: Ctx, source: str) { c.actions.push(.Applescript(source.clone())) }
+pub fn Ctx.shell(mut c: Ctx, command: str) { c.actions.push(.Shell(command.clone())) }
+pub fn Ctx.run_macro(mut c: Ctx, name: str) { c.actions.push(.Macro(name.clone())) }
+/// "previous", "play_pause", "next", "mute", "volume_up" or "volume_down".
+pub fn Ctx.media(mut c: Ctx, key: str) {
+    if pad.named<bloodpad.core.MediaKey>(key) is .Some(k) { c.actions.push(.Media(k)) } else { c.mistake = "\"$key\" is not a media key." }
+}
+
+/// Plain actions, for the steps of a macro.
+pub fn open_app(name: str) -> bloodpad.core.Action { .OpenApp(name.clone()) }
+pub fn open_url(url: str) -> bloodpad.core.Action { .OpenUrl(url.clone()) }
+pub fn open_file(path: str) -> bloodpad.core.Action { .OpenFile(path.clone()) }
+pub fn press_keys(keys: str) -> bloodpad.core.Action { .Keys(keys.clone()) }
+pub fn type_text(text: str) -> bloodpad.core.Action { .Text(text.clone()) }
+pub fn window(place: str) -> bloodpad.core.Action { .Window(place.clone()) }
+pub fn window_at(x: f64, y: f64, width: f64, height: f64) -> bloodpad.core.Action { .WindowAt { x, y, width, height } }
+pub fn run_shortcut(name: str) -> bloodpad.core.Action { .Shortcut(name.clone()) }
+
+/// The callback that was asked for, if any, and its answer; and the mistakes so far.
+priv struct Desk { want: str, front: str, answer: Option<Ctx>, mistakes: Vec<str> }
+
+priv fn Desk.empty() -> Desk { Desk { want: "", front: "", answer: .None, mistakes: [] } }
+
+/// First run: `run` is tried once. If it never asked for the app in front, what it did is all it can ever do
+/// (a closure without `needs` reaches nothing else), so that is the action. Otherwise it is a callback.
+priv fn decide(mut desk: Desk, id: str, run: (mut Ctx) -> ()) -> bloodpad.core.Action {
+    if desk.want.len() > 0 && desk.want != id { return .Callback(id.clone()) }
+    let ctx = Ctx { front: desk.front.clone(), asked: false, actions: [], mistake: "" }
+    run(mut ctx)
+    if desk.want == id {
+        desk.answer = .Some(ctx)
+        return .Callback(id.clone())
+    }
+    if ctx.mistake.len() > 0 { desk.mistakes.push("$id: ${ctx.mistake}") }
+    if !ctx.asked && ctx.actions.len() == 1 { ctx.actions[0].clone() } else { .Callback(id.clone()) }
+}
+
+@derive(Copy)
+pub struct SliderOptions {
+    pub fingers: u64 = 1,
+    pub press: bloodpad.core.Press = .Any,
+    pub step: f64 = 0.02,
+    pub sensitivity: f64 = 1.0,
+    pub fine: bool = true,
+    pub reverse: bool = false,
+    pub ticks: bool = true,
+}
+
+/// The same for a slider that presses keys. `step` is the part of its length for one press.
+@derive(Copy)
+pub struct KeySliderOptions {
+    pub fingers: u64 = 1,
+    pub press: bloodpad.core.Press = .Any,
+    pub step: f64 = 0.05,
+    pub sensitivity: f64 = 1.0,
+    pub fine: bool = false,
+    pub reverse: bool = false,
+    pub ticks: bool = true,
+}
+
+@derive(Copy)
+pub struct ButtonOptions { pub fingers: u64 = 1, pub press: bloodpad.core.Press = .Any }
+
+pub struct Layer { priv layer: bloodpad.core.Layer, priv desk: Desk }
+
+/// A slider for "volume", "brightness", "scroll" or "zoom", which is also the zone's name.
+pub fn Layer.slider(mut l: Layer, controls: str, r: bloodpad.core.Rect, o: SliderOptions = SliderOptions {}) {
+    let known = pad.named<bloodpad.core.Control>(controls)
+    if known is .Some(.Keys) {
+        l.desk.mistakes.push("${l.layer.name}: a slider for \"keys\" has to say which ones. Use key_slider.")
+        return
+    }
+    if known is .None { l.desk.mistakes.push("${l.layer.name}: a slider can't control \"$controls\". Use volume, brightness, scroll or zoom.") }
+    l.layer.zones.push(bloodpad.core.Zone {
+        name: controls.clone(), kind: .Slider, rect: r, controls: known, fingers: o.fingers, press: o.press,
+        step: o.step, sensitivity: o.sensitivity, fine: o.fine, reverse: o.reverse, ticks: o.ticks,
+    })
+}
+
+/// A slider that presses keys: `up` for every step up or right, `down` for every step down or left, such as "right" and "left".
+pub fn Layer.key_slider(mut l: Layer, name: str, r: bloodpad.core.Rect, up: str, down: str, o: KeySliderOptions = KeySliderOptions {}) {
+    l.layer.zones.push(bloodpad.core.Zone {
+        name: name.clone(), kind: .Slider, rect: r, controls: .Some(.Keys), up: .Some(up.clone()), down: .Some(down.clone()), fingers: o.fingers,
+        press: o.press, step: o.step, sensitivity: o.sensitivity, fine: o.fine, reverse: o.reverse, ticks: o.ticks,
+    })
+}
+
+pub fn Layer.button(mut l: Layer, name: str, r: bloodpad.core.Rect, run: (mut Ctx) -> ()) {
+    l.button_with(name, r, ButtonOptions {}, run)
+}
+
+pub fn Layer.button_with(mut l: Layer, name: str, r: bloodpad.core.Rect, o: ButtonOptions, run: (mut Ctx) -> ()) {
+    let action = decide(mut l.desk, "${l.layer.name}/button/$name", run)
+    l.layer.zones.push(bloodpad.core.Zone {
+        name: name.clone(), kind: .Button, rect: r, fingers: o.fingers, press: o.press, action: .Some(action),
+    })
+}
+
+/// What two quick taps on the button `name` do. The button has to be there already.
+pub fn Layer.double_tap(mut l: Layer, name: str, run: (mut Ctx) -> ()) {
+    let action = decide(mut l.desk, "${l.layer.name}/double/$name", run)
+    if l.button_at("double_tap", name) is .Some(i) { l.layer.zones[i].double = .Some(action) }
+}
+
+/// What the button `name` does when a finger rests on it. The button has to be there already.
+pub fn Layer.long_press(mut l: Layer, name: str, run: (mut Ctx) -> ()) {
+    let action = decide(mut l.desk, "${l.layer.name}/long/$name", run)
+    if l.button_at("long_press", name) is .Some(i) { l.layer.zones[i].long = .Some(action) }
+}
+
+priv fn Layer.button_at(mut l: Layer, what: str, name: str) -> Option<u64> {
+    let at = l.layer.zones.find_index({ z => z.kind is .Button && z.name == name })
+    if at is .None { l.desk.mistakes.push("${l.layer.name}: $what(\"$name\") needs a button with that name above it.") }
+    at
+}
+
+/// Where shapes can be drawn.
+pub fn Layer.draw_area(mut l: Layer, r: bloodpad.core.Rect) {
+    l.layer.zones.push(bloodpad.core.Zone { name: "draw_here", kind: .Draw, rect: r })
+}
+
+/// What drawing a shape does: a built-in one, such as "circle" or "check", or one you recorded in the settings window.
+pub fn Layer.shape(mut l: Layer, name: str, run: (mut Ctx) -> ()) {
+    l.layer.shapes.push(shaped(mut l.desk, l.layer.name, name, run))
+}
+
+priv fn shaped(mut desk: Desk, place: str, name: str, run: (mut Ctx) -> ()) -> bloodpad.core.Shape {
+    bloodpad.core.Shape { shape: name.clone(), action: decide(mut desk, "$place/shape/$name", run) }
+}
+
+/// What one app changes. Anything not named stays as in the layer.
+pub struct Change { priv app: str, priv change: bloodpad.core.LayerChange, priv desk: Desk }
+
+/// Switches a zone of the layer off.
+pub fn Change.remove(mut c: Change, zone: str) { c.change.remove.push(zone.clone()) }
+
+/// Gives a button of the layer something else to do.
+pub fn Change.button(mut c: Change, name: str, run: (mut Ctx) -> ()) {
+    let action = decide(mut c.desk, "${c.app}/${c.change.name}/button/$name", run)
+    let i = c.at(name)
+    c.change.zones[i].action = .Some(action)
+}
+
+/// What two quick taps on a button of the layer do now.
+pub fn Change.double_tap(mut c: Change, name: str, run: (mut Ctx) -> ()) {
+    let action = decide(mut c.desk, "${c.app}/${c.change.name}/double/$name", run)
+    let i = c.at(name)
+    c.change.zones[i].double = .Some(action)
+}
+
+/// What a finger that rests on a button of the layer does now.
+pub fn Change.long_press(mut c: Change, name: str, run: (mut Ctx) -> ()) {
+    let action = decide(mut c.desk, "${c.app}/${c.change.name}/long/$name", run)
+    let i = c.at(name)
+    c.change.zones[i].long = .Some(action)
+}
+
+/// Where the zone `name` is changed. Adds a change that says nothing yet if there is none.
+priv fn Change.at(mut c: Change, name: str) -> u64 {
+    if c.change.zones.find_index({ z => z.name == name }) is .Some(i) { return i }
+    c.change.zones.push(bloodpad.core.ZoneChange { name: name.clone() })
+    c.change.zones.len() - 1
+}
+
+/// Changes any setting of a zone, or adds one that has a kind and a rect.
+pub fn Change.zone(mut c: Change, move change: bloodpad.core.ZoneChange) { c.change.zones.push(change) }
+
+pub fn Change.shape(mut c: Change, name: str, run: (mut Ctx) -> ()) {
+    c.change.shapes.push(shaped(mut c.desk, "${c.app}/${c.change.name}", name, run))
+}
+
+@derive(Copy)
+pub struct MacroOptions { pub timeout_ms: u64 = 5000 }
+
+pub struct Steps { priv steps: Vec<bloodpad.core.Step> }
+
+pub fn Steps.run(mut s: Steps, move action: bloodpad.core.Action) { s.steps.push(.Run(action)) }
+pub fn Steps.wait(mut s: Steps, ms: u64) { s.steps.push(.Wait(ms)) }
+/// Runs `action` only while `app` (a bundle id) is in front.
+pub fn Steps.if_app(mut s: Steps, app: str, move action: bloodpad.core.Action) { s.steps.push(.IfApp { app: app.clone(), action }) }
+
+pub struct Pad { priv layout: bloodpad.core.Layout, priv desk: Desk }
+
+/// A layer, in force while `hold` is held: one key such as "left_option", or several as in "fn+left_option". That is also its name.
+pub fn Pad.layer(mut p: Pad, hold: str, body: (mut Layer) -> ()) {
+    let keys: Vec<bloodpad.core.Modifier> = []
+    let desk = std.mem.replace(mut p.desk, Desk.empty())
+    for part in hold.split("+") {
+        if bloodpad.core.Modifier.from_name(part.trim()) is .Some(k) { keys.push(k) } else { desk.mistakes.push("\"${part.trim()}\" is not a key you can hold.") }
+    }
+    let l = Layer { layer: bloodpad.core.Layer { name: hold.clone(), hold: keys, zones: [], shapes: [] }, desk }
+    body(mut l)
+    p.desk = l.desk
+    p.layout.layers.push(l.layer)
+}
+
+/// What changes in layer `hold` while the app `bundle_id` is in front.
+pub fn Pad.app(mut p: Pad, bundle_id: str, hold: str, body: (mut Change) -> ()) {
+    let desk = std.mem.replace(mut p.desk, Desk.empty())
+    let c = Change { app: bundle_id.clone(), change: bloodpad.core.LayerChange { name: hold.clone(), remove: [], zones: [], shapes: [] }, desk }
+    body(mut c)
+    p.desk = c.desk
+    // An app that is there already gets one more layer.
+    if p.layout.apps.find_index({ a => a.bundle_id == bundle_id }) is .Some(i) {
+        p.layout.apps[i].layers.push(c.change)
+    } else {
+        p.layout.apps.push(bloodpad.core.App { name: bundle_id.clone(), bundle_id: bundle_id.clone(), layers: [c.change] })
+    }
+}
+
+/// A macro: several actions, one after the other.
+pub fn Pad.steps(mut p: Pad, name: str, o: MacroOptions, body: (mut Steps) -> ()) {
+    let s = Steps { steps: [] }
+    body(mut s)
+    p.layout.macros.push(bloodpad.core.Macro { name: name.clone(), timeout_ms: o.timeout_ms, steps: s.steps })
+}
+
+/// Runs `layout` once, looking for the callback `want` (none for "").
+priv fn run_layout(layout: (mut Pad) -> (), want: str, front: str) -> Pad {
+    let p = Pad {
+        layout: bloodpad.core.Layout { version: 1, layers: [], apps: [], macros: [] },
+        desk: Desk { want: want.clone(), front: front.clone(), answer: .None, mistakes: [] },
+    }
+    layout(mut p)
+    p
+}
+
+/// The helper's first line: what `layout` builds.
+pub fn hello(layout: (mut Pad) -> ()) -> pad.Hello {
+    let p = run_layout(layout, "", "")
+    pad.Hello { bloodpad: pad.VERSION, mistakes: p.desk.mistakes, layout: p.layout }
+}
+
+pub fn answer(layout: (mut Pad) -> (), call: pad.Call) -> pad.Answer {
+    match run_layout(layout, call.callback, call.front_app).desk.answer {
+        .Some(ctx) => pad.Answer { id: call.id, actions: ctx.actions.clone(), error: ctx.mistake.clone() },
+        .None => pad.Answer { id: call.id, actions: [], error: "config.blood has no callback \"${call.callback}\"." },
+    }
+}
+"##
+
+priv const PAD_WIRE: str = r##"/// The lines Bloodpad and the config.blood helper send each other: one JSON object on each line.
+namespace pad
+
+/// Both sides have to agree on this number.
+pub const VERSION: u64 = 1
+
+/// The helper's first line. `mistakes` holds names config.blood used that don't exist.
+@derive(Eq, std.Json)
+pub struct Hello { pub bloodpad: u64, pub mistakes: Vec<str>, pub layout: bloodpad.core.Layout }
+
+/// Bloodpad asks what `callback` does now.
+@derive(Eq, std.Json)
+pub struct Call { pub id: u64, pub callback: str, pub front_app: str }
+
+@derive(Eq, std.Json)
+pub struct Answer { pub id: u64, pub actions: Vec<bloodpad.core.Action>, pub error: str = "" }
+"##
+
+priv const PAD_WORDS: str = r##"/// How the model's enums are written in layout.toml and config.blood: as in their JSON.
+namespace pad
+
+/// The value called `name`, such as `volume` for a `Control`.
+pub fn named<T: std.Json>(name: str) -> Option<T> { (try std.json.decode<T>(std.json.encode(name))).ok() }
+
+/// The name of `value`.
+pub fn name_of<T: std.Json>(value: T) -> str { std.json.decode<str>(std.json.encode(value)) ?? "" }
+"##
+
+priv const HELPER_PACKAGE: str = r##"/// Written by Bloodpad: the program around the user's config.blood.
+Package {
+    name: "helper"
+    entry: "helper.main"
+    caps: [.Scheduler, .Stdio]
+    deps: [Dep { name: "bloodpad.core" }, Dep { name: "pad" }, Dep { name: "user", caps: [.Stdio] }]
+}
+"##
+
+priv const HELPER_MAIN: str = r##"/// Written by Bloodpad: runs the user's config.blood and answers Bloodpad's calls.
+namespace helper
+
+/// How long config.blood may go on after Bloodpad closed the pipe, or died.
+priv const GRACE_NS: u64 = 500_000_000
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let calls = std.sync.Channel.new<str>(8)
+    let done = std.sync.WaitFlag.new()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            // config.blood may loop for ever, so another task watches the pipe. It starts first.
+            let reader = fork { read_calls(calls, done) }
+            answer_calls(calls)
+            done.notify_all()
+            std.tasks.Task.join_ok(move reader)
+        }
+    }
+    std.sync.Channel.release(move calls)
+    0
+}
+
+/// Hands each line on, until Bloodpad closes the pipe. A failed `assert` ends the whole program, whatever the other task does.
+priv fn read_calls(calls: std.sync.Channel<str>, done: std.sync.WaitFlag) needs { std.sys.Stdio } {
+    let inbox = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut inbox) ?? 0) > 0 {
+        loop {
+            let end = std.bytes.find_byte(inbox.view_of(), 0, inbox.len(), '\n')
+            if end >= inbox.len() { break }
+            let _ = calls.try_send(std.text.from_utf8_lossy(inbox.view_range(0, end)))
+            inbox.consume(end + 1)
+        }
+    }
+    std.sync.Channel.close(calls)
+    assert done.wait_timeout(GRACE_NS)
+}
+
+priv fn answer_calls(calls: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let ok = say(std.json.encode(config.hello(config.layout)))
+    while ok {
+        let line = calls.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let back = match try std.json.decode<pad.Call>(line) {
+            .Ok(call) => config.answer(config.layout, call),
+            .Err(e) => pad.Answer { id: 0, actions: [], error: "not a call: ${e.format()}" },
+        }
+        ok = say(std.json.encode(back))
+    }
+}
+
+priv fn say(line: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("$line\n")).is_ok() }
+"##
+
+priv const USER_PACKAGE: str = r##"/// Only for this repository: lets the compiler check config.blood. Bloodpad writes a file like this around the user's own config.blood,
+/// and `caps` is all that one may do.
+Package {
+    name: "user"
+    caps: [.Stdio]
+    deps: [Dep { name: "bloodpad.core" }, Dep { name: "pad" }]
+}
+"##
+

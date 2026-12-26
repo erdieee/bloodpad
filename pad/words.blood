@@ -1,0 +1,8 @@
+/// How the model's enums are written in layout.toml and config.blood: as in their JSON.
+namespace pad
+
+/// The value called `name`, such as `volume` for a `Control`.
+pub fn named<T: std.Json>(name: str) -> Option<T> { (try std.json.decode<T>(std.json.encode(name))).ok() }
+
+/// The name of `value`.
+pub fn name_of<T: std.Json>(value: T) -> str { std.json.decode<str>(std.json.encode(value)) ?? "" }

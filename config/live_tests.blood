@@ -1,0 +1,135 @@
+namespace bloodpad.config
+
+/// The next event for which `is_it` holds, passing over others, or `.None` after 20 s.
+priv fn event_where(live: Live, is_it: (Event) -> bool) -> Option<Event> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < until {
+        if live.wait(100_000_000) is .Some(e) && is_it(e) { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn next_layout(live: Live) -> Option<bloodpad.core.Layout> needs { std.sys.Clock } {
+    match event_where(live, { e => e is .Layout { .. } }) {
+        .Some(.Layout { layout, .. }) => .Some(layout.clone()),
+        _ => .None,
+    }
+}
+
+/// Waits for notes with a problem that has `part` in it, or, for "", without any problem.
+priv fn notes_say(live: Live, part: str) -> bool needs { std.sys.Clock } { event_where(live, { e => says(e, part) }) is .Some(_) }
+
+priv fn says(e: Event, part: str) -> bool {
+    let .Notes { problems, .. } = e else { return false }
+    if part.is_empty() { return problems.is_empty() }
+    for p in problems {
+        if p.text().contains(part) { return true }
+    }
+    false
+}
+
+priv fn write(f: Folder, name: str, text: str) needs { std.sys.Fs } { assert (try std.sys.write_text(std.path.join(f.path, name), text)).is_ok() }
+
+/// Writes into the file itself, as some editors do.
+priv fn shell(script: str, dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = dir.clone()
+    assert (try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status is .Code(0)
+}
+
+priv fn volume_step(l: Option<bloodpad.core.Layout>) -> f64 { if l is .Some(x) { x.layers[0].zones[1].step } else { -1.0 } }
+
+priv fn with_step(step: str) -> str { set(default_layout_text(), ["layer", "media", "zone", "volume", "step"], step) ?? "" }
+
+test "the first events are the whole state" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = Folder.open(std.path.join(dir.path(), "files"))?
+        let live = Live.new(folder, std.path.join(dir.path(), "cache"), Surroundings.read())
+        defer Live.close(move live)
+        scope {
+            let task = fork { live.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer live.stop()
+            assert live.wait(5_000_000_000) is .Some(.Settings(_))
+            assert live.wait(1_000_000_000) is .Some(.Shapes(_))
+            assert live.wait(1_000_000_000) is .Some(.Layout { .. })
+            assert live.wait(1_000_000_000) is .Some(.Notes { problems, .. }) && problems.is_empty()
+            assert (try live.call("any", "")) is .Err(_)
+        }
+    }
+}
+
+test "every way to save is seen, a broken file changes nothing, and what is the same is no news" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "files"))?
+        let live = Live.new(f, std.path.join(dir.path(), "cache"), Surroundings.read())
+        defer Live.close(move live)
+        scope {
+            let task = fork { live.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer live.stop()
+            assert volume_step(next_layout(live)) == 0.02 && notes_say(live, "")
+            // In place, by a rename, with a backup first, and by our own save.
+            for (n, script) in [("0.03", "cat new > layout.toml; rm new"), ("0.04", "mv new layout.toml"), ("0.05", "mv layout.toml layout.toml~; cp new layout.toml; rm new layout.toml~")] {
+                write(f, "new", with_step(n))
+                shell(script, f.path)
+                assert volume_step(next_layout(live)) == (std.num.parse_f64(n) ?? 0.0)
+            }
+            f.save(LAYOUT_TOML, f.read(LAYOUT_TOML)?, with_step("0.06"))?
+            live.look()
+            assert volume_step(next_layout(live)) == 0.06
+            write(f, LAYOUT_TOML, "version = ")
+            assert notes_say(live, "layout.toml:1:")
+            write(f, LAYOUT_TOML, with_step("0.06"))
+            assert notes_say(live, "")
+            // Nothing new in these.
+            shell("touch layout.toml; echo hi > other.txt", f.path)
+            write(f, LAYOUT_TOML, "${with_step("0.06")}\n# more\n")
+            assert live.wait(3_000_000_000) is .None
+            write(f, SETTINGS_TOML, default_settings_text().replace("haptics = \"medium\"", "haptics = \"off\""))
+            assert event_where(live, { e => e is .Settings(_) }) is .Some(.Settings(s)) && s.haptics is .Off
+            f.save_shapes([learned("star")])?
+            assert event_where(live, { e => e is .Shapes(_) }) is .Some(.Shapes(s)) && s.len() == 1
+            // A file that is a link, and a change where it points.
+            std.sys.write_text(std.path.join(dir.path(), "real.toml"), with_step("0.07"))?
+            shell("ln -sf ../real.toml layout.toml", f.path)
+            assert volume_step(next_layout(live)) == 0.07
+            std.sys.write_text(std.path.join(dir.path(), "real.toml"), with_step("0.08"))?
+            assert volume_step(next_layout(live)) == 0.08
+        }
+    }
+}
+
+test "without a compiler the layout of layout.toml stays, with a friendly reason" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "files"))?
+        write(f, SETTINGS_TOML, default_settings_text().replace("layout = \"toml\"", "layout = \"blood\"").replace("blood = \"\"", "blood = \"/not/there\""))
+        let live = Live.new(f, std.path.join(dir.path(), "cache"), Surroundings.read())
+        defer Live.close(move live)
+        scope {
+            let task = fork { live.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer live.stop()
+            assert event_where(live, { e => e is .Layout { .. } }) is .Some(.Layout { source, .. }) && source is .Toml
+            assert notes_say(live, "no Blood compiler at \"/not/there\"")
+            // The example is there to begin with.
+            assert f.read(CONFIG_BLOOD)? == default_blood_text()
+            write(f, SETTINGS_TOML, default_settings_text())
+            assert notes_say(live, "")
+        }
+        let nobody = Surroundings { home: "/none", path: "relative:/none", vars: [] }
+        let found = try find_blood(Settings {}, nobody)
+        // This Mac may have one where Blood installs itself.
+        assert match found {
+            .Ok(path) => path.starts_with("/opt/homebrew/bin/") || path.starts_with("/usr/local/bin/"),
+            .Err(e) => e.problems[0].reason.contains("Install Blood $BLOOD_VERSION"),
+        }
+    }
+}

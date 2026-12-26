@@ -1,0 +1,213 @@
+/// What the files say now, and what of it is in use: a file that got broken changes nothing but the list of problems.
+namespace bloodpad.config
+
+/// What the app gets to know. Each one replaces the one of its kind before.
+@derive(Eq)
+pub enum Event {
+    /// To hand to the engine. `source` is the file it came from.
+    Layout { layout: bloodpad.core.Layout, source: Source },
+    Settings { settings: Settings },
+    Shapes { shapes: Vec<bloodpad.core.LearnedShape> },
+    /// All that is wrong now, and what is only worth knowing. Both empty when all is well.
+    Notes { problems: Vec<Note>, hints: Vec<Note> },
+    /// Whether config.blood is being compiled.
+    Building { on: bool },
+}
+
+/// All files at once, for a start that can't wait for events.
+pub struct Loaded {
+    pub layout: bloodpad.core.Layout,
+    pub settings: Settings,
+    pub shapes: Vec<bloodpad.core.LearnedShape>,
+    pub problems: Vec<Note>,
+    pub hints: Vec<Note>,
+}
+
+/// `config.blood` isn't run for this: until it is compiled, the layout of layout.toml is in force.
+pub fn Folder.load(f: Folder) -> Loaded needs { std.sys.Clock, std.sys.Fs } {
+    let s = new_state(f)
+    let events: Vec<Event> = []
+    let _ = look_at_files(mut s, mut events)
+    let (problems, hints) = all_notes(s)
+    Loaded { layout: s.layout, settings: s.settings, shapes: s.learned.shapes, problems, hints }
+}
+
+/// One file as it was last seen.
+priv struct Seen { name: str, stamp: Option<std.sys.Stat>, text: Option<Result<str, Refused>> }
+
+/// `layout` is the one in force. `toml` is the last good layout.toml with its text, and `toml_problems` what is wrong with it now.
+priv struct State {
+    folder: Folder,
+    seen: Vec<Seen>,
+    settings: Settings,
+    settings_problems: Vec<Note>,
+    learned: Learned,
+    toml: Reading,
+    toml_text: str,
+    toml_problems: Vec<Note>,
+    layout: bloodpad.core.Layout,
+    source: Source,
+    blood_problems: Vec<Note>,
+    told: Option<Event>,
+}
+
+/// The places in `State.seen`.
+priv const SEEN_SETTINGS: u64 = 0
+priv const SEEN_SHAPES: u64 = 1
+priv const SEEN_LAYOUT: u64 = 2
+priv const SEEN_BLOOD: u64 = 3
+
+/// What `look_at_files` found new.
+@derive(Copy)
+priv struct Changes { settings: bool, blood: bool }
+
+priv fn new_state(f: Folder) -> State {
+    // The default is fine, which a test makes sure of; an empty layout is only here so that nothing can fail.
+    let empty = bloodpad.core.Layout { version: bloodpad.core.LAYOUT_VERSION, layers: [], apps: [], macros: [] }
+    let start = read_layout(default_layout_text(), LAYOUT_TOML) catch { Refused { .. } => Reading { layout: empty, hints: [] } }
+    State {
+        folder: f.clone(),
+        seen: [Seen { name: name.clone(), stamp: .None, text: .None } for name in [SETTINGS_TOML, SHAPES_TOML, LAYOUT_TOML, CONFIG_BLOOD]],
+        settings: Settings {},
+        settings_problems: [],
+        learned: Learned { shapes: [], notes: [] },
+        layout: start.layout.clone(),
+        toml: start,
+        toml_text: default_layout_text(),
+        toml_problems: [],
+        source: .Toml,
+        blood_problems: [],
+        told: .None,
+    }
+}
+
+/// How long a file may be empty or gone while an editor is saving it.
+priv const SAVING_NS: i64 = 60_000_000
+
+/// Reads file `at` again if it isn't as before. Our own saves come by here once, too, and then are nothing new.
+priv fn is_new(mut s: State, at: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let name = s.seen[at].name.clone()
+    let path = std.path.OsPath.from_str(std.path.join(s.folder.path, name))
+    let stamp = (try std.sys.Fs.stat_follow_os(path)).ok()
+    let is_first = s.seen[at].text is .None
+    if !is_first && stamp == s.seen[at].stamp { return false }
+    let text = try s.folder.read(name)
+    let is_half = match text {
+        .Ok(t) => t.is_empty(),
+        .Err(_) => true,
+    }
+    if is_half && !is_first {
+        std.sys.Clock.sleep(std.time.Duration { ns: SAVING_NS })
+        stamp = (try std.sys.Fs.stat_follow_os(path)).ok()
+        text = try s.folder.read(name)
+    }
+    s.seen[at].stamp = stamp
+    let now: Option<Result<str, Refused>> = .Some(text)
+    if !is_first && s.seen[at].text == now { return false }
+    s.seen[at].text = move now
+    true
+}
+
+/// Whether a file of the user is a link; a change where it points makes no event in our folder.
+priv fn has_links(f: Folder) -> bool needs { std.sys.Fs } {
+    for name in [SETTINGS_TOML, SHAPES_TOML, LAYOUT_TOML, CONFIG_BLOOD] {
+        if (try std.sys.Fs.stat(std.path.join(f.path, name))) is .Ok(s) && s.kind is .Symlink { return true }
+    }
+    false
+}
+
+/// Takes in every file that changed, and adds the events for that.
+priv fn look_at_files(mut s: State, mut events: Vec<Event>) -> Changes needs { std.sys.Clock, std.sys.Fs } {
+    let is_first = s.told is .None
+    let changes = Changes { settings: false, blood: false }
+    if is_new(mut s, SEEN_SETTINGS) {
+        match read_as_settings(s.seen[SEEN_SETTINGS]) {
+            .Ok(settings) => {
+                s.settings_problems = []
+                if s.settings != settings {
+                    s.settings = settings.clone()
+                    changes.settings = true
+                }
+            },
+            .Err(e) => {
+                s.settings_problems = e.problems.clone()
+                // The user may have just taken this permission back, so it doesn't outlive what gave it. The rest stays.
+                if s.settings.scripts {
+                    s.settings.scripts = false
+                    changes.settings = true
+                }
+            },
+        }
+    }
+    if changes.settings || is_first { events.push(.Settings(s.settings.clone())) }
+    let new_shapes = is_new(mut s, SEEN_SHAPES)
+    if new_shapes { s.learned = s.folder.shapes() }
+    if new_shapes || is_first { events.push(.Shapes(s.learned.shapes.clone())) }
+    let new_layout = false
+    if is_new(mut s, SEEN_LAYOUT) {
+        match read_as_layout(s.seen[SEEN_LAYOUT]) {
+            .Ok(r) => {
+                s.toml_problems = []
+                new_layout = s.toml.layout != r.layout
+                s.toml_text = text_of_seen(s.seen[SEEN_LAYOUT])
+                s.toml = r.clone()
+            },
+            .Err(e) => s.toml_problems = e.problems.clone(),
+        }
+    }
+    // Back from config.blood, or still waiting for it.
+    let back = s.settings.source is .Toml && s.source is .Blood
+    if back || is_first || new_layout && s.source is .Toml { put_layout(mut s, mut events, s.toml.layout.clone(), .Toml) }
+    if is_new(mut s, SEEN_BLOOD) { changes.blood = true }
+    if s.settings.source is .Toml { s.blood_problems = [] }
+    tell_notes(mut s, mut events)
+    changes
+}
+
+priv fn text_of_seen(f: Seen) -> str {
+    match f.text {
+        .Some(.Ok(t)) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn content(f: Seen) -> str fails { Refused } {
+    match f.text {
+        .Some(.Ok(t)) => t.clone(),
+        .Some(.Err(e)) => fail Refused { problems: e.problems.clone() },
+        .None => fail Refused.one(f.name, "this file wasn't read yet."),
+    }
+}
+
+priv fn read_as_settings(f: Seen) -> Result<Settings, Refused> { try { read_settings(content(f)?)? } }
+
+priv fn read_as_layout(f: Seen) -> Result<Reading, Refused> { try { read_layout(content(f)?, LAYOUT_TOML)? } }
+
+priv fn put_layout(mut s: State, mut events: Vec<Event>, move layout: bloodpad.core.Layout, source: Source) {
+    s.layout = layout.clone()
+    s.source = source
+    events.push(.Layout { layout, source })
+}
+
+/// The problems and the hints.
+priv fn all_notes(s: State) -> (Vec<Note>, Vec<Note>) {
+    let problems = [n.clone() for n in s.settings_problems]
+    problems.append_cloned(if s.settings.source is .Blood { s.blood_problems } else { s.toml_problems })
+    let hints: Vec<Note> = []
+    let (text, file) = if s.source is .Blood { ("", CONFIG_BLOOD) } else { (s.toml_text.clone(), LAYOUT_TOML) }
+    if s.source is .Toml { hints.append_cloned(s.toml.hints) }
+    if !s.settings.scripts { hints.append_cloned(script_hints(s.layout, text, file)) }
+    let known = bloodpad.core.ShapeSet.new(s.learned.shapes.view_of()).names()
+    hints.append_cloned(shape_hints(s.layout, text, file, known.view_of()))
+    hints.append_cloned(s.learned.notes)
+    (problems, hints)
+}
+
+/// Adds the notes if they aren't the ones told before.
+priv fn tell_notes(mut s: State, mut events: Vec<Event>) {
+    let (problems, hints) = all_notes(s)
+    let now: Option<Event> = .Some(.Notes { problems: problems.clone(), hints: hints.clone() })
+    if s.told == now { return }
+    s.told = move now
+    events.push(.Notes { problems, hints })
+}

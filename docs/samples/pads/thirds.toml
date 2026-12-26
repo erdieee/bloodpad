@@ -1,0 +1,47 @@
+# Ready-made pad: thirds of the screen for the window in front, for wide screens. On a screen that is higher than wide they go from top to bottom.
+# Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.window_thirds]
+hold = "right_option"
+
+[layer.window_thirds.zone.first_third]
+kind = "button"
+rect = [0.0, 0.0, 0.33, 0.4]
+action = { window = "first_third" }
+
+[layer.window_thirds.zone.centre_third]
+kind = "button"
+rect = [0.33, 0.0, 0.34, 0.4]
+action = { window = "centre_third" }
+
+[layer.window_thirds.zone.last_third]
+kind = "button"
+rect = [0.67, 0.0, 0.33, 0.4]
+action = { window = "last_third" }
+
+[layer.window_thirds.zone.first_two_thirds]
+kind = "button"
+rect = [0.0, 0.4, 0.5, 0.3]
+action = { window = "first_two_thirds" }
+
+[layer.window_thirds.zone.last_two_thirds]
+kind = "button"
+rect = [0.5, 0.4, 0.5, 0.3]
+action = { window = "last_two_thirds" }
+
+[layer.window_thirds.zone.smaller]
+kind = "button"
+rect = [0.0, 0.7, 0.33, 0.3]
+action = { window = "smaller" }
+
+[layer.window_thirds.zone.back]
+kind = "button"
+rect = [0.33, 0.7, 0.34, 0.3]
+action = { window = "restore" }
+
+[layer.window_thirds.zone.larger]
+kind = "button"
+rect = [0.67, 0.7, 0.33, 0.3]
+action = { window = "larger" }

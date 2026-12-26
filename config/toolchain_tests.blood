@@ -1,0 +1,158 @@
+/// These run the real compiler: the one of this repository, or else the one that is installed.
+namespace bloodpad.config
+
+priv fn blood_settings() -> str needs { std.sys.Env } {
+    let bin = std.sys.Env.var("BLOOD_BIN") ?? ""
+    default_settings_text().replace("layout = \"toml\"", "layout = \"blood\"").replace("blood = \"\"", "blood = \"$bin\"")
+}
+
+/// What `ps` says about processes with `part` in their command.
+priv fn running(part: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    for a in ["-axo", "command"] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return 999, std.sys.Nonzero { .. } => return 998 }
+    let n: u64 = 0
+    for line in out.stdout.split("\n") {
+        if line.contains(part) { n += 1 }
+    }
+    n
+}
+
+test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "files"))?
+        let cache = std.path.join(dir.path(), "cache")
+        write(f, SETTINGS_TOML, blood_settings())
+        let live = Live.new(f, cache, Surroundings.read())
+        defer Live.close(move live)
+        scope {
+            let task = fork { live.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer live.stop()
+            assert event_where(live, { e => e is .Building(on) && on }) is .Some(_)
+            let .Some(.Layout { layout: got, .. }) = event_where(live, { e => e is .Layout { source, .. } && source is .Blood }) else {
+                assert false
+                return
+            }
+            // It names a layer after its key, and an app after its bundle id, and has two shapes more.
+            let want = read_layout(default_layout_text(), LAYOUT_TOML)?.layout
+            want.layers[0].name = "left_option"
+            want.apps[0].name = "com.apple.Safari"
+            want.apps[0].layers[0].name = "left_option"
+            let short = got.clone()
+            short.layers[0].shapes.truncate(4)
+            assert short == want && got.layers[0].shapes.len() == 6
+
+            let line = "left_option/shape/line_up"
+            assert live.call(line, "com.apple.Safari")? == [bloodpad.core.Action.OpenApp("Notes")]
+            assert live.call(line, "com.apple.mail")? == [bloodpad.core.Action.OpenApp("Safari")]
+            assert (try live.call("nope", "")) is .Err(_)
+
+            // Everything a zone can have, and a mistake with it.
+            let area = "        media.draw_area("
+            let rich = default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n$area")
+                .replace("it.wait(400)", "it.run(window(\"center_third\"))")
+                .replace("        safari.remove(\"next\")", "        safari.long_press(\"play_pause\") { ctx => ctx.text(\"hi\") }\n        safari.remove(\"next\")")
+            write(f, CONFIG_BLOOD, rich)
+            let .Some(.Layout { layout: got, .. }) = event_where(live, { e => e is .Layout { .. } }) else {
+                assert false
+                return
+            }
+            let zones = got.layers[0].zones.clone()
+            assert zones.any({ z => z.name == "seek" && z.controls == .Some(.Keys) && z.up == .Some("right") && z.down == .Some("left") && z.step == 0.1 && !z.fine })
+            assert zones.any({ z => z.name == "next" && z.double == .Some(.Callback("left_option/double/next")) && z.long == .Some(.Media(.Mute)) })
+            assert got.layers[0].shapes.any({ s => s.shape == "caret" && s.action == .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 } })
+            assert got.macros[0].steps[1] == .Run(.Window("center_third"))
+            assert live.call("left_option/double/next", "f5")? == [bloodpad.core.Action.Keys("f5")]
+            let in_app = got.apps[0].layers[0].zones.clone()
+            assert in_app.len() == 1 && in_app[0].action == .Some(.Keys("cmd+shift+t")) && in_app[0].long == .Some(.Text("hi"))
+            write(f, CONFIG_BLOOD, rich.replace("media.double_tap(\"next\")", "media.double_tap(\"nxt\")"))
+            assert notes_say(live, "double_tap(\"nxt\") needs a button with that name above it")
+
+            // A mistake: its place, and the old layout still answers.
+            let good = default_blood_text()
+            let typo = good.replace("ctx.media(\"next\")", "ctx.medai(\"next\")")
+            write(f, CONFIG_BLOOD, typo)
+            assert notes_say(live, "config.blood:${line_of(typo, "ctx.medai")}:")
+            assert live.call(line, "")? == [bloodpad.core.Action.OpenApp("Safari")]
+            write(f, CONFIG_BLOOD, good.replace("\"left_option\") { media", "\"left_opton\") { media"))
+            assert notes_say(live, "left_opton")
+            write(f, CONFIG_BLOOD, good.replace("fn layout(", "fn layuot("))
+            assert notes_say(live, "has to begin with")
+
+            // A callback that never ends costs 300 ms, and the next one gets a new helper.
+            write(f, CONFIG_BLOOD, good.replace("ctx.open_app(\"Finder\")", "while ctx.front_app() == \"loop\" {}\n    ctx.open_app(\"Finder\")"))
+            assert notes_say(live, "")
+            let start = std.sys.Clock.now()
+            assert (try live.call("left_option/shape/zigzag", "loop")) is .Err(_)
+            assert std.sys.Clock.now() - start < 400_000_000
+            let until = std.sys.Clock.now() + 5_000_000_000
+            let answer = try live.call("left_option/shape/zigzag", "")
+            while answer is .Err(_) && std.sys.Clock.now() < until { answer = try live.call("left_option/shape/zigzag", "") }
+            assert answer is .Ok(actions) && actions.len() == 2
+            assert running("$cache/") == 1
+
+            write(f, SETTINGS_TOML, default_settings_text())
+            assert event_where(live, { e => e is .Layout { source, .. } && source is .Toml }) is .Some(_)
+            assert running("$cache/") == 0
+        }
+    }
+}
+
+/// Builds `text`, and gives back the program or what the user gets to read.
+priv fn built(cache: str, text: str, number: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let around = Surroundings.read()
+    let blood = find_blood(read_settings(blood_settings())?, around)?
+    let b = start_build(Place { blood, dir: write_project(cache, text)? }, number, around)?
+    let program = b.program.clone()
+    loop {
+        let step = poll_build(mut b, 1_000_000_000)
+        if step is .None { continue }
+        end_build(move b)
+        match move step {
+            .Some(.Failed { why, .. }) => fail Refused { problems: why.problems.clone() },
+            _ => return program,
+        }
+    }
+}
+
+test "what the compiler refuses is told in plain words, and code can't reach the Mac" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let good = default_blood_text()
+        let n: u64 = 0
+        for (from, to, want) in [
+            ("rect(0.9, 0.0, 0.1, 1.0)", "rect(0.9, 0.0, 0.1, \"1\")", "should be a number"),
+            ("press: .Light", "pres: .Light", "Did you mean \"press\"?"),
+            ("ctx.media(\"next\")", "medai(\"next\")", "isn't known"),
+            ("ctx.media(\"next\")", "let _ = try std.sys.Fs.read_text(\"/etc/hosts\")", "can't read files"),
+            ("ctx.media(\"next\")", "let _ = try std.sys.Process.run(std.sys.command(\"/bin/ls\"))", "start programs"),
+            ("namespace config", "", "namespace config"),
+        ] {
+            n += 1
+            let text = good.replace(from, to)
+            let r = try built(dir.path(), text, n)
+            assert r is .Err(e) && "$to | $e".contains(want) && e.problems[0].file == CONFIG_BLOOD
+        }
+    }
+}
+
+test "the helper ends by itself when the app is killed, even while config.blood loops" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let loops = "namespace config\n\nfn layout(mut pad: Pad) {\n    let n: u64 = 0\n    while n < 10 { n = n ^ 1 }\n    pad.layer(\"fn\") { l => l.draw_area(rect(0.0, 0.0, 1.0, 1.0)) }\n}\n"
+        let program = built(std.path.join(dir.path(), "cache"), loops, 1)?
+        // `sleep` stands for the app: it holds the pipe open, and gets no chance to clean up.
+        let script = "mkfifo in; sleep 20 > in & app=$!; \"$1\" < in > /dev/null 2>&1 & helper=$!; sleep 0.7; kill -0 $$helper || exit 7; kill -9 $$app; sleep 1.2; if kill -0 $$helper 2>/dev/null; then kill -9 $$helper; exit 8; fi"
+        let cmd = std.sys.command("/bin/sh")
+        for a in ["-c", script, "sh", program.clone()] { std.sys.arg(mut cmd, a) }
+        cmd.cwd = dir.path().clone()
+        let out = std.sys.Process.run_status(cmd)?
+        assert out.status == std.sys.Exit.Code(0)
+        assert running(program) == 0
+    }
+}

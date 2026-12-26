@@ -1,0 +1,157 @@
+# Bloodpad layout
+#
+# Hold a key, then use the trackpad as a control pad. This file says which key, and what each part of the
+# trackpad does. Save it and Bloodpad uses it at once. If something is wrong, Bloodpad says which line, and
+# keeps the last layout that worked. The settings window edits this same file and leaves your comments alone.
+
+version = 1
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Layer "media": hold the left Option key (⌥). Pressing any other key with it closes the layer at once, so typing
+# @, [ or | with Option works as before.
+#
+# hold can be: left_cmd, right_cmd, left_option, right_option, left_shift, right_shift, left_ctrl,
+# right_ctrl or fn. For two keys together, write "fn+left_option".
+# ---------------------------------------------------------------------------------------------------------
+
+[layer.media]
+hold = "left_option"
+
+# A zone is one part of the trackpad. Its rect is [left, top, width, height], as fractions of the trackpad:
+# 0.0, 0.0 is the top left corner (next to the keyboard) and 1.0 is the full width or height.
+#
+#    +----------------+----------------+----------------+
+#    |    previous    |   play_pause   |      next      |
+#    +------------+---+----------------+---+------------+
+#    | brightness |      draw a shape      |   volume   |
+#    +------------+------------------------+------------+
+#
+# The sliders go on up to the top edge, under the outer buttons: there, a tap is for the button and a slide
+# for the slider. Of two buttons in one place the last one written counts, and of two sliders too.
+
+# Left edge: slide one finger up or down.
+[layer.media.zone.brightness]
+kind = "slider"
+rect = [0.0, 0.0, 0.1, 1.0]
+controls = "brightness"     # volume, brightness, scroll, zoom or keys
+step = 0.02                 # how much one tick changes: 0.02 is 2 %
+
+# Right edge.
+[layer.media.zone.volume]
+kind = "slider"
+rect = [0.9, 0.0, 0.1, 1.0]
+controls = "volume"
+step = 0.02
+sensitivity = 1.0           # 2.0 needs half the finger movement
+fine = true                 # slow fingers make smaller changes
+reverse = false             # true: slide down for louder
+ticks = true                # feel a small tap at every step
+
+# A slider with controls = "keys" presses keys: also give it up = "right" and down = "left", or any others.
+
+# Top row: three buttons. A button can also have double = { ... } for a double tap, and long = { ... } for press and hold.
+# (A blank line under a comment keeps it when the zone below is deleted.)
+
+[layer.media.zone.previous]
+kind = "button"
+rect = [0.0, 0.0, 0.33, 0.18]
+action = { media = "previous" }
+
+[layer.media.zone.play_pause]
+kind = "button"
+rect = [0.33, 0.0, 0.34, 0.18]
+press = "light"             # any, light or firm
+action = { media = "play_pause" }
+
+[layer.media.zone.next]
+kind = "button"
+rect = [0.67, 0.0, 0.33, 0.18]
+action = { media = "next" }
+
+# Middle: draw a shape.
+[layer.media.zone.draw_here]
+kind = "draw"
+rect = [0.2, 0.2, 0.6, 0.8]
+
+# What each shape does. An action is one of:
+#   { open_app = "Safari" }        { open_url = "https://..." }     { open_file = "~/notes.txt" }
+#   { keys = "cmd+shift+t" }       { text = "Hello" }               { media = "play_pause" }
+#   { window = "left_half" }       { shortcut = "My Shortcut" }     { macro = "new_note" }
+#   { applescript = "beep" }       { shell = "say hi" }
+# applescript and shell do nothing until you turn scripts on in the settings (scripts = true in settings.toml).
+#
+# window can be:
+#   left_half, centre_half, right_half, top_half, bottom_half, top_left, top_right, bottom_left, bottom_right,
+#   first_third, centre_third, last_third, first_two_thirds, centre_two_thirds, last_two_thirds,
+#   first_fourth, second_fourth, third_fourth, last_fourth, first_three_fourths, last_three_fourths,
+#   top_left_sixth, top_centre_sixth, top_right_sixth, bottom_left_sixth, bottom_centre_sixth, bottom_right_sixth,
+#   maximise, almost_maximise, maximise_height, larger, smaller, restore (back to where you had it),
+#   centre, move_left, move_right, move_up, move_down, next_display, previous_display,
+#   minimise, close, next_tab, previous_tab, mission_control, app_expose or show_desktop,
+# or a place of your own, in percent of the screen:
+#   { window = { x = 0, y = 0, width = 60, height = 100 } }
+#
+# Shapes that work at once: circle, check, triangle, square, zigzag, caret, line_left, line_right, line_up and
+# line_down. You can record more in the settings window.
+[layer.media.shapes]
+circle = { open_app = "Safari" }
+check = { macro = "new_note" }
+square = { macro = "side_by_side" }
+triangle = { macro = "copy_to_note" }
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Apps: while this app is in front, change only what is written here. The rest stays as above.
+# ---------------------------------------------------------------------------------------------------------
+
+[app.safari]
+bundle_id = "com.apple.Safari"
+
+# In Safari the middle button reopens the last closed tab, and "next" is switched off.
+[app.safari.layer.media]
+remove = ["next"]
+
+[app.safari.layer.media.zone.play_pause]
+action = { keys = "cmd+shift+t" }
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Macros: several actions, one after the other. An app needs a moment to open, so give it a wait_ms.
+# A step with if_app only runs while that app is in front, and is left out otherwise. So if an app opens too
+# slowly, nothing happens in the wrong one. Then draw the shape again, or make the wait longer.
+# ---------------------------------------------------------------------------------------------------------
+
+[macro.new_note]
+timeout_ms = 3000           # give up after 3 seconds
+steps = [
+    { open_app = "Notes" },
+    { wait_ms = 400 },
+    { if_app = "com.apple.Notes", keys = "cmd+n" },   # only if Notes really is in front
+]
+
+# Safari on the left, Notes on the right.
+[macro.side_by_side]
+timeout_ms = 15000
+steps = [
+    { open_app = "Safari" },
+    { wait_ms = 1500 },
+    { if_app = "com.apple.Safari", window = "left_half" },
+    { open_app = "Notes" },
+    { wait_ms = 1500 },
+    { if_app = "com.apple.Notes", window = "right_half" },
+]
+
+# Select some text first, in any app. It goes into a new note, and replaces what was on the clipboard.
+# If nothing is selected, the note gets what was on your clipboard before.
+[macro.copy_to_note]
+timeout_ms = 10000
+steps = [
+    { keys = "cmd+c" },
+    { wait_ms = 300 },
+    { open_app = "Notes" },
+    { wait_ms = 1500 },
+    { if_app = "com.apple.Notes", keys = "cmd+n" },
+    { wait_ms = 500 },
+    { if_app = "com.apple.Notes", keys = "cmd+v" },
+]

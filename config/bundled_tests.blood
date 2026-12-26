@@ -1,0 +1,17 @@
+namespace bloodpad.config
+
+test "the bundled files are the ones in the repository" {
+    provide { std.sys.Host } {
+        for p in project() {
+            if p.from.is_empty() { continue }
+            let same = std.sys.Fs.read_text(p.from)? == p.text
+            if !same { std.sys.Stdio.eprintln("${p.from} changed: run config/bundle.sh") }
+            assert same
+        }
+        assert std.sys.Fs.read_text("scripts/version.txt")?.trim() == VERSION
+        assert std.sys.Fs.read_text("docs/samples/layout.toml")? == default_layout_text()
+        assert std.sys.Fs.read_text("docs/samples/settings.toml")? == default_settings_text()
+        assert std.sys.Fs.read_text("docs/samples/config.blood")? == default_blood_text()
+        for (name, text) in READY { assert std.sys.Fs.read_text("docs/samples/pads/$name.toml")? == text }
+    }
+}

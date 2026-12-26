@@ -1,0 +1,102 @@
+/// `shapes.toml`: the shapes the user drew. Bloodpad writes it, so a damaged shape is left out and never stops anything else.
+namespace bloodpad.config
+
+priv const MOST_LEARNED: u64 = 100
+/// Far more points than a sample is reduced to.
+priv const MOST_POINTS: u64 = 256
+/// No trackpad is this large, in mm.
+priv const FARTHEST: f64 = 1_000.0
+
+priv const SHAPES_HEAD: str = "# Shapes you drew in Bloodpad's settings window. Bloodpad writes this file; the numbers are points in millimetres.\n\nversion = 1\n"
+
+/// `notes` say what was left out.
+@derive(Eq)
+pub struct Learned { pub shapes: Vec<bloodpad.core.LearnedShape>, pub notes: Vec<Note> }
+
+pub fn read_shapes(text: str) -> Learned {
+    let doc = toml.parse(text) catch { e => return Learned { shapes: [], notes: [Note { file: SHAPES_TOML, line: e.line, col: e.col, reason: plain(text, e) }] } }
+    let r = Reader { found: [], path: [] }
+    let shapes: Vec<bloodpad.core.LearnedShape> = []
+    if doc is .Table(t) {
+        only(mut r, t, ["version", "shape"], "shapes.toml")
+        each(mut r, t, "shape") { r, name, t =>
+            if shapes.len() >= MOST_LEARNED {
+                say(mut r, .Key, "this is one shape too many, the most is $MOST_LEARNED.")
+            } else if learned_shape(mut r, name, t) is .Some(s) {
+                shapes.push(s.clone())
+            }
+        }
+    }
+    Learned { shapes, notes: notes(r, text, SHAPES_TOML) }
+}
+
+priv fn learned_shape(mut r: Reader, name: str, t: Vec<toml.Entry>) -> Option<bloodpad.core.LearnedShape> {
+    let rotation = number(mut r, t, "rotation") ?? bloodpad.core.SHAPE_ROTATION
+    let samples: Vec<Vec<bloodpad.core.Point>> = []
+    let good = bloodpad.core.is_shape_name(name) && rotation >= 0.0 && rotation <= 180.0
+    if look(t, "samples") is .Some(i) && t[i].value is .Array(items) {
+        for item in items {
+            if stroke_of(item) is .Some(points) { samples.push(points.clone()) } else { good = false }
+        }
+    }
+    if !good || samples.len() != bloodpad.core.SHAPE_SAMPLES {
+        say(mut r, .Key, "the shape \"${shown(name)}\" is damaged. Record it again in the settings window.")
+        return .None
+    }
+    .Some(bloodpad.core.LearnedShape { name: name.clone(), rotation_degrees: rotation, samples })
+}
+
+/// `[[x, y], [x, y], ..]`
+priv fn stroke_of(v: toml.Value) -> Option<Vec<bloodpad.core.Point>> {
+    let .Array(items) = v else { return .None }
+    if items.len() < 2 || items.len() > MOST_POINTS { return .None }
+    let out: Vec<bloodpad.core.Point> = []
+    for item in items {
+        let .Array(pair) = item else { return .None }
+        if pair.len() != 2 { return .None }
+        let x = as_number(pair[0])?
+        let y = as_number(pair[1])?
+        if !(x.abs() <= FARTHEST && y.abs() <= FARTHEST) { return .None }
+        out.push(bloodpad.core.Point { x, y })
+    }
+    .Some(out)
+}
+
+/// The whole file for `shapes`.
+pub fn shapes_text(shapes: Vec<bloodpad.core.LearnedShape>) -> str {
+    let out: str = SHAPES_HEAD.clone()
+    for s in shapes {
+        out.push("\n[${dotted(["shape", s.name.clone()])}]\nrotation = ${number_text(s.rotation_degrees)}\nsamples = [\n")
+        for sample in s.samples {
+            out.push("    [${std.text.join(["[${mm(p.x)}, ${mm(p.y)}]" for p in sample], ", ")}],\n")
+        }
+        out.push("]\n")
+    }
+    out
+}
+
+priv fn mm(x: f64) -> str {
+    let out = ""
+    out.push_f64_trimmed(x, 2)
+    out
+}
+
+/// The learned shapes. A missing file means none.
+pub fn Folder.shapes(f: Folder) -> Learned needs { std.sys.Fs } {
+    let missing = !(std.sys.Fs.exists(std.path.join(f.path, SHAPES_TOML)) ?? true)
+    if missing { return Learned { shapes: [], notes: [] } }
+    match try f.read(SHAPES_TOML) {
+        .Ok(text) => read_shapes(text),
+        .Err(e) => Learned { shapes: [], notes: e.problems.clone() },
+    }
+}
+
+/// Saves all learned shapes. A file with something in it that couldn't be read is copied first.
+pub fn Folder.save_shapes(f: Folder, shapes: Vec<bloodpad.core.LearnedShape>) needs { std.sys.Fs } fails { Refused } {
+    let text = shapes_text(shapes)
+    let back = read_shapes(text)
+    if back.notes.len() > 0 { fail Refused { problems: back.notes } }
+    if text.len() > MOST_BYTES { fail too_big(SHAPES_TOML) }
+    if f.shapes().notes.len() > 0 { let _ = keep_copy(f, SHAPES_TOML)? }
+    write_through(f, SHAPES_TOML, text)?
+}

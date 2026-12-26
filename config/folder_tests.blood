@@ -1,0 +1,245 @@
+namespace bloodpad.config
+
+priv fn problem(r: Result<str, Refused>) -> str { if r is .Err(e) { e.problems[0].reason.clone() } else { "" } }
+
+test "opening a folder writes only what is missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "a/b"))?
+        assert f.read(LAYOUT_TOML)? == default_layout_text() && f.read(SETTINGS_TOML)? == default_settings_text()
+        assert std.sys.Fs.list(f.path)?.len() == 2
+        std.sys.write_text(std.path.join(f.path, LAYOUT_TOML), "mine")?
+        std.sys.Fs.remove(std.path.join(f.path, SETTINGS_TOML))?
+        // A link that points nowhere is the user's business.
+        std.sys.Fs.symlink("/nowhere/at/all", std.path.join(f.path, SETTINGS_TOML))?
+        let _ = Folder.open(f.path)?
+        assert f.read(LAYOUT_TOML)? == "mine" && std.sys.Fs.stat(std.path.join(f.path, SETTINGS_TOML))?.kind is .Symlink
+        f.add_config_blood()?
+        assert f.read(CONFIG_BLOOD)? == default_blood_text()
+        // Nothing usable in it, and still there is a layout.
+        let l = f.load()
+        assert l.layout == read_layout(default_layout_text(), LAYOUT_TOML)?.layout && l.problems.len() >= 2
+    }
+}
+
+test "save replaces the whole file and never overwrites somebody else's edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        let before = f.read(LAYOUT_TOML)?
+        let after = set(before, ["layer", "media", "zone", "volume", "step"], "0.05")?
+        f.save(LAYOUT_TOML, before, after)?
+        assert f.read(LAYOUT_TOML)? == after
+        // Somebody else saved since we read it.
+        assert (try f.save(LAYOUT_TOML, before, "version = 1\n")) is .Err(e) && e.problems[0].reason.contains("another program")
+        assert f.read(LAYOUT_TOML)? == after && std.sys.Fs.list(f.path)?.len() == 2
+    }
+}
+
+test "save writes through a link and leaves the link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "conf"))?
+        let real = std.path.join(dir.path(), "dotfiles.toml")
+        let link = std.path.join(f.path, LAYOUT_TOML)
+        std.sys.write_text(real, "a")?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("../dotfiles.toml", link)?
+        f.save(LAYOUT_TOML, "a", "b")?
+        assert std.sys.Fs.read_text(real)? == "b" && std.sys.Fs.stat(link)?.kind is .Symlink
+        assert f.reset(LAYOUT_TOML)? == "layout.backup-1.toml"
+        assert std.sys.Fs.read_text(real)? == default_layout_text() && std.sys.Fs.stat(link)?.kind is .Symlink
+        assert std.sys.Fs.read_text(std.path.join(f.path, "layout.backup-1.toml"))? == "b"
+    }
+}
+
+test "files that can't be settings are refused, not read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        let path = std.path.join(f.path, LAYOUT_TOML)
+        std.sys.write_text(path, "x".repeat(300_000))?
+        assert problem(try f.read(LAYOUT_TOML)).contains("bigger than 256 kB")
+        assert (try f.save(LAYOUT_TOML, "", "x".repeat(300_000))) is .Err(_)
+        std.sys.write_text(path, "a\u{0}b")?
+        assert problem(try f.read(LAYOUT_TOML)).contains("not a text file")
+        std.sys.Fs.write(path, b"a\xff\xfe")?
+        assert problem(try f.read(LAYOUT_TOML)).contains("UTF-8")
+        // A reset also saves what can't be read.
+        let backup = f.reset(LAYOUT_TOML)?
+        assert std.sys.Fs.stat(std.path.join(f.path, backup))?.len == 3 && f.read(LAYOUT_TOML)? == default_layout_text()
+        std.sys.Fs.remove(path)?
+        assert problem(try f.read(LAYOUT_TOML)).contains("missing")
+        std.sys.Fs.make_dir_all(path)?
+        assert problem(try f.read(LAYOUT_TOML)).contains("not a file")
+        std.sys.Fs.remove_tree(path)?
+        // Reading a pipe that nobody writes to would wait for ever.
+        let make = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut make, path)
+        let _ = std.sys.Process.run_status(make)?
+        assert problem(try f.read(LAYOUT_TOML)).contains("not a file")
+        assert f.load().problems.len() == 1
+    }
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    assert (try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status is .Code(0)
+}
+
+test "a folder that can't be written says so and loses nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "conf"))?
+        let text = f.read(LAYOUT_TOML)?
+        chmod("500", f.path)
+        let saved = try f.save(LAYOUT_TOML, text, "b")
+        let reset = try f.reset(LAYOUT_TOML)
+        chmod("700", f.path)
+        assert saved is .Err(_) && reset is .Err(_) && f.read(LAYOUT_TOML)? == text
+    }
+}
+
+test "left-over temporary files go once they are old" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        for name in [".layout.toml.blood-tmp-1-2", ".layout.toml.blood-tmp-3-4", ".other.blood-tmp-1-2"] { std.sys.write_text(std.path.join(f.path, name), "x")? }
+        let old = std.sys.command("/usr/bin/touch")
+        for a in ["-t", "202001010000", std.path.join(f.path, ".layout.toml.blood-tmp-1-2"), std.path.join(f.path, ".other.blood-tmp-1-2")] { std.sys.arg(mut old, a) }
+        let _ = std.sys.Process.run_status(old)?
+        let _ = Folder.open(f.path)?
+        let left = [e.name.clone() for e in std.sys.Fs.list(f.path)?]
+        assert !left.contains(".layout.toml.blood-tmp-1-2") && left.contains(".layout.toml.blood-tmp-3-4") && left.contains(".other.blood-tmp-1-2")
+    }
+}
+
+test "shapes are kept in their own file, and a damaged one is copied before it is replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        assert f.shapes().shapes.is_empty() && f.shapes().notes.is_empty()
+        f.save_shapes([learned("star")])?
+        assert f.shapes().shapes == [learned("star")]
+        std.sys.write_text(std.path.join(f.path, SHAPES_TOML), "[shape.star]\nsamples = 3\n")?
+        let l = f.load()
+        assert l.problems.is_empty() && l.shapes.is_empty() && l.hints.len() > 0
+        f.save_shapes([learned("moon")])?
+        assert f.shapes().shapes == [learned("moon")] && f.read("shapes.backup-1.toml")?.contains("samples = 3")
+        assert (try f.save_shapes([learned("a b")])) is .Err(_)
+    }
+}
+
+priv fn save_often(f: Folder, a: str, b: str, stop: std.sync.WaitFlag) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    while !stop.is_set() {
+        // Straight to the write, without the check before it.
+        let _ = (try write_through(f, LAYOUT_TOML, if n % 2 == 0 { a } else { b })).is_ok()
+        n += 1
+    }
+    n
+}
+
+test "at every moment of a save the file is whole, so a crash can't leave half of one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        let a = "# ${"a".repeat(200_000)}"
+        let b = "# ${"b".repeat(100_000)}"
+        write_through(f, LAYOUT_TOML, a)?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        scope {
+            let saver = fork { save_often(f, a, b, stop) }
+            let until = std.sys.Clock.now() + 1_000_000_000
+            let odd: u64 = 0
+            while std.sys.Clock.now() < until {
+                let got = f.read(LAYOUT_TOML) ?? ""
+                if got != a && got != b { odd += 1 }
+            }
+            stop.notify_all()
+            assert std.tasks.Task.join_ok(move saver) > 2
+            assert odd == 0
+        }
+    }
+}
+
+priv fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return "failed", std.sys.Nonzero { .. } => return "failed" }
+    out.stdout
+}
+
+test "a save keeps Finder tags and permissions, and leaves a read-only or locked file alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        let path = std.path.join(f.path, LAYOUT_TOML)
+        let text = f.read(LAYOUT_TOML)?
+        assert run("/usr/bin/xattr", ["-w", "com.example.tag", "red", path.clone()]) == ""
+        chmod("640", path)
+        f.save(LAYOUT_TOML, text, "b")?
+        assert f.read(LAYOUT_TOML)? == "b" && run("/usr/bin/xattr", ["-p", "com.example.tag", path.clone()]) == "red\n"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o640
+        chmod("444", path)
+        assert (try f.save(LAYOUT_TOML, "b", "c")) is .Err(e) && e.problems[0].reason.contains("read-only")
+        assert (try f.reset(LAYOUT_TOML)) is .Err(e) && e.problems[0].reason.contains("read-only")
+        chmod("644", path)
+        // "Locked" in the Finder.
+        assert run("/usr/bin/chflags", ["uchg", path.clone()]) == ""
+        let locked = try f.save(LAYOUT_TOML, "b", "c")
+        assert run("/usr/bin/chflags", ["nouchg", path.clone()]) == ""
+        assert locked is .Err(_) && f.read(LAYOUT_TOML)? == "b"
+        // No copy and no temporary file is left.
+        assert std.sys.Fs.list(f.path)?.len() == 2
+    }
+}
+
+test "the mark some editors put first is no problem" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        for name in [LAYOUT_TOML, SETTINGS_TOML] { std.sys.write_text(std.path.join(f.path, name), "\u{feff}${f.read(name)?}")? }
+        let text = f.read(LAYOUT_TOML)?
+        assert text == default_layout_text() && f.load().problems.is_empty()
+        f.save(LAYOUT_TOML, text, with_step("0.05"))?
+        assert f.read(LAYOUT_TOML)? == with_step("0.05")
+        // Only the first one goes: the same character inside the file belongs to the user.
+        std.sys.write_text(std.path.join(f.path, LAYOUT_TOML), "\u{feff}# a\u{feff}b\n")?
+        assert f.read(LAYOUT_TOML)? == "# a\u{feff}b\n"
+    }
+}
+
+test "scripts are switched off when the settings can't be read any more, and nothing else changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        let on = default_settings_text().replace("scripts = false", "scripts = true").replace("haptics = \"medium\"", "haptics = \"off\"")
+        let path = std.path.join(f.path, SETTINGS_TOML)
+        let s = new_state(f)
+        for damage in ["scripts = fal", ""] {
+            std.sys.write_text(path, on)?
+            let events: Vec<Event> = []
+            let _ = look_at_files(mut s, mut events)
+            assert s.settings.scripts && s.settings.haptics is .Off
+            if damage.is_empty() { std.sys.Fs.remove(path)? } else { std.sys.write_text(path, damage)? }
+            events = []
+            let _ = look_at_files(mut s, mut events)
+            assert events.any({ e => e is .Settings(x) && !x.scripts && x.haptics is .Off }) && s.settings_problems.len() > 0
+        }
+    }
+}

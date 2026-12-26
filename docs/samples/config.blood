@@ -1,0 +1,69 @@
+// Bloodpad layout, written in Blood. Optional: Bloodpad uses it instead of layout.toml once you choose "config.blood" in the settings.
+// It runs in a program of its own that can't reach your files or the network, and that Bloodpad stops when it takes too long. How much memory
+// it uses has no limit, so be careful with loops that keep adding to a list, and with a config.blood from somebody you don't know.
+namespace config
+
+fn layout(mut pad: Pad) {
+    // Hold the left Option key. A rect is left, top, width, height; 0,0 is the top left corner.
+    pad.layer("left_option") { media =>
+        media.slider("brightness", rect(0.0, 0.0, 0.1, 1.0))
+        media.slider("volume", rect(0.9, 0.0, 0.1, 1.0), fingers: 1)
+
+        // The outer buttons lie over the sliders: a tap is for the button, a slide for the slider.
+        media.button("previous", rect(0.0, 0.0, 0.33, 0.18)) { ctx => ctx.media("previous") }
+        media.button_with("play_pause", rect(0.33, 0.0, 0.34, 0.18), .{ press: .Light }) { ctx => ctx.media("play_pause") }
+        media.button("next", rect(0.67, 0.0, 0.33, 0.18)) { ctx => ctx.media("next") }
+
+        media.draw_area(rect(0.2, 0.2, 0.6, 0.8))
+        media.shape("circle") { ctx => ctx.open_app("Safari") }
+        media.shape("check") { ctx => ctx.run_macro("new_note") }
+        media.shape("square") { ctx => ctx.run_macro("side_by_side") }
+        media.shape("triangle") { ctx => ctx.run_macro("copy_to_note") }
+
+        // Decided when you draw it: from Safari it opens Notes, from anywhere else Safari.
+        media.shape("line_up") { ctx =>
+            if ctx.front_app() == "com.apple.Safari" { ctx.open_app("Notes") } else { ctx.open_app("Safari") }
+        }
+        media.shape("zigzag", tidy_up)
+    }
+
+    // In Safari the middle button reopens the last closed tab, and "next" is switched off.
+    pad.app("com.apple.Safari", "left_option") { safari =>
+        safari.remove("next")
+        safari.button("play_pause") { ctx => ctx.keys("cmd+shift+t") }
+    }
+
+    pad.steps("new_note", .{ timeout_ms: 3000 }) { it =>
+        it.run(open_app("Notes"))
+        it.wait(400)
+        it.if_app("com.apple.Notes", press_keys("cmd+n"))
+    }
+
+    // Safari on the left, Notes on the right. A step with if_app is left out while another app is in front.
+    pad.steps("side_by_side", .{ timeout_ms: 15000 }) { it =>
+        it.run(open_app("Safari"))
+        it.wait(1500)
+        it.if_app("com.apple.Safari", window("left_half"))
+        it.run(open_app("Notes"))
+        it.wait(1500)
+        it.if_app("com.apple.Notes", window("right_half"))
+    }
+
+    // The selected text goes into a new note, and replaces what was on the clipboard. If nothing is selected, the note gets what was on
+    // your clipboard before.
+    pad.steps("copy_to_note", .{ timeout_ms: 10000 }) { it =>
+        it.run(press_keys("cmd+c"))
+        it.wait(300)
+        it.run(open_app("Notes"))
+        it.wait(1500)
+        it.if_app("com.apple.Notes", press_keys("cmd+n"))
+        it.wait(500)
+        it.if_app("com.apple.Notes", press_keys("cmd+v"))
+    }
+}
+
+// A longer action can be a function of its own.
+fn tidy_up(mut ctx: Ctx) {
+    ctx.keys("cmd+option+h")
+    ctx.open_app("Finder")
+}

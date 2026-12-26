@@ -1,0 +1,32 @@
+namespace bloodpad.config
+
+priv fn learned(name: str) -> bloodpad.core.LearnedShape {
+    let stroke: Vec<bloodpad.core.Point> = []
+    for i in 0..64 { stroke.push(bloodpad.core.Point { x: i.to_f64() * 0.5, y: 20.25 - i.to_f64() * 0.25 }) }
+    bloodpad.core.LearnedShape { name: name.clone(), rotation_degrees: 12.5, samples: [stroke.clone(), stroke.clone(), stroke] }
+}
+
+test "learned shapes come back as they were saved" {
+    let shapes: Vec<bloodpad.core.LearnedShape> = [learned("star"), learned("my-2")]
+    let back = read_shapes(shapes_text(shapes))
+    assert back.notes.is_empty() && back.shapes == shapes
+    assert read_shapes("").shapes.is_empty() && read_shapes("").notes.is_empty()
+}
+
+test "a damaged shape is left out, and the others stay" {
+    let text = shapes_text([learned("star"), learned("good")])
+    for (from, to) in [
+        ("rotation = 12.5", "rotation = 1000.0"), ("[0, 20.25]", "[0.0]"), ("[0, 20.25]", "[nan, 20.25]"), ("[0, 20.25]", "[1e300, 20.25]"),
+        ("[0, 20.25]", "\"x\""), ("samples", "sample"), ("[shape.star]", "[shape.\"st ar\"]"),
+    ] {
+        // The first shape only.
+        let start = at_text(text, "[shape.good]") ?? 0
+        let head = text[..start].clone()
+        let bad = "${head.replace(from, to)}${text[start..]}"
+        assert bad != text
+        let r = read_shapes(bad)
+        assert r.shapes == [learned("good")] && r.notes.len() > 0
+    }
+    assert read_shapes("shape = [").notes.len() == 1
+    assert read_shapes("shape = 3").notes.len() == 1
+}

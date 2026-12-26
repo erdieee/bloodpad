@@ -1,0 +1,30 @@
+/// The project that Bloodpad writes around a user's config.blood.
+namespace bloodpad.config
+
+/// `path` is where the file goes in the project, `from` where it is in Bloodpad's own source.
+priv struct Part { path: str, from: str, text: str }
+
+priv const WORKSPACE: str = "Workspace { members: [\"core\", \"pad\", \"user\", \"helper\"] }\n"
+
+priv fn project() -> Vec<Part> {
+    [
+        Part { path: "workspace.blood", from: "", text: WORKSPACE },
+        Part { path: "core/package.blood", from: "core/package.blood", text: CORE_PACKAGE },
+        Part { path: "core/geometry.blood", from: "core/geometry.blood", text: CORE_GEOMETRY },
+        Part { path: "core/model.blood", from: "core/model.blood", text: CORE_MODEL },
+        Part { path: "core/windows.blood", from: "core/windows.blood", text: CORE_WINDOWS },
+        Part { path: "core/modifiers.blood", from: "core/modifiers.blood", text: CORE_MODIFIERS },
+        Part { path: "pad/package.blood", from: "pad/package.blood", text: PAD_PACKAGE },
+        Part { path: "pad/pad.blood", from: "pad/pad.blood", text: PAD_PAD },
+        Part { path: "pad/wire.blood", from: "pad/wire.blood", text: PAD_WIRE },
+        Part { path: "pad/words.blood", from: "pad/words.blood", text: PAD_WORDS },
+        Part { path: "helper/package.blood", from: "pad/helper/package.blood", text: HELPER_PACKAGE },
+        Part { path: "helper/main.blood", from: "pad/helper/main.blood", text: HELPER_MAIN },
+        Part { path: "user/package.blood", from: "docs/samples/package.blood", text: USER_PACKAGE },
+    ]
+}
+
+/// The layout Bloodpad starts with.
+pub fn default_layout_text() -> str { SAMPLE_LAYOUT }
+pub fn default_settings_text() -> str { SAMPLE_SETTINGS }
+pub fn default_blood_text() -> str { SAMPLE_BLOOD }

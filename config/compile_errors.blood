@@ -1,0 +1,140 @@
+/// What the compiler says about config.blood, in plain words.
+namespace bloodpad.config
+
+priv const MOST_ERRORS: u64 = 5
+
+/// Names a config.blood may misspell.
+priv const WORDS: [str; 33] = [
+    "layer", "app", "steps", "slider", "button", "button_with", "draw_area", "shape", "remove", "zone", "run", "wait", "if_app", "front_app",
+    "open_app", "open_url", "open_file", "keys", "text", "window", "shortcut", "applescript", "shell", "run_macro", "media", "press_keys",
+    "type_text", "run_shortcut", "rect", "timeout_ms", "fingers", "press", "sensitivity",
+]
+
+/// One diagnostic: `[check] rejected CODE: MESSAGE` and, on a later line, `--> PATH:LINE:COL`.
+priv struct Diagnostic { code: str, message: str, path: str, line: u64, col: u64 }
+
+priv fn diagnostics(log: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for raw in log.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("--> ") {
+            let at = out.len().saturating_sub(1)
+            if out.len() == 0 || out[at].path.len() > 0 { continue }
+            let place = line[4..].clone()
+            let parts = place.split(":")
+            if parts.len() < 3 { continue }
+            out[at].path = parts[0].clone()
+            out[at].line = std.num.parse_u64(parts[1]) ?? 0
+            out[at].col = std.num.parse_u64(parts[2]) ?? 0
+            continue
+        }
+        if !line.starts_with("[") { continue }
+        let from = if at_text(line, "] rejected ") is .Some(i) { i + 11 } else if at_text(line, "] unsupported ") is .Some(i) { i + 14 } else { continue }
+        let colon = line.find_from(": ", from) ?? continue
+        let code = line[from..colon].clone()
+        let message = line[colon + 2..].clone()
+        out.push(Diagnostic { code, message, path: "", line: 0, col: 0 })
+    }
+    out
+}
+
+/// What to show for a failed build. Never empty.
+priv fn plain_errors(log: str) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let elsewhere = false
+    for d in diagnostics(log) {
+        if out.len() >= MOST_ERRORS { break }
+        if d.path == "helper/main.blood" {
+            // The only thing it takes from config.blood is this function.
+            let frame = "this file has to begin with \"namespace config\" and have a \"fn layout(mut pad: Pad)\", as in the example."
+            if out.len() == 0 { out.push(Note { file: CONFIG_BLOOD, line: 1, col: 1, reason: frame }) }
+        } else if d.path == "user/config.blood" {
+            out.push(Note { file: CONFIG_BLOOD, line: d.line, col: d.col, reason: plain_error(d) })
+        } else if d.path.is_empty() && d.message.contains("user/config.blood") {
+            out.push(Note { file: CONFIG_BLOOD, reason: plain_error(d) })
+        } else {
+            elsewhere = true
+        }
+    }
+    if out.len() > 0 { return out }
+    if elsewhere { return [Note { file: CONFIG_BLOOD, reason: "this Blood compiler can't build Bloodpad's own part. It needs version $BLOOD_VERSION." }] }
+    let first = ""
+    for line in log.split("\n") {
+        if first.is_empty() || line.starts_with("error") && !first.starts_with("error") { first = line.trim() }
+    }
+    [Note { file: CONFIG_BLOOD, reason: if first.is_empty() { "the Blood compiler failed without saying why." } else { "the Blood compiler failed: ${clipped(first)}" } }]
+}
+
+priv fn plain_error(d: Diagnostic) -> str {
+    let m = d.message
+    let word = shown(first_word(m))
+    match d.code {
+        "dot_call" => "there is nothing called \"$word\" here.${close_word(word)}",
+        "unbound_name" => {
+            let name = last_part(word)
+            let meant = between(m, "did you mean ", "?")
+            if meant.contains("config.") { return "\"$name\" isn't known here. This file has to begin with \"namespace config\"." }
+            "\"$name\" isn't known here.${close_word(name)}"
+        },
+        "extra_struct_field" => "there is no option called \"$word\".${close_word(word)}",
+        "type_mismatch" => {
+            let want = between(m, "expected `", "`")
+            let got = between(m, "found `", "`")
+            if want.is_empty() || got.is_empty() { return clipped(m) }
+            "this should be ${in_words(want)}, but it is ${in_words(got)}."
+        },
+        "unclosed_delimiter" => "this bracket is never closed: a ${between(m, "missing `", "`")} is missing.",
+        "unterminated_string" => "a text before this has no closing quote (\"), or this one.",
+        "service_wiring" => "config.blood can only say what to do. It can't read files, start programs or reach anything else by itself.",
+        "duplicate_definition" => "\"${last_part(between(m, "`", "`"))}\" is there already. Choose another name.",
+        "closure" => "a block like { ctx => .. } can't be kept in a name. Write it right where it is used, or make it a function.",
+        _ => clipped(m),
+    }
+}
+
+/// Without the compiler's own remarks at the end.
+priv fn clipped(message: str) -> str {
+    let end = message.len()
+    for mark in [" (config.", " (user", " (helper", " at user/", "; "] {
+        if at_text(message, mark) is .Some(i) && i < end { end = i }
+    }
+    let out = shown_long(message[..end].clone())
+    if !out.ends_with(".") { out.push(".") }
+    out
+}
+
+priv fn shown_long(text: str) -> str {
+    let most: u64 = 240
+    if text.len() <= most { text.clone() } else { "${text[..text.floor_char_boundary(most)]}.." }
+}
+
+priv fn at_text(text: str, part: str) -> Option<u64> { (try text.find(part)).ok() }
+
+priv fn first_word(m: str) -> str { m[..m.find(" ") ?? m.len()].clone() }
+
+priv fn last_part(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn between(m: str, from: str, to: str) -> str {
+    let start = (m.find(from) ?? return "") + from.len()
+    m[start..m.find_from(to, start) ?? m.len()].clone()
+}
+
+priv fn close_word(got: str) -> str {
+    let h = hint(got, WORDS)
+    if h.starts_with(" Did you mean") { h } else { "" }
+}
+
+priv fn in_words(kind: str) -> str {
+    match kind {
+        "f64" => "a number",
+        "u64" => "a whole number",
+        "str" => "text in quotes",
+        "bool" => "true or false",
+        "bloodpad.core.Rect" => "a rect(..)",
+        "bloodpad.core.Action" => "an action, such as open_app(\"Safari\")",
+        _ => "`${shown(kind)}`",
+    }
+}

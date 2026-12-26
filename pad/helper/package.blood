@@ -1,0 +1,7 @@
+/// Written by Bloodpad: the program around the user's config.blood.
+Package {
+    name: "helper"
+    entry: "helper.main"
+    caps: [.Scheduler, .Stdio]
+    deps: [Dep { name: "bloodpad.core" }, Dep { name: "pad" }, Dep { name: "user", caps: [.Stdio] }]
+}

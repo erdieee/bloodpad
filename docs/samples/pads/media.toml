@@ -1,0 +1,36 @@
+# Ready-made pad: volume, brightness and music. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.media]
+hold = "right_option"
+
+[layer.media.zone.brightness]
+kind = "slider"
+rect = [0.0, 0.0, 0.16, 1.0]
+controls = "brightness"
+
+[layer.media.zone.volume]
+kind = "slider"
+rect = [0.84, 0.0, 0.16, 1.0]
+controls = "volume"
+
+[layer.media.zone.previous]
+kind = "button"
+rect = [0.16, 0.0, 0.34, 0.3]
+action = { media = "previous" }
+
+[layer.media.zone.next]
+kind = "button"
+rect = [0.5, 0.0, 0.34, 0.3]
+action = { media = "next" }
+
+[layer.media.zone.play_pause]
+kind = "button"
+rect = [0.16, 0.3, 0.68, 0.42]
+action = { media = "play_pause" }
+
+[layer.media.zone.mute]
+kind = "button"
+rect = [0.16, 0.72, 0.68, 0.28]
+action = { media = "mute" }

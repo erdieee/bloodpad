@@ -1,0 +1,25 @@
+namespace bloodpad.config
+
+test "every ready-made pad is a layout of one layer, without problems or hints" {
+    for (name, text) in READY {
+        let r = read_layout(text, "$name.toml")?
+        assert r.hints.is_empty() && r.layout.problems().is_empty() && script_hints(r.layout, text, name).is_empty()
+        assert r.layout.layers.len() == 1 && r.layout.apps.is_empty() && r.layout.macros.is_empty()
+        assert r.layout.unknown_shapes(bloodpad.core.ShapeSet.new([]).names().view_of()).is_empty()
+    }
+    assert [l.name.clone() for l in ready_pads()] == ["media", "windows", "browser", "video_editing", "window_thirds"]
+}
+
+test "a ready-made pad goes into any layout, and nothing else in it changes" {
+    for base in [default_layout_text(), "version = 1\n"] {
+        let before = read_layout(base, LAYOUT_TOML)?.layout.clone()
+        for l in ready_pads() {
+            let new = bloodpad.core.Layer { name: "ready", hold: [.RightShift, .Fn], ..l.clone() }
+            let r = read_layout(add_layer(base, new)?, LAYOUT_TOML)?
+            assert r.hints.is_empty()
+            let want = before.clone()
+            want.layers.push(new.clone())
+            assert r.layout == want
+        }
+    }
+}

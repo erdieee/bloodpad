@@ -1,0 +1,16 @@
+/// The lines Bloodpad and the config.blood helper send each other: one JSON object on each line.
+namespace pad
+
+/// Both sides have to agree on this number.
+pub const VERSION: u64 = 1
+
+/// The helper's first line. `mistakes` holds names config.blood used that don't exist.
+@derive(Eq, std.Json)
+pub struct Hello { pub bloodpad: u64, pub mistakes: Vec<str>, pub layout: bloodpad.core.Layout }
+
+/// Bloodpad asks what `callback` does now.
+@derive(Eq, std.Json)
+pub struct Call { pub id: u64, pub callback: str, pub front_app: str }
+
+@derive(Eq, std.Json)
+pub struct Answer { pub id: u64, pub actions: Vec<bloodpad.core.Action>, pub error: str = "" }

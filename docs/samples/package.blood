@@ -1,0 +1,7 @@
+/// Only for this repository: lets the compiler check config.blood. Bloodpad writes a file like this around the user's own config.blood,
+/// and `caps` is all that one may do.
+Package {
+    name: "user"
+    caps: [.Stdio]
+    deps: [Dep { name: "bloodpad.core" }, Dep { name: "pad" }]
+}

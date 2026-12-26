@@ -1,0 +1,153 @@
+/// Limits for layouts that may come from a stranger, so that none can make Bloodpad slow. Far above what a person needs.
+namespace bloodpad.config
+
+/// The largest `layout.toml`, `settings.toml` and `config.blood`, in bytes.
+pub const MOST_BYTES: u64 = 262_144
+
+priv const MOST_LAYERS: u64 = 32
+priv const MOST_ZONES: u64 = 64
+priv const MOST_SHAPES: u64 = 64
+priv const MOST_APPS: u64 = 64
+priv const MOST_MACROS: u64 = 128
+priv const MOST_STEPS: u64 = 64
+priv const LONGEST_NAME: u64 = 200
+priv const LONGEST_TEXT: u64 = 10_000
+
+/// What `l` has too much of, with paths like those of `Layout.problems`.
+priv fn too_much(l: bloodpad.core.Layout) -> Vec<bloodpad.core.Problem> {
+    let out: Vec<bloodpad.core.Problem> = []
+    at_most(mut out, "layer", l.layers.len(), MOST_LAYERS, "layers")
+    at_most(mut out, "app", l.apps.len(), MOST_APPS, "apps")
+    at_most(mut out, "macro", l.macros.len(), MOST_MACROS, "macros")
+    for layer in l.layers {
+        let path = "layer.${layer.name}"
+        check_length(mut out, path, layer.name, LONGEST_NAME)
+        at_most(mut out, path, layer.zones.len(), MOST_ZONES, "zones")
+        at_most(mut out, path, layer.shapes.len(), MOST_SHAPES, "shapes")
+        for z in layer.zones {
+            check_length(mut out, "$path.zone.${z.name}", z.name, LONGEST_NAME)
+            check_length(mut out, "$path.zone.${z.name}.up", z.up ?? "", LONGEST_TEXT)
+            check_length(mut out, "$path.zone.${z.name}.down", z.down ?? "", LONGEST_TEXT)
+        }
+    }
+    for app in l.apps {
+        let path = "app.${app.name}"
+        check_length(mut out, path, app.name, LONGEST_NAME)
+        check_length(mut out, "$path.bundle_id", app.bundle_id, LONGEST_NAME)
+        at_most(mut out, path, app.layers.len(), MOST_LAYERS, "layers")
+        for change in app.layers {
+            let change_path = "$path.layer.${change.name}"
+            check_length(mut out, change_path, change.name, LONGEST_NAME)
+            at_most(mut out, change_path, change.zones.len(), MOST_ZONES, "zones")
+            at_most(mut out, change_path, change.remove.len(), MOST_ZONES, "removed zones")
+            at_most(mut out, change_path, change.shapes.len(), MOST_SHAPES, "shapes")
+            for z in change.zones {
+                check_length(mut out, "$change_path.zone.${z.name}", z.name, LONGEST_NAME)
+                check_length(mut out, "$change_path.zone.${z.name}.up", z.up ?? "", LONGEST_TEXT)
+                check_length(mut out, "$change_path.zone.${z.name}.down", z.down ?? "", LONGEST_TEXT)
+            }
+        }
+    }
+    for m in l.macros {
+        let path = "macro.${m.name}"
+        check_length(mut out, path, m.name, LONGEST_NAME)
+        at_most(mut out, path, m.steps.len(), MOST_STEPS, "steps")
+        for i in 0..m.steps.len() {
+            if m.steps[i] is .IfApp { app, .. } { check_length(mut out, "$path.steps.${i + 1}", app, LONGEST_NAME) }
+        }
+    }
+    each_action(l, { path, action => check_length(mut out, path, action_value(action), LONGEST_TEXT) })
+    out
+}
+
+/// The keys of sliders that no keyboard has.
+priv fn unknown_keys(l: bloodpad.core.Layout) -> Vec<bloodpad.core.Problem> {
+    let out: Vec<bloodpad.core.Problem> = []
+    for layer in l.layers {
+        for z in layer.zones { check_keys(mut out, "layer.${layer.name}.zone.${z.name}", z.up, z.down) }
+    }
+    for app in l.apps {
+        for change in app.layers {
+            for z in change.zones { check_keys(mut out, "app.${app.name}.layer.${change.name}.zone.${z.name}", z.up, z.down) }
+        }
+    }
+    out
+}
+
+priv fn check_keys(mut out: Vec<bloodpad.core.Problem>, path: str, up: Option<str>, down: Option<str>) {
+    if up is .Some(k) && bloodpad.actions.keys_problem(k) is .Some(reason) { out.push(bloodpad.core.Problem { path: "$path.up", reason }) }
+    if down is .Some(k) && bloodpad.actions.keys_problem(k) is .Some(reason) { out.push(bloodpad.core.Problem { path: "$path.down", reason }) }
+}
+
+priv fn at_most(mut out: Vec<bloodpad.core.Problem>, path: str, n: u64, most: u64, what: str) {
+    if n > most { out.push(bloodpad.core.Problem { path: path.clone(), reason: "$n $what are too many, the most is $most" }) }
+}
+
+priv fn check_length(mut out: Vec<bloodpad.core.Problem>, path: str, text: str, most: u64) {
+    if text.len() > most { out.push(bloodpad.core.Problem { path: path.clone(), reason: "this is too long, the most is $most bytes" }) }
+}
+
+/// Runs `body` on every action in `l`, with its path.
+priv fn each_action(l: bloodpad.core.Layout, body: (str, bloodpad.core.Action) -> ()) {
+    for layer in l.layers {
+        for z in layer.zones {
+            if z.action is .Some(a) { body("layer.${layer.name}.zone.${z.name}.action", a) }
+            if z.double is .Some(a) { body("layer.${layer.name}.zone.${z.name}.double", a) }
+            if z.long is .Some(a) { body("layer.${layer.name}.zone.${z.name}.long", a) }
+        }
+        for s in layer.shapes { body("layer.${layer.name}.shapes.${s.shape}", s.action) }
+    }
+    for app in l.apps {
+        for change in app.layers {
+            let path = "app.${app.name}.layer.${change.name}"
+            for z in change.zones {
+                if z.action is .Some(a) { body("$path.zone.${z.name}.action", a) }
+                if z.double is .Some(a) { body("$path.zone.${z.name}.double", a) }
+                if z.long is .Some(a) { body("$path.zone.${z.name}.long", a) }
+            }
+            for s in change.shapes { body("$path.shapes.${s.shape}", s.action) }
+        }
+    }
+    for m in l.macros {
+        for i in 0..m.steps.len() {
+            let path = "macro.${m.name}.steps.${i + 1}"
+            match m.steps[i] {
+                .Run(a) => body(path, a),
+                .IfApp { action, .. } => body(path, action),
+                .Wait(_) => {},
+            }
+        }
+    }
+}
+
+/// The text of an action, such as the app's name.
+priv fn action_value(a: bloodpad.core.Action) -> str {
+    match a {
+        .OpenApp(v) | .OpenUrl(v) | .OpenFile(v) | .Keys(v) | .Text(v) | .Window(v) | .Shortcut(v) | .Applescript(v) | .Shell(v) => v.clone(),
+        .Macro(v) => v.clone(),
+        .Callback(v) => v.clone(),
+        .Media(k) => pad.name_of(k),
+        .WindowAt { .. } => "",
+    }
+}
+
+/// The name of an action in layout.toml.
+priv fn action_name(a: bloodpad.core.Action) -> str {
+    match a {
+        .OpenApp(_) => "open_app",
+        .OpenUrl(_) => "open_url",
+        .OpenFile(_) => "open_file",
+        .Keys(_) => "keys",
+        .Text(_) => "text",
+        .Media(_) => "media",
+        .Window(_) | .WindowAt { .. } => "window",
+        .Shortcut(_) => "shortcut",
+        .Applescript(_) => "applescript",
+        .Shell(_) => "shell",
+        .Macro(_) => "macro",
+        .Callback(_) => "callback",
+    }
+}
+
+/// Whether `a` runs code of its own, which only the user can allow, in settings.toml.
+pub fn needs_scripts(a: bloodpad.core.Action) -> bool { a is .Shell(_) | .Applescript(_) }

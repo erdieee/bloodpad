@@ -1,0 +1,107 @@
+/// The faulty helpers here are shell scripts, so they can do what no config.blood gets past the compiler with.
+namespace bloodpad.config
+
+priv const QUICK: HelperLimits = HelperLimits { start_ms: 500, call_ms: 250, line_bytes: 1_000_000 }
+
+/// Runs `script` as a helper. Its $1 is a good first line.
+priv fn start_script(script: str) -> Result<bloodpad.core.Layout, Refused> needs { std.sys.Clock, std.sys.Process } { start_program("/bin/sh", script) }
+
+priv fn start_program(program: str, script: str) -> Result<bloodpad.core.Layout, Refused> needs { std.sys.Clock, std.sys.Process } {
+    match try start_helper(program, script_args(script), QUICK) {
+        .Ok(started) => {
+            let (h, layout) = move started
+            stop_helper(move h)
+            .Ok(layout)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn script_args(script: str) -> Vec<str> { ["-c", script.clone(), "sh", good_hello()] }
+
+priv fn good_layout() -> bloodpad.core.Layout {
+    bloodpad.core.Layout {
+        version: bloodpad.core.LAYOUT_VERSION, apps: [], macros: [],
+        layers: [bloodpad.core.Layer { name: "a", hold: [.Fn], zones: [], shapes: [bloodpad.core.Shape { shape: "circle", action: .Callback("a/shape/circle") }] }],
+    }
+}
+
+priv fn good_hello() -> str { std.json.encode(pad.Hello { bloodpad: pad.VERSION, mistakes: [], layout: good_layout() }) }
+
+test "every way a helper can fail to start is noticed in time" {
+    provide { std.sys.Host } {
+        assert start_script("echo \"$1\"; cat")? == good_layout()
+        for (script, want) in [
+            ("exit 3", "stopped with code 3"),
+            ("echo 'blood trap: bounds_check in user:config.layout#1 at user/config.blood:12' >&2; exit 101", "past the end of a list"),
+            ("echo oops >&2; exit 1", "oops"),
+            ("kill -9 $$$$", "stopped ("),
+            ("while :; do :; done", "no answer within 500 ms"),
+            ("sleep 47 & wait", "no answer within 500 ms"),
+            ("echo hello from my config", "not a layout"),
+            ("printf '\\377\\376\\000\\n'", "not a layout"),
+            ("echo '{\"bloodpad\":1,\"mistakes\":[],\"layout\":{\"version\":\"one\"}}'", "not a layout"),
+            ("echo \"$1\" | sed 's/\"bloodpad\":1/\"bloodpad\":99/'", "another version"),
+            ("echo \"$1\" | sed 's/\"mistakes\":\\[\\]/\"mistakes\":[\"no such key\"]/'", "no such key"),
+            ("while :; do printf xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done | cat", ""),
+            ("yes", "not a layout"),
+            ("yes >&2", "no answer within 500 ms"),
+            ("exec >&-; sleep 47", "closed its output"),
+        ] {
+            let start = std.sys.Clock.now()
+            let r = start_script(script)
+            assert r is .Err(e) && "$script | $e".contains(want) && e.problems[0].file == CONFIG_BLOOD
+            assert std.sys.Clock.now() - start < 2_000_000_000
+        }
+        assert start_program("/not/there", "") is .Err(e) && e.problems[0].reason.contains("can't be started")
+    }
+}
+
+test "a layout from a helper is checked like any other" {
+    let l = good_layout()
+    check_foreign([], l)?
+    l.layers[0].shapes[0].shape = "a b"
+    assert (try check_foreign([], l)) is .Err(e) && e.problems[0].reason.contains("shape name")
+    let many = good_layout()
+    for i in 0..5_000 { many.layers.push(bloodpad.core.Layer { name: "l$i", hold: [.Fn], zones: [], shapes: [] }) }
+    assert (try check_foreign([], many)) is .Err(_)
+}
+
+priv fn ask_script(script: str) -> Result<Vec<bloodpad.core.Action>, Refused> needs { std.sys.Clock, std.sys.Process } {
+    match try start_helper("/bin/sh", script_args("echo \"$1\"; read x; $script"), QUICK) {
+        .Ok(started) => {
+            let (h, _) = move started
+            let got = try ask_helper(mut h, "a/shape/circle", "com.apple.Safari")
+            stop_helper(move h)
+            got
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+test "every way a callback can fail is noticed in time" {
+    provide { std.sys.Host } {
+        let good = std.json.encode(pad.Answer { id: 1, actions: [.OpenApp("Notes")], error: "" })
+        assert ask_script("echo '$good'") is .Ok(a) && a == [bloodpad.core.Action.OpenApp("Notes")]
+        let callback = std.json.encode(pad.Answer { id: 1, actions: [.Callback("a/shape/circle")], error: "" })
+        let many: Vec<bloodpad.core.Action> = []
+        for _ in 0..65 { many.push(.Text("x")) }
+        let too_many = std.json.encode(pad.Answer { id: 1, actions: many, error: "" })
+        for (script, want) in [
+            ("exit 0", "stopped with code 0"), ("while :; do :; done", "no answer within 250 ms"), ("echo what", "can't be read"), ("yes", "can't be read"),
+            ("echo '${good.replace("\"id\":1", "\"id\":99")}'", "another call"), ("echo '${good.replace("\"error\":\"\"", "\"error\":\"oh no\"")}'", "oh no"),
+            ("echo '$callback'", "another one"), ("echo '$too_many'", "more than 64"), ("exec <&-; exit 5", "stopped with code 5"),
+        ] {
+            let start = std.sys.Clock.now()
+            let r = ask_script(script)
+            assert r is .Err(e) && "$script | $e".contains(want)
+            assert std.sys.Clock.now() - start < 2_000_000_000
+        }
+    }
+}
+
+test "a failed build always has a reason" {
+    assert plain_errors("").len() == 1 && plain_errors("zsh: killed\n").len() == 1
+    let other = plain_errors("[check] rejected dot_call: no method (pad.x) at pad/pad.blood:3:4 (expr 1)\n  --> pad/pad.blood:3:4\n")
+    assert other.len() == 1 && other[0].line == 0 && other[0].reason.contains(BLOOD_VERSION)
+}

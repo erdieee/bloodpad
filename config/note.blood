@@ -1,0 +1,60 @@
+/// What the user gets to read about their files.
+namespace bloodpad.config
+
+/// `line` and `col` count from 1; `line` is 0 when it's about the file as a whole.
+@derive(Eq)
+pub struct Note { pub file: str, pub line: u64 = 0, pub col: u64 = 0, pub reason: str }
+
+impl std.Show for Note {
+    fn show(n: Self, mut s: str) {
+        s.push(if n.line > 0 { "${n.file}:${n.line}:${n.col}: ${n.reason}" } else { "${n.file}: ${n.reason}" })
+    }
+}
+
+/// Why nothing was changed: everything that's wrong, the first one first. Never empty.
+@derive(Eq)
+pub struct Refused { pub problems: Vec<Note> }
+
+impl std.Show for Refused {
+    fn show(r: Self, mut s: str) { s.push(std.text.join([p.text() for p in r.problems], "\n")) }
+}
+
+pub fn Note.text(n: Note) -> str { "$n" }
+
+pub fn Refused.one(file: str, reason: str) -> Refused { Refused { problems: [Note { file: file.clone(), reason: reason.clone() }] } }
+
+/// `text` as it may stand in a message: one line, not too long.
+priv fn shown(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == LONGEST_SHOWN { return "$out..." }
+        n += 1
+        if c < 32 || c == 127 { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+priv const LONGEST_SHOWN: u64 = 60
+
+/// ` Did you mean "x"?`, or the whole list when nothing is close.
+priv fn hint(got: str, known: [str]) -> str {
+    if known.len() == 0 { return "" }
+    if got.len() <= LONGEST_SHOWN {
+        let best = ""
+        // Longer names may be further off: "right_comand" is three letters away from "right_cmd".
+        let score: u64 = got.len() / 3 + 2
+        for k in known {
+            if std.text.damerau_levenshtein(got, k, score) is .Some(d) && d < score {
+                score = d
+                best = k.clone()
+            }
+        }
+        if best.len() > 0 { return " Did you mean \"${shown(best)}\"?" }
+    }
+    let list = [shown(k) for k in known]
+    if list.len() > MOST_LISTED { return "" }
+    " Use one of: ${std.text.join(list, ", ")}."
+}
+
+priv const MOST_LISTED: u64 = 20

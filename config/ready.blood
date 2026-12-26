@@ -1,0 +1,15 @@
+/// The ready-made pads that the settings window offers.
+namespace bloodpad.config
+
+/// Name of the file in docs/samples/pads, and what is in it: a layout with one layer and nothing else.
+priv const READY: [(str, str); 5] = [("media", READY_MEDIA), ("windows", READY_WINDOWS), ("browser", READY_BROWSER), ("video", READY_VIDEO), ("thirds", READY_THIRDS)]
+
+/// The layers of all ready-made pads, read like any layout. Name and `hold` are only a suggestion. One that can't be read is left out; a test
+/// proves that there is none.
+pub fn ready_pads() -> Vec<bloodpad.core.Layer> {
+    let out: Vec<bloodpad.core.Layer> = []
+    for (_, text) in READY {
+        if (try read_layout(text, LAYOUT_TOML)) is .Ok(r) { for l in r.layout.layers { out.push(l.clone()) } }
+    }
+    out
+}

@@ -1,0 +1,155 @@
+/// The config.blood helper as a child process. Everything it does is bounded: time, size, and its life.
+namespace bloodpad.config
+
+@derive(Copy)
+priv struct HelperLimits { start_ms: u64 = 2000, call_ms: u64 = 250, line_bytes: u64 = 1_000_000 }
+
+priv linear struct Helper { child: std.sys.IoChild, inbox: std.bytes.Bytes, errors: std.bytes.Bytes, next: u64, limits: HelperLimits }
+
+priv const HELPER_LOG: u64 = 4096
+/// The most actions one callback may answer.
+priv const MOST_ACTIONS: u64 = 64
+
+/// Takes what the helper wrote on stderr, so it neither blocks nor piles up, and keeps the first part.
+priv fn take_errors(mut h: Helper, wait_ns: u64) {
+    let got = std.bytes.Bytes.new()
+    let more = (h.child.read_stderr_within(mut got, wait_ns) ?? 0) > 0
+    if more && h.errors.len() < HELPER_LOG { h.errors.push_bytes(got.view_of()) }
+    if h.errors.len() > HELPER_LOG { h.errors.truncate(HELPER_LOG) }
+}
+
+/// How the helper ended, with the trap or message it left.
+priv fn how_it_ended(mut h: Helper) -> Refused {
+    let exit = h.child.wait_within(200_000_000) catch { std.sys.IoError { .. } => .None }
+    take_errors(mut h, 20_000_000)
+    let log = std.text.from_utf8_lossy(h.errors.view_of())
+    let lines = log.split("\n")
+    let how = match exit {
+        .Some(.Code(c)) => "it stopped with code $c",
+        .Some(e) => "it stopped ($e)",
+        .None => "it closed its output",
+    }
+    if lines[0].is_empty() { return trouble("$how.") }
+    trap_note(lines[0]) ?? trouble("$how: ${shown_long(lines[0])}")
+}
+
+/// `blood trap: bounds_check in user:config.layout#8d94.. at user/config.blood:12` as a note about that line.
+priv fn trap_note(line: str) -> Option<Refused> {
+    if !line.starts_with("blood trap: ") { return .None }
+    let rest = line[12..].clone()
+    let what = match rest.split(" ")[0] {
+        "bounds_check" => "this reads past the end of a list",
+        "integer_overflow" => "this number gets too large or below 0",
+        "division_by_zero" => "this divides by 0",
+        other => shown(other).replace("_", " "),
+    }
+    let mark = "at user/config.blood:"
+    let line_no: u64 = if at_text(rest, mark) is .Some(i) { leading_number(rest[i + mark.len()..].clone()) } else { 0 }
+    .Some(Refused { problems: [Note { file: CONFIG_BLOOD, line: line_no, col: if line_no > 0 { 1 } else { 0 }, reason: "config.blood stopped itself: $what." }] })
+}
+
+priv fn leading_number(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && text.byte(n) >= '0' && text.byte(n) <= '9' { n += 1 }
+    std.num.parse_u64(text[..n]) ?? 0
+}
+
+/// The next line on stdout, within `ms` and the size limit.
+priv fn next_line(mut h: Helper, ms: u64) -> str needs { std.sys.Clock } fails { Refused } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let seen: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(h.inbox.view_of(), seen, h.inbox.len(), '\n')
+        if end < h.inbox.len() {
+            let line = std.text.from_utf8_lossy(h.inbox.view_range(0, end))
+            h.inbox.consume(end + 1)
+            return line
+        }
+        seen = h.inbox.len()
+        if seen > h.limits.line_bytes { fail trouble("it printed more than ${h.limits.line_bytes / 1_000_000} MB without an answer.") }
+        let now = std.sys.Clock.now()
+        if now >= until { fail trouble("it gave no answer within $ms ms. Does it loop forever?") }
+        take_errors(mut h, 0)
+        // Short waits, so a flood on stderr is taken in between.
+        let left = std.num.min(until - now, 20_000_000)
+        let n = h.child.read_stdout_within(mut h.inbox, left) catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut => continue,
+            std.sys.IoError { kind, .. } => fail trouble("it can't be read: ${kind.message()}."),
+        }
+        if n == 0 { fail how_it_ended(mut h) }
+    }
+}
+
+/// Ends the helper and everything it started, and waits for it, so nothing stays behind.
+priv fn stop_helper(move h: Helper) needs { std.sys.Process } {
+    let Helper { child, inbox: _, errors: _, next: _, limits: _ } = move h
+    child.abort()
+}
+
+priv fn take_hello(mut h: Helper) -> bloodpad.core.Layout needs { std.sys.Clock } fails { Refused } {
+    let line = next_line(mut h, h.limits.start_ms)?
+    let hello = std.json.decode<pad.Hello>(line) catch { e => fail trouble("it printed something that is not a layout (\"${shown(line)}\"): ${shown_long(e.format())}.") }
+    if hello.bloodpad != pad.VERSION { fail trouble("it was built for another version of Bloodpad.") }
+    check_foreign(hello.mistakes, hello.layout)?
+    hello.layout
+}
+
+/// The checks for a layout that comes without lines to point at.
+priv fn check_foreign(mistakes: Vec<str>, l: bloodpad.core.Layout) fails { Refused } {
+    let out: Vec<Note> = []
+    for m in mistakes {
+        if out.len() < MOST_FOUND { out.push(Note { file: CONFIG_BLOOD, reason: shown_long(m) }) }
+    }
+    // The checks after this one take long for a layout without limits.
+    let found = if out.is_empty() { too_much(l) } else { [] }
+    if out.is_empty() && found.is_empty() { found = l.problems() }
+    if out.is_empty() && found.is_empty() { found = unknown_keys(l) }
+    if out.is_empty() && found.is_empty() {
+        each_action(l) { path, action =>
+            if action is .Window(place) && !bloodpad.core.is_window_place(place) {
+                found.push(bloodpad.core.Problem { path: path.clone(), reason: "there is no window place called \"${shown(place)}\"" })
+            }
+        }
+    }
+    for p in found {
+        if out.len() < MOST_FOUND { out.push(Note { file: CONFIG_BLOOD, reason: "${shown(p.path)}: ${p.reason}." }) }
+    }
+    if out.len() > 0 { fail Refused { problems: out } }
+}
+
+/// Starts `program` and reads its layout. When that fails, the process is already gone. It gets no environment, as it has no use for one.
+priv fn start_helper(program: str, args: Vec<str>, limits: HelperLimits) -> (Helper, bloodpad.core.Layout) needs { std.sys.Clock, std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some([])
+    cmd.cwd = "/"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { kind, .. } => fail trouble("it can't be started: ${kind.message()}.") }
+    let h = Helper { child, inbox: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), next: 1, limits }
+    match try take_hello(mut h) {
+        .Ok(layout) => (h, layout),
+        .Err(e) => {
+            stop_helper(move h)
+            fail e
+        },
+    }
+}
+
+/// Asks what `callback` does now. After a failure the helper can't be trusted: stop it.
+priv fn ask_helper(mut h: Helper, callback: str, front_app: str) -> Vec<bloodpad.core.Action> needs { std.sys.Clock } fails { Refused } {
+    let id = h.next
+    h.next += 1
+    let line = "${std.json.encode(pad.Call { id, callback: callback.clone(), front_app: front_app.clone() })}\n"
+    // The pipe holds 64 kB, so a call always fits unless the helper has stopped reading.
+    let sent = h.child.write_some(std.bytes.of_str(line)) catch { std.sys.IoError { .. } => fail how_it_ended(mut h) }
+    if sent != line.len() { fail trouble("it doesn't take calls any more.") }
+    let back = next_line(mut h, h.limits.call_ms)?
+    let answer = std.json.decode<pad.Answer>(back) catch { e => fail trouble("it gave an answer that can't be read: ${shown_long(e.format())}.") }
+    if answer.id != id { fail trouble("it answered another call.") }
+    if answer.error.len() > 0 { fail trouble(shown_long(answer.error)) }
+    if answer.actions.len() > MOST_ACTIONS { fail trouble("one callback can't do more than $MOST_ACTIONS things.") }
+    for a in answer.actions {
+        if a is .Callback(_) { fail trouble("a callback can't answer with another one.") }
+        if action_value(a).len() > LONGEST_TEXT { fail trouble("a text in the answer is too long.") }
+    }
+    answer.actions
+}

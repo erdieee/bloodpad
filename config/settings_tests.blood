@@ -1,0 +1,55 @@
+namespace bloodpad.config
+
+test "the default settings are the ones of an empty file" {
+    let s = read_settings(default_settings_text())?
+    assert s == Settings {} && !s.scripts && s.source is .Toml
+}
+
+test "limits can only be shortened" {
+    let text = default_settings_text()
+    for (from, to) in [
+        ("idle_limit_s = 10", "idle_limit_s = 11"), ("hold_limit_s = 60", "hold_limit_s = 61"), ("idle_limit_s = 10", "idle_limit_s = 0"),
+        ("hold_limit_s = 60", "hold_limit_s = -1"), ("hold_limit_s = 60", "hold_limit_s = nan"), ("hold_limit_s = 60", "hold_limit_s = inf"),
+        ("idle_limit_s = 10", "idle_limit_s = 99999999999999999999"), ("scripts = false", "scripts = \"true\""), ("layout = \"toml\"", "layout = \"tom\""),
+        ("haptics = \"medium\"", "haptic = \"medium\""), ("map_ms = 1500", "map_ms = 199"), ("map_ms = 1500", "map_ms = 3001"), ("overlay = true", "overlay = 1"),
+        ("blocks_input = false", "blocks_input = \"no\""), ("version = 1", "version = 2"),
+        ("haptics = \"medium\"", "haptics = true"), ("haptics = \"medium\"", "haptics = \"hard\""), ("double_ms = 300", "double_ms = 149"),
+        ("double_ms = 300", "double_ms = 601"), ("long_ms = 500", "long_ms = 299"), ("long_ms = 500", "long_ms = 1201"),
+    ] {
+        assert text.contains(from)
+        assert (try read_settings(text.replace(from, to))) is .Err(e) && e.problems[0].line == line_of(text, from) && e.problems[0].file == SETTINGS_TOML
+    }
+    assert (try read_settings(text.replace("firm_on = 157", "firm_on = 127"))) is .Err(_)
+    let s = read_settings(text.replace("idle_limit_s = 10", "idle_limit_s = 3").replace("hold_limit_s = 60", "hold_limit_s = 20"))?
+    assert s.limits() == bloodpad.core.Lease.Limits.new(3_000_000_000, 20_000_000_000)
+}
+
+test "changing settings touches only their lines" {
+    let text = default_settings_text()
+    let s = read_settings(text)?
+    assert change_settings(text, s)? == text
+    s.haptics = .Off
+    s.source = .Blood
+    let after = change_settings(text, s)?
+    assert changed_lines(text, after) == 2 && read_settings(after)? == s
+    let own = Settings { overlay: false, map: false, map_ms: 1200, blocks_input: true }
+    let changed = change_settings(text, own)?
+    assert changed_lines(text, changed) == 4 && read_settings(changed)? == own
+    // A file from before there were these four gets the lines it needs.
+    let old = "version = 1\n# mine\nscripts = false\n"
+    let added = change_settings(old, own)?
+    assert added.contains("# mine") && read_settings(added)? == own
+    // One with only the older two keeps what they meant.
+    let two = read_settings("version = 1\noverlay = false\nmap = false\n")?
+    assert !two.overlay && !two.map && two.cards && !two.dock
+    let shown = Settings { cards: false, dock: true }
+    let more = change_settings(text, shown)?
+    assert changed_lines(text, more) == 2 && read_settings(more)? == shown
+    let feel = Settings { haptics: .Strong, double_ms: 600, long_ms: 1200 }
+    let felt = change_settings(text, feel)?
+    assert changed_lines(text, felt) == 3 && read_settings(felt)? == feel && change_settings(felt, Settings {})? == text
+    let engine = feel.engine(bloodpad.core.Settings {})
+    assert engine.double_ns == 600_000_000 && engine.long_ns == 1_200_000_000
+    s.hold_limit_s = 61
+    assert (try change_settings(text, s)) is .Err(_)
+}

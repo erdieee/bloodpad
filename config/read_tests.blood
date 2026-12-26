@@ -1,0 +1,359 @@
+namespace bloodpad.config
+
+priv fn first_reason(text: str) -> str {
+    match try read_layout(text, LAYOUT_TOML) {
+        .Ok(_) => "",
+        .Err(e) => e.problems[0].text(),
+    }
+}
+
+test "the default layout reads into the model" {
+    let r = read_layout(default_layout_text(), LAYOUT_TOML)?
+    let l = r.layout
+    assert r.hints.is_empty() && l.problems().is_empty()
+    assert l.layers.len() == 1 && l.layers[0].hold == [bloodpad.core.Modifier.LeftOption]
+    assert l.layers[0].zones.len() == 6 && l.layers[0].shapes.len() == 4
+    assert l.layers[0].zones[1].name == "volume" && l.layers[0].zones[1].step == 0.02
+    assert l.layers[0].shapes[0].shape == "circle" && l.layers[0].shapes[0].action == bloodpad.core.Action.OpenApp("Safari")
+    assert l.macros.len() == 3 && l.macros[0].steps.len() == 3 && l.apps[0].layers[0].remove == ["next"]
+    assert l.unknown_shapes(bloodpad.core.ShapeSet.new([]).names().view_of()).is_empty()
+    assert std.json.decode<bloodpad.core.Layout>(std.json.encode(l))? == l
+}
+
+test "the macros of the default layout touch no other app than they mean" {
+    let l = read_layout(default_layout_text(), LAYOUT_TOML)?.layout
+    let shapes = l.layers[0].shapes.clone()
+    assert shapes[2].shape == "square" && shapes[2].action == bloodpad.core.Action.Macro("side_by_side")
+    assert shapes[3].shape == "triangle" && shapes[3].action == bloodpad.core.Action.Macro("copy_to_note")
+    let (safari, notes) = ("com.apple.Safari", "com.apple.Notes")
+    assert l.macros[1] == bloodpad.core.Macro { name: "side_by_side", timeout_ms: 15_000, steps: [
+        .Run(.OpenApp("Safari")), .Wait(1500), .IfApp { app: safari.clone(), action: .Window("left_half") },
+        .Run(.OpenApp("Notes")), .Wait(1500), .IfApp { app: notes.clone(), action: .Window("right_half") },
+    ] }
+    assert l.macros[2] == bloodpad.core.Macro { name: "copy_to_note", timeout_ms: 10_000, steps: [
+        .Run(.Keys("cmd+c")), .Wait(300), .Run(.OpenApp("Notes")), .Wait(1500),
+        .IfApp { app: notes.clone(), action: .Keys("cmd+n") }, .Wait(500), .IfApp { app: notes.clone(), action: .Keys("cmd+v") },
+    ] }
+    for m in l.macros {
+        let opened = ""
+        let waits: u64 = 0
+        for i in 0..m.steps.len() {
+            match m.steps[i] {
+                .Wait(ms) => waits += ms,
+                .Run(.OpenApp(name)) => opened = "com.apple.$name",
+                // The one step that may run anywhere: copying what is selected.
+                .Run(a) => assert m.name == "copy_to_note" && i == 0 && a == .Keys("cmd+c"),
+                .IfApp { app, .. } => assert app == opened,
+            }
+        }
+        // Two apps that start first have time enough.
+        assert waits + 2000 <= m.timeout_ms && (m.name == "new_note" || waits + 7000 <= m.timeout_ms)
+    }
+}
+
+/// The number of the line where `part` begins.
+priv fn line_of(text: str, part: str) -> u64 { text[..at_text(text, part) ?? 0].clone().split("\n").len() }
+
+test "each mistake gets its line and a plain reason" {
+    let text = default_layout_text()
+    let rect = "rect = [0.9, 0.0, 0.1, 1.0]"
+    for (from, to, want) in [
+        ("hold = \"left_option\"", "hold = \"left_option", "no closing quote"),
+        ("kind = \"draw\"", "kind \"draw\"", "should be an ="),
+        ("0.6, 0.8]", "0.6 0.8]", "needs a comma"),
+        ("controls = \"volume\"", "controls = volume", "needs quotes around it"),
+        ("fine = true", "fine = True", "small letters"),
+        ("[macro.new_note]", "[macro.new_note", "needs a ] at its end"),
+        ("[layer.media.zone.next]", "[layer.media.zone.previous]", "in the file twice"),
+        ("ticks = true", "fine = true", "here twice"),
+        ("\"draw\"", "\u{201c}draw\u{201d}", "curly quotes"),
+        ("fine = true", "fine = \"yes\"", "must be true or false"),
+        ("sensitivity =", "sensitivty =", "Did you mean \"sensitivity\"?"),
+        ("[macro.", "[macros.", "Did you mean \"macro\"?"),
+        ("{ open_app = \"Notes\"", "{ open_ap = \"Notes\"", "Did you mean \"open_app\"?"),
+        ("rect = [0.9, 0.0, 0.1, 1.0]", "rect = [0.9, 0.0, 1.5, 1.0]", "from 0 to 1"),
+        ("rect = [0.9, 0.0, 0.1, 1.0]", "rect = [0.95, 0.0, 0.1, 1.0]", "right side"),
+        ("rect = [0.9, 0.0, 0.1, 1.0]", "rect = [0.9, 0.0, 0.1]", "needs four numbers"),
+        ("rect = [0.9, 0.0, 0.1, 1.0]", "rect = \"left\"", "rect"),
+        ("hold = \"left_option\"", "hold = \"left_opton\"", "Did you mean \"left_option\"?"),
+        ("hold = \"left_option\"", "hold = \"fn+caps\"", "not a key you can hold"),
+        ("remove = [\"next\"]", "remove = [\"nxt\"]", "Did you mean \"next\"?"),
+        ("check = { macro = \"new_note\"", "check = { macro = \"newnote\"", "Did you mean \"new_note\"?"),
+        ("circle = ", "\"a b\" = ", "a shape name has"),
+        ("version = 1", "version = 2", "version"),
+        ("version = 1", "scripts = true", "scripts"),
+    ] {
+        let got = first_reason(text.replace(from, to))
+        assert text.contains(from)
+        assert "$to | $got".contains(want)
+        assert got.starts_with("layout.toml:${line_of(text, from)}:")
+    }
+    assert first_reason(text.replace(rect, "")).contains("rect")
+    assert first_reason(text.replace("hold = \"left_option\"", "")).contains("hold")
+    assert first_reason(text.replace("0.6, 0.8]", "0.6, 0.8")).starts_with("layout.toml:")
+    assert first_reason("").starts_with("layout.toml") && first_reason("[[[[").starts_with("layout.toml")
+}
+
+test "several problems come at once, in the order of the file, and never too many" {
+    let text = default_layout_text().replace("fine = true", "fine = 1").replace("kind = \"draw\"", "kind = \"drawing\"")
+    match try read_layout(text, LAYOUT_TOML) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.problems.len() == 2 && e.problems[0].line < e.problems[1].line,
+    }
+    let many = default_layout_text()
+    for i in 0..200 { many.push("\n[layer.media.zone.z$i]\nkind = 1\n") }
+    assert (try read_layout(many, LAYOUT_TOML)) is .Err(e) && e.problems.len() == MOST_FOUND
+}
+
+test "a layout can't turn scripts on, and using them while they are off is only a hint" {
+    let text = default_layout_text().replace("{ open_app = \"Safari\" }\ncheck", "{ shell = \"say hi\" }\ncheck")
+    let r = read_layout(text, LAYOUT_TOML)?
+    let hints = script_hints(r.layout, text, LAYOUT_TOML)
+    assert hints.len() == 1 && hints[0].line == line_of(text, "circle = {") && hints[0].reason.contains("settings.toml")
+    for line in ["scripts = true\n", "[settings]\nscripts = true\n"] {
+        assert (try read_layout("$line$text", LAYOUT_TOML)) is .Err(_)
+    }
+}
+
+test "a shape that nobody drew yet is a hint with its line" {
+    let text = default_layout_text().replace("circle = ", "circel = ")
+    let l = read_layout(text, LAYOUT_TOML)?.layout
+    let names = bloodpad.core.ShapeSet.new([]).names()
+    let hints = shape_hints(l, text, LAYOUT_TOML, names.view_of())
+    assert hints.len() == 1 && hints[0].line == line_of(text, "circel") && hints[0].reason.contains("Did you mean \"circle\"?")
+    names.push("circel")
+    assert shape_hints(l, text, LAYOUT_TOML, names.view_of()).is_empty()
+}
+
+test "hostile files are refused quickly" {
+    provide { std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let deep = "a = ${"[".repeat(100_000)}"
+        assert (try read_layout(deep, LAYOUT_TOML)) is .Err(_)
+        let many = ""
+        for i in 0..12_000 { many.push("k$i = 1\n") }
+        assert (try read_layout(many, LAYOUT_TOML)) is .Err(_)
+        let zones = default_layout_text()
+        for i in 0..2_000 { zones.push("[layer.media.zone.z$i]\nkind = \"draw\"\nrect = [0.0, 0.0, 0.1, 0.1]\n") }
+        assert (try read_layout(zones, LAYOUT_TOML)) is .Err(_)
+        assert std.sys.Clock.now() - start < 5_000_000_000
+    }
+}
+
+test "names of any script come out whole in messages" {
+    let text = default_layout_text()
+    assert first_reason(text.replace("circle = ", "\"éé\" = ")).contains(": éé: a shape name has")
+    assert first_reason(text.replace("circle = ", "\"abc efg\" = ")).contains(": abc efg: a shape name has")
+    let many = "version = 1\n[layer.\"日本\"]\nhold = \"fn\"\n"
+    for i in 0..65 { many.push("[layer.\"日本\".zone.z$i]\nkind = \"draw\"\nrect = [0.0, 0.0, 0.1, 0.1]\n") }
+    assert first_reason(many) == "layout.toml:2:8: 日本: 65 zones are too many, the most is 64."
+    let app = text.replace("zone.next]", "zone.\"café\"]").replace("[\"next\"]", "[]")
+    app.push("\n[app.safari.layer.media.zone.\"café\"]\nrect = [0.1, 0.0, 0.2, 0.18]\n")
+    let hints = read_layout(app, LAYOUT_TOML)?.hints
+    assert hints.len() == 1 && hints[0].reason.starts_with("rect: this overlaps zone \"previous\"") && hints[0].reason.contains("\"café\" gets the touch")
+    assert hints[0].line == app.split("\n").len() - 1
+}
+
+test "a button may lie on a slider or a drawing area, but not two of a kind on each other" {
+    let kinds = [("button", "action = { media = \"next\" }"), ("slider", "controls = \"volume\""), ("draw", "")]
+    for (below, more) in kinds {
+        for (above, also) in kinds {
+            let text = "version = 1\n[layer.a]\nhold = \"fn\"\n[layer.a.zone.one]\nkind = \"$below\"\nrect = [0.0, 0.0, 0.5, 0.5]\n$more\n[layer.a.zone.two]\nkind = \"$above\"\nrect = [0.0, 0.0, 0.5, 0.5]\n$also\n"
+            let hints = read_layout(text, LAYOUT_TOML)?.hints
+            assert hints.is_empty() == ((below == "button") != (above == "button"))
+            // An app that makes the second one a button changes that.
+            text.push("[app.b]\nbundle_id = \"b\"\n[app.b.layer.a.zone.two]\nkind = \"button\"\naction = { media = \"next\" }\n")
+            let more = read_layout(text, LAYOUT_TOML)?.hints.len() - hints.len()
+            assert more == if below == "button" { 1 } else { 0 }
+        }
+    }
+}
+
+/// What one tap or slide does with the default layout.
+priv fn outcome(from: bloodpad.core.Point, to: bloodpad.core.Point) -> str fails { Refused } {
+    let inputs: Vec<bloodpad.core.Input> = [bloodpad.core.Input { at_ns: 0, event: .Keys(bloodpad.core.Mods.of([.LeftOption])) }]
+    for i in 0..=10u64 {
+        let part = i.to_f64() / 10.0
+        let at = bloodpad.core.Point { x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part }
+        inputs.push(bloodpad.core.Input { at_ns: (i + 1) * 8_000_000, event: .Frame([bloodpad.core.Contact { id: 1, at, pressure: 80.0, size: 1.0, width: 9.0 }]) })
+    }
+    inputs.push(bloodpad.core.Input { at_ns: 100_000_000, event: .Frame([]) })
+    bloodpad.core.replay(read_layout(default_layout_text(), LAYOUT_TOML)?.layout.clone(), bloodpad.core.Settings {}, inputs)
+}
+
+test "the default top row takes taps from corner to corner, and slides still go to the sliders" {
+    // Where a finger landed when asked for left, middle and right, first in the corners and then on the old buttons.
+    for (name, xs) in [("previous", [0.0f64, 0.01, 0.265, 0.292]), ("play_pause", [0.479, 0.492, 0.497, 0.5]), ("next", [0.683, 0.733, 0.917, 0.965])] {
+        for x in xs {
+            for y in [0.007f64, 0.043, 0.09, 0.132] {
+                let at = bloodpad.core.Point { x, y }
+                let got = outcome(at, at)?
+                assert got.contains(" press $name ") && !got.contains(" slide ") && !got.contains(" stroke ")
+            }
+        }
+    }
+    for (name, x) in [("brightness", 0.03f64), ("volume", 0.95)] {
+        let got = outcome(bloodpad.core.Point { x, y: 0.05 }, bloodpad.core.Point { x, y: 0.5 })?
+        assert got.contains(" slide $name ") && !got.contains(" press ")
+    }
+}
+
+test "window places are checked, also in what config.blood gives" {
+    let text = default_layout_text().replace("{ open_app = \"Safari\" }\ncheck", "{ window = \"left_haf\" }\ncheck")
+    assert first_reason(text).starts_with("layout.toml:${line_of(text, "left_haf")}:") && first_reason(text).contains("Did you mean \"left_half\"?")
+    for p in ["left_half", "maximize", "show_desktop"] { assert first_reason(text.replace("left_haf", p)).is_empty() }
+    let l = good_layout()
+    l.layers[0].shapes[0].action = .Window("nowhere")
+    assert (try check_foreign([], l)) is .Err(e) && e.problems[0].reason.contains("\"nowhere\"")
+    let sliders = read_layout(rich_text(), LAYOUT_TOML)?.layout
+    check_foreign([], sliders)?
+    sliders.layers[0].zones[6].down = .Some("lefft")
+    assert (try check_foreign([], sliders)) is .Err(e) && e.problems[0].reason.contains("zone.seek.down: there is no key called \"lefft\"")
+}
+
+test "thousands of overlaps take no time, and only the first are told" {
+    provide { std.sys.Clock.Live } {
+        let text = "version = 1\n"
+        for i in 0..32 {
+            let keys = [bloodpad.core.MODIFIERS[k].name() for k in 0..6 if (i + 1) >> k & 1 == 1]
+            text.push("[layer.l$i]\nhold = \"${std.text.join(keys, "+")}\"\n")
+            if i == 0 { for k in 0..64 { text.push("[layer.l0.zone.z$k]\nkind = \"draw\"\nrect = [0.0, 0.0, 1.0, 1.0]\n") } }
+        }
+        for a in 0..64 {
+            text.push("[app.a$a]\nbundle_id = \"b$a\"\n")
+            for i in 0..32 { text.push("[app.a$a.layer.l$i.zone.n]\nkind = \"draw\"\nrect = [0.0, 0.0, 1.0, 1.0]\n") }
+        }
+        let start = std.sys.Clock.now()
+        assert read_layout(text, LAYOUT_TOML)?.hints.len() == MOST_FOUND
+        assert std.sys.Clock.now() - start < 500_000_000
+    }
+}
+
+/// The default layout with a slider that presses keys, and a second and third action for the "next" button.
+priv fn rich_text() -> str {
+    let next = "action = { media = \"next\" }\n"
+    let text = default_layout_text().replace(next, "${next}double = { keys = \"cmd+t\" }\nlong = { macro = \"new_note\" }\n")
+    text.push("\n[layer.media.zone.seek]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.8]\ncontrols = \"keys\"\nup = \"right\"\ndown = \"left\"\n")
+    text
+}
+
+test "a slider that presses keys, a double tap and a long press" {
+    let r = read_layout(rich_text(), LAYOUT_TOML)?
+    assert r.hints.is_empty()
+    let zones = r.layout.layers[0].zones.clone()
+    let next = zones[4].clone()
+    assert next.name == "next" && next.double == .Some(.Keys("cmd+t")) && next.long == .Some(.Macro("new_note"))
+    let seek = zones[6].clone()
+    assert seek.controls == .Some(.Keys) && seek.up == .Some("right") && seek.down == .Some("left") && seek.step == 0.05 && !seek.fine
+    assert std.json.decode<bloodpad.core.Layout>(std.json.encode(r.layout))? == r.layout
+    // An app changes any of it.
+    let text = rich_text()
+    text.push("\n[app.safari.layer.media.zone.seek]\nup = \"up\"\n[app.safari.layer.media.zone.previous]\nlong = { text = \"x\" }\n[app.safari.layer.media.zone.volume]\ncontrols = \"keys\"\nup = \"a\"\ndown = \"b\"\n")
+    let find = [z.clone() for z in read_layout(text, LAYOUT_TOML)?.layout.layers_for("com.apple.Safari")[0].zones if z.name == "seek" || z.name == "previous" || z.name == "volume"]
+    assert find.len() == 3
+    for z in find {
+        match z.name {
+            "seek" => assert z.up == .Some("up") && z.down == .Some("left") && z.step == 0.05,
+            "previous" => assert z.long == .Some(.Text("x")) && z.action == .Some(.Media(.Previous)),
+            // It has "step = 0.02" and "fine = true" for the volume, which say nothing about keys.
+            _ => {
+                assert z.controls == .Some(.Keys)
+                assert z.step == 0.05
+                assert !z.fine
+            },
+        }
+    }
+}
+
+test "mistakes in the new fields get their line and a plain reason" {
+    let text = rich_text()
+    for (from, to, want) in [
+        ("up = \"right\"\n", "", "up"), ("down = \"left\"\n", "", "down"),
+        ("up = \"right\"", "up = \"rigth\"", "there is no key called \"rigth\""), ("down = \"left\"", "down = \"cmd\"", "needs a key after the modifiers"),
+        ("down = \"left\"", "down = \"cmmd+z\"", "\"cmmd\" is misspelled"),
+        ("up = \"right\"", "up = \"\"", "needs both"), ("up = \"right\"", "up = 1", "up"),
+        ("controls = \"keys\"", "controls = \"scroll\"", "only works together with controls = \"keys\""),
+        ("controls = \"keys\"", "controls = \"key\"", "Did you mean \"keys\"?"),
+        ("double = { keys = \"cmd+t\" }", "double = { kys = \"cmd+t\" }", "Did you mean \"keys\"?"),
+        ("double = { keys = \"cmd+t\" }", "dubble = { keys = \"cmd+t\" }", "Did you mean \"double\"?"),
+        ("double = { keys = \"cmd+t\" }", "press = \"firm\"\ndouble = { keys = \"cmd+t\" }", "press = \"firm\""),
+        ("double = { keys = \"cmd+t\" }\nlong", "press = \"firm\"\nlong", "press = \"firm\""),
+        ("long = { macro = \"new_note\" }", "long = { macro = \"new_not\" }", "Did you mean \"new_note\"?"),
+        ("kind = \"draw\"\n", "kind = \"draw\"\nlong = { media = \"next\" }\n", "only works in a button"),
+        ("sensitivity = 1.0", "double = { media = \"next\" }", "only works in a button"),
+        ("action = { media = \"next\" }\n", "up = \"right\"\naction = { media = \"next\" }\n", "only works in a slider"),
+    ] {
+        assert text.contains(from)
+        let got = first_reason(text.replace(from, to))
+        assert "$to | $got".contains("$to | layout.toml:") && got.contains(want)
+    }
+}
+
+test "what does nothing in a zone is a mistake in an app's change too" {
+    let head = "\n[app.mail]\nbundle_id = \"com.apple.mail\"\n[app.mail.layer.media.zone."
+    let act = "{ media = \"next\" }"
+    for (change, key, want) in [
+        ("volume]\nlong = $act", "long =", "only works in a button"), ("draw_here]\ndouble = $act", "double =", "only works in a button"),
+        ("volume]\nup = \"right\"", "up =", "only works together with controls = \"keys\""), ("next]\nup = \"right\"", "up =", "only works in a slider"),
+        ("next]\nstep = 0.1", "step =", "only works in a slider"), ("volume]\naction = $act", "action =", "a slider has no action"),
+        ("seek]\ncontrols = \"zoom\"\ndown = \"a\"", "down =", "only works together with"), ("next]\nkind = \"draw\"\nlong = $act", "long =", "only works in a button"),
+        ("volume]\ncontrols = \"keys\"\nup = \"right\"", "controls =", "needs both"),
+        ("seek]\nup = \"rigth\"", "up =", "there is no key called \"rigth\""),
+        // Only the unknown word is told, not what follows from it.
+        ("volume]\ncontrols = \"key\"\nup = \"right\"\ndown = \"left\"", "\"key\"", "Did you mean \"keys\"?"),
+    ] {
+        let text = "${rich_text()}$head$change\n"
+        let out = try read_layout(text, LAYOUT_TOML)
+        assert out is .Err(e) && e.problems.len() == 1 && "$change | $e".contains(want)
+        let first = rich_text().split("\n").len()
+        assert out is .Err(e) && e.problems[0].line > first && e.problems[0].line < first + 7
+            && (want == "needs both" || text.split("\n")[e.problems[0].line - 1].contains(key))
+    }
+    // With the layer's zone it makes sense.
+    for change in [
+        "seek]\nup = \"up\"\nstep = 0.1", "volume]\ncontrols = \"keys\"\nup = \"up\"\ndown = \"down\"", "next]\nlong = $act",
+        "draw_here]\nkind = \"button\"\naction = $act\ndouble = $act", "previous]\nkind = \"slider\"\ncontrols = \"scroll\"\nstep = 0.1", "seek]\ncontrols = \"volume\"",
+    ] { assert (try read_layout("${rich_text()}$head$change\n", LAYOUT_TOML)).is_ok() }
+}
+
+test "a window place of one's own, everywhere an action can be" {
+    let own = "{ window = { x = 0, y = 12.5, width = 60, height = 87.5 } }"
+    let want = bloodpad.core.Action.WindowAt { x: 0.0, y: 12.5, width: 60.0, height: 87.5 }
+    let text = rich_text().replace("double = { keys = \"cmd+t\" }\nlong = { macro = \"new_note\" }", "double = $own\nlong = $own")
+        .replace("circle = { open_app = \"Safari\" }", "circle = $own").replace("    { open_app = \"Notes\" },", "    $own, { if_app = \"a.b\", window = { x = 0, y = 12.5, width = 60, height = 87.5 } },")
+    text.push("\n[app.safari.layer.media.zone.previous]\naction = $own\n[app.safari.layer.media.shapes]\ncheck = $own\n")
+    let l = read_layout(text, LAYOUT_TOML)?.layout
+    let next = l.layers[0].zones[4].clone()
+    assert next.double == .Some(want.clone()) && next.long == .Some(want.clone()) && l.layers[0].shapes[0].action == want
+    assert l.macros[0].steps[0] == .Run(want.clone()) && l.macros[0].steps[1] == .IfApp { app: "a.b", action: want.clone() }
+    let safari = l.layers_for("com.apple.Safari")[0].clone()
+    assert safari.zones.any({ z => z.name == "previous" && z.action == .Some(want.clone()) }) && safari.shapes.any({ s => s.shape == "check" && s.action == want })
+    assert std.json.decode<bloodpad.core.Layout>(std.json.encode(l))? == l
+    // config.blood has no lines, but the same rules.
+    check_foreign([], l)?
+    l.layers[0].shapes[0].action = .WindowAt { x: 50.0, y: 0.0, width: 60.0, height: 10.0 }
+    assert (try check_foreign([], l)) is .Err(e) && e.problems[0].reason.contains("circle.window.width: x and width together are more than 100")
+}
+
+test "mistakes in a window place get their line and a plain reason" {
+    let head = "[layer.media.shapes]\n"
+    let macro_step = "    { open_app = \"Notes\" },"
+    for (value, want) in [
+        ("{ x = 0, y = 0, width = 101, height = 50 }", "width: this is a percentage from 1 to 100"),
+        ("{ x = -1, y = 0, width = 50, height = 50 }", "x: this is a percentage from 0 to 100"),
+        ("{ x = 0, y = 0, width = 50, height = 0 }", "height: this is a percentage from 1 to 100"),
+        ("{ x = 50, y = 0, width = 60, height = 50 }", "x and width together are more than 100"),
+        ("{ x = 0, y = 60, width = 60, height = 50 }", "y and height together are more than 100"),
+        ("{ x = 0, y = 0, width = 60 }", "needs a \"height\" setting"), ("{ x = 0, y = 0, width = 60, heigth = 50 }", "Did you mean \"height\"?"),
+        ("{ x = 0, y = 0, width = \"60\", height = 50 }", "width must be a number"), ("5", "the name of a place in quotes, or a place of your own"),
+        ("\"left_haf\"", "Did you mean \"left_half\"?"), ("\"first_thrid\"", "Did you mean \"first_third\"?"),
+    ] {
+        let text = default_layout_text().replace(head, "${head}zigzag = { window = $value }\n")
+        let got = first_reason(text)
+        assert "$value | $got".contains("$value | layout.toml:${line_of(text, "zigzag = ")}:") && got.contains(want)
+        let step = default_layout_text().replace(macro_step, "    { if_app = \"a.b\", window = $value },")
+        assert first_reason(step).starts_with("layout.toml:${line_of(step, "a.b")}:") && first_reason(step).contains(want)
+        let app = "${default_layout_text()}\n[app.safari.layer.media.zone.previous]\nlong = { window = $value }\n"
+        assert first_reason(app).starts_with("layout.toml:${line_of(app, "long = { window")}:") && first_reason(app).contains(want)
+    }
+}

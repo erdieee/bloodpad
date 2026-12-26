@@ -1,0 +1,632 @@
+/// Turns `layout.toml` into a Layout, or says what is wrong and where.
+namespace bloodpad.config
+
+/// A layout that can be used. `hints` are worth telling, but nothing is wrong.
+@derive(Eq)
+pub struct Reading { pub layout: bloodpad.core.Layout, pub hints: Vec<Note> }
+
+priv struct Found { path: Vec<toml.PathSeg>, side: Side, reason: str }
+
+/// `path` is where the reader is now.
+priv struct Reader { found: Vec<Found>, path: Vec<toml.PathSeg> }
+
+/// More problems than this at once help nobody.
+priv const MOST_FOUND: u64 = 20
+
+priv const ACTIONS: [str; 11] = ["open_app", "open_url", "open_file", "keys", "text", "media", "window", "shortcut", "applescript", "shell", "macro"]
+priv const ZONE_FIELDS: [str; 15] = [
+    "kind", "rect", "fingers", "press", "controls", "up", "down", "step", "sensitivity", "fine", "reverse", "ticks", "action", "double", "long",
+]
+priv const SLIDER_ONLY: [str; 8] = ["controls", "up", "down", "step", "sensitivity", "fine", "reverse", "ticks"]
+/// Beside `action`.
+priv const BUTTON_ONLY: [str; 2] = ["double", "long"]
+priv const KINDS: [str; 3] = ["slider", "button", "draw"]
+priv const PRESSES: [str; 3] = ["any", "light", "firm"]
+priv const CONTROLS: [str; 5] = ["volume", "brightness", "scroll", "zoom", "keys"]
+/// In percent.
+priv const OWN_PLACE: [str; 4] = ["x", "y", "width", "height"]
+priv const MEDIA: [str; 6] = ["previous", "play_pause", "next", "mute", "volume_up", "volume_down"]
+
+priv fn has(list: [str], name: str) -> bool {
+    for x in list {
+        if x == name { return true }
+    }
+    false
+}
+
+priv fn kind_of(v: toml.Value) -> str {
+    match v {
+        .Str(s) => "the text \"${shown(s)}\"",
+        .Int(n) => "the number $n",
+        .Float(n) => "the number $n",
+        .Bool(b) => "$b",
+        .DateTime { raw, .. } => "the date ${shown(raw)}",
+        .Array(_) => "a list",
+        .Table(_) => "a group of settings",
+    }
+}
+
+priv fn say(mut r: Reader, side: Side, reason: str) {
+    if r.found.len() < MOST_FOUND { r.found.push(Found { path: r.path.clone(), side, reason: reason.clone() }) }
+}
+
+priv fn enter(mut r: Reader, key: str) { r.path.push(.Key(key.clone())) }
+
+priv fn leave(mut r: Reader) { r.path.truncate(r.path.len().saturating_sub(1)) }
+
+priv fn say_at(mut r: Reader, key: str, side: Side, reason: str) {
+    enter(mut r, key)
+    say(mut r, side, reason)
+    leave(mut r)
+}
+
+priv fn look(t: Vec<toml.Entry>, key: str) -> Option<u64> { t.find_index({ e => e.key == key }) }
+
+priv fn wrong(mut r: Reader, key: str, want: str, got: toml.Value) {
+    say_at(mut r, key, .Value, "$key must be $want, but this is ${kind_of(got)}.")
+}
+
+priv fn only(mut r: Reader, t: Vec<toml.Entry>, known: [str], what: str) {
+    for e in t {
+        if !has(known, e.key) { say_at(mut r, e.key, .Key, "$what has no setting called \"${shown(e.key)}\".${hint(e.key, known)}") }
+    }
+}
+
+priv fn text_of(mut r: Reader, t: Vec<toml.Entry>, key: str) -> Option<str> {
+    let i = look(t, key)?
+    if t[i].value is .Str(s) { return .Some(s.clone()) }
+    wrong(mut r, key, "text in quotes", t[i].value)
+    .None
+}
+
+priv fn as_number(v: toml.Value) -> Option<f64> {
+    match v {
+        .Float(n) => .Some(n),
+        .Int(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn number(mut r: Reader, t: Vec<toml.Entry>, key: str) -> Option<f64> {
+    let i = look(t, key)?
+    if as_number(t[i].value) is .Some(n) { return .Some(n) }
+    wrong(mut r, key, "a number", t[i].value)
+    .None
+}
+
+priv fn whole(mut r: Reader, t: Vec<toml.Entry>, key: str) -> Option<u64> {
+    let i = look(t, key)?
+    match t[i].value {
+        .Int(n) if n >= 0 => return .Some(n.to_u64()),
+        got => wrong(mut r, key, "a whole number", got),
+    }
+    .None
+}
+
+priv fn flag(mut r: Reader, t: Vec<toml.Entry>, key: str) -> Option<bool> {
+    let i = look(t, key)?
+    if t[i].value is .Bool(b) { return .Some(b) }
+    wrong(mut r, key, "true or false", t[i].value)
+    .None
+}
+
+/// A text setting that has to be one of `known`, the names of a `T`.
+priv fn choice<T: std.Json>(mut r: Reader, t: Vec<toml.Entry>, key: str, known: [str]) -> Option<T> {
+    let got = text_of(mut r, t, key)?
+    if has(known, got) { return pad.named<T>(got) }
+    say_at(mut r, key, .Value, "\"${shown(got)}\" is not a known $key.${hint(got, known)}")
+    .None
+}
+
+priv fn missing(mut r: Reader, what: str, key: str, example: str) {
+    say(mut r, .Key, "$what needs a \"$key\" setting, for example: $key = $example")
+}
+
+/// Runs `body` on the table under `key`, with the reader's path inside it.
+priv fn inside(mut r: Reader, t: Vec<toml.Entry>, key: str, body: (mut Reader, Vec<toml.Entry>) -> ()) {
+    let .Some(i) = look(t, key) else { return }
+    if t[i].value is .Table(sub) {
+        enter(mut r, key)
+        body(mut r, sub)
+        leave(mut r)
+    } else {
+        wrong(mut r, key, "a group of settings", t[i].value)
+    }
+}
+
+/// Runs `body` on every `[key.NAME]` table.
+priv fn each(mut r: Reader, t: Vec<toml.Entry>, key: str, body: (mut Reader, str, Vec<toml.Entry>) -> ()) {
+    inside(mut r, t, key) { r, group =>
+        for e in group {
+            inside(mut r, group, e.key) { r, sub => body(mut r, e.key, sub) }
+        }
+    }
+}
+
+/// Runs `body` on every item of the list under `key`, with the reader's path at that item.
+priv fn each_item(mut r: Reader, t: Vec<toml.Entry>, key: str, want: str, body: (mut Reader, toml.Value) -> ()) {
+    let .Some(i) = look(t, key) else { return }
+    if t[i].value is .Array(items) {
+        enter(mut r, key)
+        for k in 0..items.len() {
+            r.path.push(.Index(k.to_i64()))
+            body(mut r, items[k])
+            leave(mut r)
+        }
+        leave(mut r)
+    } else {
+        wrong(mut r, key, want, t[i].value)
+    }
+}
+
+/// Whether the numbers make sense is up to `Layout.problems`.
+priv fn rect_of(mut r: Reader, t: Vec<toml.Entry>) -> Option<bloodpad.core.Rect> {
+    let i = look(t, "rect")?
+    let n: Vec<f64> = []
+    let before = r.found.len()
+    each_item(mut r, t, "rect", "four numbers, like [0.0, 0.2, 0.1, 0.8]") { r, item =>
+        if as_number(item) is .Some(x) { n.push(x) } else { say(mut r, .Value, "rect must be four numbers, but this is ${kind_of(item)}.") }
+    }
+    if r.found.len() > before { return .None }
+    if n.len() != 4 {
+        if t[i].value is .Array(_) { say_at(mut r, "rect", .Value, "rect needs four numbers (left, top, width, height), but this has ${n.len()}.") }
+        return .None
+    }
+    .Some(bloodpad.core.Rect { x: n[0], y: n[1], w: n[2], h: n[3] })
+}
+
+/// `{ open_app = "Safari" }`: one known name with a text value. The names in `beside` may stand next to it.
+priv fn action_of(mut r: Reader, t: Vec<toml.Entry>, beside: [str]) -> Option<bloodpad.core.Action> {
+    let found: Option<u64> = .None
+    for i in 0..t.len() {
+        if has(beside, t[i].key) { continue }
+        if !has(ACTIONS, t[i].key) {
+            say_at(mut r, t[i].key, .Key, "there is no action called \"${shown(t[i].key)}\".${hint(t[i].key, ACTIONS)}")
+            return .None
+        }
+        if found is .Some(_) {
+            say_at(mut r, t[i].key, .Key, "only one action fits here. Use a macro to do several things.")
+            return .None
+        }
+        found = .Some(i)
+    }
+    let .Some(i) = found else {
+        say(mut r, .Value, "this needs an action, for example { open_app = \"Safari\" }.")
+        return .None
+    }
+    let key = t[i].key
+    if key == "media" { return .Some(.Media(choice<bloodpad.core.MediaKey>(mut r, t, "media", MEDIA)?)) }
+    if key == "window" { return window_of(mut r, t, t[i].value) }
+    let v = text_of(mut r, t, key)?
+    match key {
+        "open_app" => .Some(.OpenApp(v)),
+        "open_url" => .Some(.OpenUrl(v)),
+        "open_file" => .Some(.OpenFile(v)),
+        "keys" => .Some(.Keys(v)),
+        "text" => .Some(.Text(v)),
+        "shortcut" => .Some(.Shortcut(v)),
+        "applescript" => .Some(.Applescript(v)),
+        "shell" => .Some(.Shell(v)),
+        "macro" => .Some(.Macro(v)),
+        _ => .None,
+    }
+}
+
+/// A place by its name, or one's own: `{ x = 0, y = 0, width = 60, height = 100 }`. Whether the numbers fit is up to `Layout.problems`.
+priv fn window_of(mut r: Reader, t: Vec<toml.Entry>, value: toml.Value) -> Option<bloodpad.core.Action> {
+    match value {
+        .Str(v) => {
+            if !bloodpad.core.is_window_place(v) {
+                let known = [p.name.clone() for p in bloodpad.core.WINDOW_PLACES]
+                say_at(mut r, "window", .Value, "there is no window place called \"${shown(v)}\".${hint(v, known)}")
+            }
+            .Some(.Window(v.clone()))
+        },
+        .Table(_) => {
+            let sides: Vec<f64> = []
+            inside(mut r, t, "window") { r, own =>
+                only(mut r, own, OWN_PLACE, "a window place of your own")
+                for key in OWN_PLACE {
+                    if look(own, key) is .None { missing(mut r, "a window place of your own", key, if key == "x" || key == "y" { "0" } else { "50" }) }
+                    if number(mut r, own, key) is .Some(n) { sides.push(n) }
+                }
+            }
+            if sides.len() == 4 { .Some(.WindowAt { x: sides[0], y: sides[1], width: sides[2], height: sides[3] }) } else { .None }
+        },
+        _ => {
+            wrong(mut r, "window", "the name of a place in quotes, or a place of your own like { x = 0, y = 0, width = 60, height = 100 }", value)
+            .None
+        },
+    }
+}
+
+priv fn zone_of(mut r: Reader, name: str, t: Vec<toml.Entry>) -> bloodpad.core.ZoneChange {
+    only(mut r, t, ZONE_FIELDS, "a zone")
+    let action: Option<bloodpad.core.Action> = .None
+    let double: Option<bloodpad.core.Action> = .None
+    let long: Option<bloodpad.core.Action> = .None
+    inside(mut r, t, "action") { r, sub => action = action_of(mut r, sub, []) }
+    inside(mut r, t, "double") { r, sub => double = action_of(mut r, sub, []) }
+    inside(mut r, t, "long") { r, sub => long = action_of(mut r, sub, []) }
+    bloodpad.core.ZoneChange {
+        name: name.clone(),
+        kind: choice<bloodpad.core.Kind>(mut r, t, "kind", KINDS),
+        rect: rect_of(mut r, t),
+        fingers: whole(mut r, t, "fingers"),
+        press: choice<bloodpad.core.Press>(mut r, t, "press", PRESSES),
+        controls: choice<bloodpad.core.Control>(mut r, t, "controls", CONTROLS),
+        up: text_of(mut r, t, "up"),
+        down: text_of(mut r, t, "down"),
+        step: number(mut r, t, "step"),
+        sensitivity: number(mut r, t, "sensitivity"),
+        fine: flag(mut r, t, "fine"),
+        reverse: flag(mut r, t, "reverse"),
+        ticks: flag(mut r, t, "ticks"),
+        action,
+        double,
+        long,
+    }
+}
+
+/// A zone that has to be complete, because nothing stands behind it.
+priv fn full_zone(mut r: Reader, c: bloodpad.core.ZoneChange, t: Vec<toml.Entry>) -> Option<bloodpad.core.Zone> {
+    if look(t, "kind") is .None { missing(mut r, "a zone", "kind", "\"button\"") }
+    if look(t, "rect") is .None { missing(mut r, "a zone", "rect", "[0.0, 0.2, 0.1, 0.8]") }
+    let z = c.full()?
+    fits(mut r, z, t)
+    match z.kind {
+        .Slider => {
+            if look(t, "controls") is .None { missing(mut r, "a slider", "controls", "\"volume\"") }
+            if z.controls is .Some(.Keys) {
+                if look(t, "up") is .None { missing(mut r, "a slider that presses keys", "up", "\"right\"") }
+                if look(t, "down") is .None { missing(mut r, "a slider that presses keys", "down", "\"left\"") }
+            }
+        },
+        .Button => if look(t, "action") is .None { missing(mut r, "a button", "action", "{ open_app = \"Safari\" }") },
+        .Draw => {},
+    }
+    .Some(z)
+}
+
+/// Says which settings in `t` do nothing in `z`, the zone as it is with them.
+priv fn fits(mut r: Reader, z: bloodpad.core.Zone, t: Vec<toml.Entry>) {
+    if look(t, "action") is .Some(_) {
+        match z.kind {
+            .Slider => say_at(mut r, "action", .Key, "a slider has no action. Use controls = \"volume\", or make it kind = \"button\"."),
+            .Draw => say_at(mut r, "action", .Key, "a draw zone has no action. Put its actions in the layer's shapes list."),
+            .Button => {},
+        }
+    }
+    if z.kind is .Slider && z.controls is .Some(c) && !(c is .Keys) {
+        for key in ["up", "down"] {
+            if look(t, key) is .Some(_) { say_at(mut r, key, .Key, "\"$key\" only works together with controls = \"keys\".") }
+        }
+    }
+    if !(z.kind is .Slider) {
+        for key in SLIDER_ONLY {
+            if look(t, key) is .Some(_) { say_at(mut r, key, .Key, "\"$key\" only works in a slider, and this zone is not one.") }
+        }
+    }
+    if !(z.kind is .Button) {
+        for key in BUTTON_ONLY {
+            if look(t, key) is .Some(_) { say_at(mut r, key, .Key, "\"$key\" only works in a button, and this zone is not one.") }
+        }
+    }
+}
+
+priv fn shapes_of(mut r: Reader, t: Vec<toml.Entry>) -> Vec<bloodpad.core.Shape> {
+    let out: Vec<bloodpad.core.Shape> = []
+    each(mut r, t, "shapes") { r, name, sub =>
+        let action = action_of(mut r, sub, [])
+        if action is .Some(a) { out.push(bloodpad.core.Shape { shape: name.clone(), action: a.clone() }) }
+    }
+    out
+}
+
+priv fn hold_of(mut r: Reader, t: Vec<toml.Entry>) -> Vec<bloodpad.core.Modifier> {
+    if look(t, "hold") is .None { missing(mut r, "a layer", "hold", "\"left_option\"") }
+    let hold = text_of(mut r, t, "hold") ?? return []
+    let out: Vec<bloodpad.core.Modifier> = []
+    for part in hold.split("+") {
+        if bloodpad.core.Modifier.from_name(part.trim()) is .Some(key) {
+            out.push(key)
+        } else {
+            let known = [k.name() for k in bloodpad.core.MODIFIERS]
+            say_at(mut r, "hold", .Value, "\"${shown(part.trim())}\" is not a key you can hold.${hint(part.trim(), known)}")
+        }
+    }
+    out
+}
+
+priv fn layer_of(mut r: Reader, name: str, t: Vec<toml.Entry>) -> bloodpad.core.Layer {
+    only(mut r, t, ["hold", "zone", "shapes"], "a layer")
+    let zones: Vec<bloodpad.core.Zone> = []
+    let hold = hold_of(mut r, t)
+    each(mut r, t, "zone") { r, zone, t =>
+        let change = zone_of(mut r, zone, t)
+        if full_zone(mut r, change, t) is .Some(z) { zones.push(z.clone()) }
+    }
+    bloodpad.core.Layer { name: name.clone(), hold, zones, shapes: shapes_of(mut r, t) }
+}
+
+/// What an app changes in the layer `name`. `zones` are the names of the zones in that layer.
+/// The zones of the layer `name` that could be read.
+priv fn zones_in(layers: Vec<bloodpad.core.Layer>, name: str) -> Vec<bloodpad.core.Zone> {
+    for l in layers { if l.name == name { return l.zones.clone() } }
+    []
+}
+
+/// The same as `fits` for what an app changes in one of the zones `base`.
+priv fn fits_change(mut r: Reader, c: bloodpad.core.ZoneChange, base: Vec<bloodpad.core.Zone>, t: Vec<toml.Entry>) {
+    // A word that isn't known was told already, and what it was meant to be isn't clear.
+    if look(t, "kind") is .Some(_) && c.kind is .None || look(t, "controls") is .Some(_) && c.controls is .None { return }
+    for z in base { if z.name == c.name { fits(mut r, c.over(z), t) } }
+}
+
+/// `zones` are the names in the layer's text, and `base` are those that could be read.
+priv fn change_of(mut r: Reader, name: str, zones: Vec<str>, base: Vec<bloodpad.core.Zone>, t: Vec<toml.Entry>) -> bloodpad.core.LayerChange {
+    only(mut r, t, ["remove", "zone", "shapes"], "an app's layer")
+    let remove: Vec<str> = []
+    each_item(mut r, t, "remove", "a list of zone names, like [\"next\"]") { r, item =>
+        match item {
+            .Str(s) if zones.contains(s) => remove.push(s.clone()),
+            .Str(s) => say(mut r, .Value, "layer \"${shown(name)}\" has no zone called \"${shown(s)}\".${hint(s, zones)}"),
+            _ => say(mut r, .Value, "remove is a list of zone names, but this is ${kind_of(item)}."),
+        }
+    }
+    let changes: Vec<bloodpad.core.ZoneChange> = []
+    each(mut r, t, "zone") { r, zone, t =>
+        let change = zone_of(mut r, zone, t)
+        // A zone the layer doesn't have is a new one, so it has to be complete.
+        if !zones.contains(zone) {
+            let _ = full_zone(mut r, change, t)
+        } else {
+            fits_change(mut r, change, base, t)
+        }
+        changes.push(change)
+    }
+    bloodpad.core.LayerChange { name: name.clone(), remove, zones: changes, shapes: shapes_of(mut r, t) }
+}
+
+/// The zones that `[layer.NAME.zone]` names, also those with something wrong in them.
+priv fn zone_names(t: Vec<toml.Entry>, layer: str) -> Option<Vec<str>> {
+    let .Table(layers) = t[look(t, "layer")?].value else { return .None }
+    let .Table(body) = layers[look(layers, layer)?].value else { return .None }
+    let .Some(i) = look(body, "zone") else { return .Some([]) }
+    let .Table(zones) = body[i].value else { return .Some([]) }
+    .Some([z.key.clone() for z in zones])
+}
+
+priv fn apps_of(mut r: Reader, t: Vec<toml.Entry>, layers: Vec<bloodpad.core.Layer>) -> Vec<bloodpad.core.App> {
+    let apps: Vec<bloodpad.core.App> = []
+    each(mut r, t, "app") { r, name, app =>
+        only(mut r, app, ["bundle_id", "layer"], "an app")
+        if look(app, "bundle_id") is .None { missing(mut r, "an app", "bundle_id", "\"com.apple.Safari\"") }
+        let changes: Vec<bloodpad.core.LayerChange> = []
+        each(mut r, app, "layer") { r, layer, change =>
+            if zone_names(t, layer) is .Some(zones) {
+                changes.push(change_of(mut r, layer, zones, zones_in(layers, layer), change))
+            } else {
+                let known = [l.name.clone() for l in layers]
+                say(mut r, .Key, "there is no layer called \"${shown(layer)}\" to change.${hint(layer, known)}")
+            }
+        }
+        apps.push(bloodpad.core.App { name: name.clone(), bundle_id: text_of(mut r, app, "bundle_id") ?? "", layers: changes })
+    }
+    apps
+}
+
+priv fn step_of(mut r: Reader, item: toml.Value) -> Option<bloodpad.core.Step> {
+    let .Table(t) = item else {
+        say(mut r, .Value, "a step looks like { keys = \"cmd+n\" }, but this is ${kind_of(item)}.")
+        return .None
+    }
+    if look(t, "wait_ms") is .Some(_) {
+        only(mut r, t, ["wait_ms"], "a wait step")
+        return .Some(.Wait(whole(mut r, t, "wait_ms")?))
+    }
+    let action = action_of(mut r, t, ["if_app"])?
+    if look(t, "if_app") is .None { return .Some(.Run(action)) }
+    .Some(.IfApp { app: text_of(mut r, t, "if_app")?, action })
+}
+
+/// How long a macro may take when it doesn't say.
+priv const MACRO_MS: u64 = 5000
+
+priv fn macros_of(mut r: Reader, t: Vec<toml.Entry>) -> Vec<bloodpad.core.Macro> {
+    let macros: Vec<bloodpad.core.Macro> = []
+    each(mut r, t, "macro") { r, name, t =>
+        only(mut r, t, ["timeout_ms", "steps"], "a macro")
+        if look(t, "steps") is .None { missing(mut r, "a macro", "steps", "[{ open_app = \"Notes\" }]") }
+        let steps: Vec<bloodpad.core.Step> = []
+        each_item(mut r, t, "steps", "a list") { r, item =>
+            if step_of(mut r, item) is .Some(s) { steps.push(s.clone()) }
+        }
+        macros.push(bloodpad.core.Macro { name: name.clone(), timeout_ms: whole(mut r, t, "timeout_ms") ?? MACRO_MS, steps })
+    }
+    macros
+}
+
+/// Reads a whole `layout.toml`. `file` is the name to show.
+pub fn read_layout(text: str, file: str) -> Reading fails { Refused } {
+    let (doc, r) = parse(text, file)?
+    let .Table(t) = doc else { fail Refused.one(file, "this is not a layout.") }
+    only(mut r, t, ["version", "layer", "app", "macro"], "layout.toml")
+    if look(t, "version") is .None { missing(mut r, "layout.toml", "version", "1") }
+    let layers: Vec<bloodpad.core.Layer> = []
+    let version = whole(mut r, t, "version") ?? bloodpad.core.LAYOUT_VERSION
+    each(mut r, t, "layer") { r, name, t => layers.push(layer_of(mut r, name, t)) }
+    let apps = apps_of(mut r, t, layers)
+    let layout = bloodpad.core.Layout { version, layers, apps, macros: macros_of(mut r, t) }
+    // What follows would only repeat or misunderstand a problem that is known already.
+    finish(r, text, file)?
+    for p in too_much(layout) { say_core(mut r, doc, p) }
+    finish(r, text, file)?
+    each_action(layout) { path, action => macro_there(mut r, doc, path, action, layout.macros) }
+    finish(r, text, file)?
+    for p in layout.problems() { say_core(mut r, doc, p) }
+    finish(r, text, file)?
+    for p in unknown_keys(layout) { say_core(mut r, doc, p) }
+    finish(r, text, file)?
+    let clashes = Reader { found: [], path: [] }
+    for c in overlaps(layout) { say_core(mut clashes, doc, c) }
+    Reading { layout, hints: notes(clashes, text, file) }
+}
+
+priv fn parse(text: str, file: str) -> (toml.Value, Reader) fails { Refused } {
+    let doc = toml.parse(text) catch {
+        e => fail Refused { problems: [Note { file: file.clone(), line: e.line, col: e.col, reason: plain(text, e) }] },
+    }
+    (doc, Reader { found: [], path: [] })
+}
+
+priv fn notes(r: Reader, text: str, file: str) -> Vec<Note> {
+    if r.found.len() == 0 { return [] }
+    let f = finder(text)
+    let out: Vec<Note> = []
+    for p in r.found {
+        let pos = locate(f, p.path, p.side)
+        out.push(Note { file: file.clone(), line: pos.line, col: pos.col, reason: p.reason.clone() })
+    }
+    out
+}
+
+/// Fails with the problems found so far, if there are any.
+priv fn finish(r: Reader, text: str, file: str) fails { Refused } {
+    if r.found.len() > 0 { fail Refused { problems: notes(r, text, file) } }
+}
+
+/// Adds what `bloodpad.core` says about one setting.
+priv fn say_core(mut r: Reader, doc: toml.Value, p: bloodpad.core.Problem) {
+    if r.found.len() >= MOST_FOUND { return }
+    let (path, covered) = segments(doc, p.path)
+    // What the text doesn't have is still named.
+    let what = if covered < p.path.len() {
+        p.path[if p.path.byte(covered) == '.' { covered + 1 } else { covered }..].clone()
+    } else {
+        match path.get_view(path.len().saturating_sub(1)) {
+            .Some(.Key(k)) => k.clone(),
+            .Some(.Index(i)) => "item ${i + 1}",
+            .None => "",
+        }
+    }
+    r.found.push(Found { path, side: .Value, reason: "${shown(what)}: ${p.reason}." })
+}
+
+/// An action that runs a macro has to name one that is there.
+priv fn macro_there(mut r: Reader, doc: toml.Value, path: str, action: bloodpad.core.Action, macros: Vec<bloodpad.core.Macro>) {
+    let .Macro(name) = action else { return }
+    if macros.any({ m => m.name == name }) { return }
+    let (at, _) = segments(doc, path)
+    at.push(.Key("macro"))
+    r.path = at
+    say(mut r, .Value, "there is no macro called \"${shown(name)}\".${hint(name, [m.name.clone() for m in macros])}")
+    r.path = []
+}
+
+/// 0.2 + 0.6 is not exactly 0.8, so edges that touch may cross by this much.
+priv const SLACK: f64 = 0.000001
+
+/// Whether one touch could belong to both zones. A button may share its place with a slider or a drawing area: a tap is for the button, and a
+/// movement for the other one.
+priv fn clash(a: bloodpad.core.Zone, b: bloodpad.core.Zone) -> bool {
+    a.fingers == b.fingers && (a.kind is .Button) == (b.kind is .Button) && (a.press == b.press || a.press is .Any || b.press is .Any)
+        && a.rect.x + a.rect.w > b.rect.x + SLACK && b.rect.x + b.rect.w > a.rect.x + SLACK
+        && a.rect.y + a.rect.h > b.rect.y + SLACK && b.rect.y + b.rect.h > a.rect.y + SLACK
+}
+
+/// Overlaps are allowed, but may be a mistake. The first ones are enough.
+priv fn overlaps(l: bloodpad.core.Layout) -> Vec<bloodpad.core.Problem> {
+    let out: Vec<bloodpad.core.Problem> = []
+    for layer in l.layers {
+        for i in 0..layer.zones.len() {
+            for k in 0..i {
+                if !clash(layer.zones[k], layer.zones[i]) { continue }
+                out.push(overlap("layer.${layer.name}", layer.zones[k], layer.zones[i], ""))
+                if out.len() >= MOST_FOUND { return out }
+            }
+        }
+    }
+    for app in l.apps {
+        for change in app.layers {
+            // Only a zone that the app adds or moves can overlap in a way that isn't in the list already.
+            let moved = [c.name.clone() for c in change.zones if c.rect is .Some(_) || c.fingers is .Some(_) || c.press is .Some(_) || c.kind is .Some(_)]
+            if moved.is_empty() { continue }
+            let .Some(at) = l.layers.find_index({ b => b.name == change.name }) else { continue }
+            let now = change.over(l.layers[at]).zones
+            let is_moved = [moved.contains(z.name) for z in now]
+            for i in 0..now.len() {
+                for k in 0..i {
+                    if !is_moved[i] && !is_moved[k] || !clash(now[k], now[i]) { continue }
+                    out.push(overlap("app.${app.name}.layer.${change.name}", now[k], now[i], " while \"${shown(app.name)}\" is in front"))
+                    if out.len() >= MOST_FOUND { return out }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn overlap(path: str, below: bloodpad.core.Zone, above: bloodpad.core.Zone, wher: str) -> bloodpad.core.Problem {
+    let reason = "this overlaps zone \"${shown(below.name)}\"$wher. Where they do, \"${shown(above.name)}\" gets the touch, as it comes later"
+    bloodpad.core.Problem { path: "$path.zone.${above.name}.rect", reason }
+}
+
+/// One hint for each action that does nothing while scripts are off. `text` is "" for a layout that isn't from a file with lines.
+priv fn script_hints(l: bloodpad.core.Layout, text: str, file: str) -> Vec<Note> {
+    let doc = toml.parse(text) catch { toml.Error { .. } => return [] }
+    let r = Reader { found: [], path: [] }
+    each_action(l) { path, action =>
+        if !needs_scripts(action) { return }
+        let at = if text.is_empty() { path.clone() } else { "$path.${action_name(action)}" }
+        say_core(mut r, doc, bloodpad.core.Problem { path: at, reason: "scripts are switched off in settings.toml, so this does nothing" })
+    }
+    if !text.is_empty() { return notes(r, text, file) }
+    [Note { file: file.clone(), reason: p.reason.clone() } for p in r.found]
+}
+
+/// pkg/toml's messages are for people who know TOML; these are the ones a hand edit runs into.
+priv fn plain(text: str, e: toml.Error) -> str {
+    let bytes: [u8] = text
+    let rest: [u8] = bytes[std.num.min(e.offset, bytes.len())..]
+    match e.msg {
+        "control character in a string" => "this text has no closing quote (\") on its line.",
+        "expected '=' after a key" => "there should be an = after the name.",
+        "expected ',' or ']' in an array" => "this list needs a comma between its items, or a ] at its end.",
+        "expected ',' or '}' in an inline table" => "this needs a comma between its settings, or a } at its end.",
+        "expected ']' to close the table header" => "this heading needs a ] at its end.",
+        "table is defined more than once" => "this heading is in the file twice. Give one of them another name.",
+        "duplicate key" => "this setting is here twice. Remove one.",
+        "expected a value" => if starts(rest, "True") || starts(rest, "False") {
+            "write true and false in small letters."
+        } else if starts(rest, "\u{201c}") || starts(rest, "\u{201d}") || starts(rest, "\u{2018}") || starts(rest, "\u{2019}") {
+            "these are curly quotes. Use straight ones: \"."
+        } else if rest.len() > 0 && (rest[0] >= 'a' && rest[0] <= 'z' || rest[0] >= 'A' && rest[0] <= 'Z') {
+            "text needs quotes around it, like \"volume\"."
+        } else {
+            "there should be a value here."
+        },
+        _ => "this line cannot be read: ${shown(e.msg)}.",
+    }
+}
+
+priv fn starts(bytes: [u8], with: str) -> bool {
+    let w: [u8] = with
+    bytes.len() >= w.len() && std.bytes.eq(bytes[..w.len()], w)
+}
+
+/// One hint for each shape that nobody drew yet, or whose name is misspelled. No problem: the rest of the layout works, and a shared
+/// layout may use a shape its new user still has to record. `known` is `ShapeSet.names`; `text` is as for `script_hints`.
+priv fn shape_hints(l: bloodpad.core.Layout, text: str, file: str, known: [str]) -> Vec<Note> {
+    let unknown = l.unknown_shapes(known)
+    if unknown.is_empty() { return [] }
+    let doc = toml.parse(text) catch { toml.Error { .. } => return [] }
+    let r = Reader { found: [], path: [] }
+    for u in unknown {
+        let meant = if u.closest is .Some(c) { "Did you mean \"${shown(c)}\"?" } else { "Record it in the settings window." }
+        r.path = segments(doc, u.path).0
+        say(mut r, .Key, "there is no shape called \"${shown(u.name)}\" yet. $meant")
+    }
+    if !text.is_empty() { return notes(r, text, file) }
+    [Note { file: file.clone(), reason: p.reason.clone() } for p in r.found]
+}

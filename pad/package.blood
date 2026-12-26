@@ -1,0 +1,6 @@
+/// What a config.blood builds its layout with. It shares that file's namespace, so `rect(..)` needs no prefix there.
+Package {
+    name: "pad"
+    caps: []
+    deps: [Dep { name: "bloodpad.core" }]
+}

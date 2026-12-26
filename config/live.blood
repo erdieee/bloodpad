@@ -1,0 +1,339 @@
+/// Keeps up with the files while the app runs, and answers for config.blood.
+namespace bloodpad.config
+
+/// One task calls `run`, which returns after `stop`. The others may use the rest at any time; nothing in it makes them wait long. The compiler
+/// insists on `close` because of the channels; marked `linear`, it couldn't be used from several tasks.
+pub struct Live {
+    folder: Folder,
+    /// Where config.blood is built.
+    cache: str,
+    around: Surroundings,
+    jobs: std.sync.Channel<Job>,
+    events: std.sync.Channel<Event>,
+    replies: std.sync.Channel<Reply>,
+    /// The number of the last call. Whoever holds this may call.
+    calls: Mutex<u64>,
+    stopped: std.sync.WaitFlag,
+}
+
+priv enum Job {
+    /// Something in the folder may have changed.
+    Look,
+    /// The same, and config.blood is built again even if it didn't change.
+    Reload,
+    /// Nobody waits for the answer after `until`.
+    Call { id: u64, callback: str, front_app: str, until: u64 },
+}
+
+priv struct Reply { id: u64, result: Result<Vec<bloodpad.core.Action>, Refused> }
+
+/// A callback has 250 ms. The rest is for the way there and back.
+priv const CALL_NS: u64 = 300_000_000
+/// The files are looked at this often even if no change was seen, and more often when one is a link, because a change where that points isn't seen.
+priv const LOOK_NS: u64 = 2_000_000_000
+priv const LOOK_LINK_NS: u64 = 500_000_000
+/// How long one wait for the compiler takes while there may be other work.
+priv const BUILD_STEP_NS: u64 = 20_000_000
+
+pub fn Live.new(folder: Folder, cache: str, move around: Surroundings) -> Live {
+    Live {
+        folder: folder.clone(),
+        cache: cache.clone(),
+        around,
+        jobs: std.sync.Channel.new<Job>(0),
+        events: std.sync.Channel.new<Event>(0),
+        replies: std.sync.Channel.new<Reply>(0),
+        calls: Mutex.new(0),
+        stopped: std.sync.WaitFlag.new(),
+    }
+}
+
+/// The next event, or `.None` if there is none now.
+pub fn Live.next(l: Live) -> Option<Event> { l.events.try_recv().ok() }
+
+/// The next event, or `.None` if none comes within `ns`.
+pub fn Live.wait(l: Live, ns: u64) -> Option<Event> { l.events.recv_timeout(ns).ok() }
+
+/// Looks at the files now, after a save of our own, instead of when the change is seen.
+pub fn Live.look(l: Live) { let _ = l.jobs.try_send(.Look) }
+
+/// Reads all files again and builds config.blood again, after Blood was installed, for example.
+pub fn Live.reload(l: Live) { let _ = l.jobs.try_send(.Reload) }
+
+/// Ends `run`, and with it the helper and a build that is going on.
+pub fn Live.stop(l: Live) {
+    l.stopped.notify_all()
+    std.sync.Channel.close(l.jobs)
+}
+
+/// Once `run` is over.
+pub fn Live.close(move l: Live) {
+    let Live { folder: _, cache: _, around: _, jobs, events, replies, calls, stopped } = move l
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move replies)
+    let _ = Mutex.into_inner(move calls)
+    std.sync.WaitFlag.close(move stopped)
+}
+
+/// What the action `.Callback` with this name does now. Takes 300 ms at most, and fails at once if another call is still waiting.
+pub fn Live.call(l: Live, callback: str, front_app: str) -> Vec<bloodpad.core.Action> needs { std.sys.Clock } fails { Refused } {
+    let got: Option<Result<Vec<bloodpad.core.Action>, Refused>> = l.calls.try_with({ mut last =>
+        last += 1
+        let until = std.sys.Clock.now() + CALL_NS
+        let _ = l.jobs.try_send(.Call { id: last, callback: callback.clone(), front_app: front_app.clone(), until })
+        loop {
+            let left = until.saturating_sub(std.sys.Clock.now())
+            match l.replies.recv_timeout(left) {
+                // An answer to a call that was given up is passed over.
+                .Ok(r) => if r.id == last { break r.result },
+                .Err(_) => break .Err(trouble("it gave no answer in time.")),
+            }
+        }
+    })
+    match move got {
+        .Some(r) => r?,
+        .None => fail trouble("the callback before this one isn't done yet."),
+    }
+}
+
+/// config.blood, on its way from text to a running helper.
+priv linear struct Runner {
+    helper: Option<Helper>,
+    /// The program of the layout in force, or "".
+    program: str,
+    build: Option<Build>,
+    /// What was built last or is being built: config.blood's text, and the compiler in the settings.
+    tried: Option<(str, str)>,
+    /// How many builds there were. The time of the start makes the numbers different from those of an earlier run.
+    number: u64,
+    is_second_try: bool,
+}
+
+/// Follows the files until `stop`. The first events come right away: settings, shapes, layout and notes.
+pub fn Live.run(l: Live) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let watcher = fork { watch_folder(l) }
+        follow(l)
+        std.tasks.Task.join_ok(move watcher)
+    }
+}
+
+/// Asks for a look whenever something in the folder changes. It watches the folder, not the files: many editors save by putting a new file
+/// under the old name.
+priv fn watch_folder(l: Live) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    while !l.stopped.is_set() {
+        watch_once(l) catch { std.sys.IoError { .. } => l.look() }
+        // It can't be watched, or not any more. The regular looks still find changes.
+        let _ = l.stopped.wait_timeout(LOOK_NS)
+    }
+}
+
+priv fn watch_once(l: Live) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let w = watch.Watch.open(watch.Config { coalesce_ms: 20, ..watch.Config.new() })?
+    defer watch.Watch.close(move w)
+    if w.attach(l.folder.path) is .None { return }
+    // Whatever changed before this point.
+    l.look()
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    while !l.stopped.is_set() {
+        let _ = w.next_batch(mut batch, 200)?
+        let _ = w.take_overflow(mut lost)
+        if batch.len() + lost.len() > 0 { l.look() }
+        batch.clear()
+        lost.clear()
+    }
+}
+
+priv fn follow(l: Live) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let s = new_state(l.folder)
+    let r = Runner { helper: .None, program: "", build: .None, tried: .None, number: std.sys.Clock.wall().ns.to_u64(), is_second_try: false }
+    defer end_runner(move r)
+    take_in(l, mut s, mut r, false)
+    while !l.stopped.is_set() {
+        let wait = if r.build is .Some(_) { 0 } else if has_links(l.folder) { LOOK_LINK_NS } else { LOOK_NS }
+        match l.jobs.recv_timeout(wait) {
+            .Ok(.Look) => take_in(l, mut s, mut r, false),
+            .Ok(.Reload) => take_in(l, mut s, mut r, true),
+            .Ok(.Call { id, callback, front_app, until }) => answer_call(l, s, mut r, id, callback, front_app, until),
+            .Err(.Timeout) => if r.build is .None { take_in(l, mut s, mut r, false) },
+            .Err(.Closed) => return,
+        }
+        go_on_building(l, mut s, mut r)
+    }
+}
+
+priv fn tell(l: Live, move events: Vec<Event>) {
+    for e in events { let _ = l.events.try_send(e.clone()) }
+}
+
+/// Takes in what is new in the files. `again` builds config.blood even if nothing in it is new.
+priv fn take_in(l: Live, mut s: State, mut r: Runner, again: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let events: Vec<Event> = []
+    let is_first = s.told is .None
+    let changes = look_at_files(mut s, mut events)
+    if s.settings.source is .Toml {
+        // The layout of layout.toml is in place already.
+        if r.build is .Some(_) { events.push(.Building { on: false }) }
+        stop_runner(mut r)
+        tell(l, move events)
+        return
+    }
+    if (is_first || changes.settings) && s.seen[SEEN_BLOOD].text is .Some(.Err(_)) {
+        match try l.folder.add_config_blood() {
+            .Ok(_) => if is_new(mut s, SEEN_BLOOD) { changes.blood = true },
+            .Err(e) => s.blood_problems = e.problems.clone(),
+        }
+    }
+    if is_first || again || changes.blood || changes.settings {
+        match try content(s.seen[SEEN_BLOOD]) {
+            .Ok(text) => {
+                let wanted = (text, s.settings.blood.clone())
+                if again || r.tried != .Some((wanted.0.clone(), wanted.1.clone())) {
+                    r.tried = .Some(wanted)
+                    r.is_second_try = false
+                    build_now(l, mut s, mut r, mut events)
+                }
+            },
+            .Err(e) => {
+                // The layout in force stays, but a build of what is gone has no use any more.
+                if r.build is .Some(_) { events.push(.Building { on: false }) }
+                drop_build(mut r)
+                r.tried = .None
+                s.blood_problems = e.problems.clone()
+            },
+        }
+    }
+    tell_notes(mut s, mut events)
+    tell(l, move events)
+}
+
+/// Starts to build what `r.tried` says, in place of a build that is going on.
+priv fn build_now(l: Live, mut s: State, mut r: Runner, mut events: Vec<Event>) needs { std.sys.Fs, std.sys.Process } {
+    let was_building = r.build is .Some(_)
+    drop_build(mut r)
+    r.number += 1
+    let text = if r.tried is .Some(t) { t.0.clone() } else { "" }
+    let started = try {
+        let blood = find_blood(s.settings, l.around)?
+        let dir = write_project(l.cache, text)?
+        start_build(Place { blood, dir }, r.number, l.around)?
+    }
+    match move started {
+        .Ok(b) => {
+            put_build(mut r, .Some(move b))
+            if !was_building { events.push(.Building { on: true }) }
+        },
+        .Err(e) => {
+            s.blood_problems = e.problems.clone()
+            if was_building { events.push(.Building { on: false }) }
+        },
+    }
+}
+
+/// Takes the next step of a build, if there is one. The old layout and its helper stay until the new layout is accepted.
+priv fn go_on_building(l: Live, mut s: State, mut r: Runner) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(b) = move std.mem.replace(mut r.build, .None) else { return }
+    let program = b.program.clone()
+    let step = poll_build(mut b, BUILD_STEP_NS)
+    if step is .None {
+        put_build(mut r, .Some(move b))
+        return
+    }
+    end_build(move b)
+    let .Some(end) = move step else { return }
+    let events: Vec<Event> = []
+    match move end {
+        .Done => {
+            match try start_helper(program, [], HelperLimits {}) {
+                .Ok(started) => {
+                    let (h, layout) = move started
+                    put_helper(mut r, .Some(move h))
+                    r.program = program
+                    s.blood_problems = []
+                    if s.source is .Toml || s.layout != layout { put_layout(mut s, mut events, move layout, .Blood) }
+                },
+                .Err(e) => s.blood_problems = e.problems.clone(),
+            }
+        },
+        .Failed { why, is_ours } => {
+            if is_ours && !r.is_second_try {
+                r.is_second_try = true
+                // What the compiler kept from earlier builds may be damaged.
+                let _ = (try std.sys.Fs.remove_tree(std.path.join(project_folder(l.cache), ".blood"))).is_ok()
+                build_now(l, mut s, mut r, mut events)
+            } else {
+                s.blood_problems = why.problems.clone()
+            }
+        },
+    }
+    if r.build is .None {
+        sweep_helpers(project_folder(l.cache), r.program)
+        events.push(.Building { on: false })
+    }
+    tell_notes(mut s, mut events)
+    tell(l, move events)
+}
+
+priv fn answer_call(l: Live, s: State, mut r: Runner, id: u64, callback: str, front_app: str, until: u64) needs { std.sys.Clock, std.sys.Process } {
+    if std.sys.Clock.now() >= until { return }
+    if !(s.source is .Blood) { return reply(l, id, .Err(trouble("the layout in use is not from config.blood."))) }
+    let result: Result<Vec<bloodpad.core.Action>, Refused> = match move std.mem.replace(mut r.helper, .None) {
+        .Some(h) => {
+            let got = try ask_helper(mut h, callback, front_app)
+            put_helper(mut r, .Some(move h))
+            got
+        },
+        .None => .Err(trouble("it isn't running. Bloodpad tries to start it again.")),
+    }
+    let failed = result is .Err(_)
+    reply(l, id, move result)
+    if !failed { return }
+    // A helper that failed once can't be trusted. The next call gets a new one, whose layout is the same program's.
+    put_helper(mut r, .None)
+    if (try start_helper(r.program, [], HelperLimits {})) is .Ok(started) {
+        let (h, _) = move started
+        put_helper(mut r, .Some(move h))
+    }
+}
+
+priv fn reply(l: Live, id: u64, move result: Result<Vec<bloodpad.core.Action>, Refused>) { let _ = l.replies.try_send(Reply { id, result }) }
+
+/// Puts `next` in place, and ends the helper that was there.
+priv fn put_helper(mut r: Runner, move next: Option<Helper>) needs { std.sys.Process } {
+    match move std.mem.replace(mut r.helper, move next) {
+        .Some(h) => stop_helper(move h),
+        .None => {},
+    }
+}
+
+priv fn put_build(mut r: Runner, move next: Option<Build>) needs { std.sys.Process } {
+    match move std.mem.replace(mut r.build, move next) {
+        .Some(b) => end_build(move b),
+        .None => {},
+    }
+}
+
+priv fn drop_build(mut r: Runner) needs { std.sys.Process } { put_build(mut r, .None) }
+
+/// Ends the helper and a build, and forgets what was built.
+priv fn stop_runner(mut r: Runner) needs { std.sys.Process } {
+    drop_build(mut r)
+    put_helper(mut r, .None)
+    r.program = ""
+    r.tried = .None
+}
+
+priv fn end_runner(move r: Runner) needs { std.sys.Process } {
+    stop_runner(mut r)
+    let Runner { helper, program: _, build, tried: _, number: _, is_second_try: _ } = move r
+    match move helper {
+        .Some(h) => stop_helper(move h),
+        .None => {},
+    }
+    match move build {
+        .Some(b) => end_build(move b),
+        .None => {},
+    }
+}

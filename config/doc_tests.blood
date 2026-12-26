@@ -1,0 +1,122 @@
+/// The examples and lists of the documentation, read as Bloodpad would read them.
+namespace bloodpad.config
+
+/// What stands between "```lang" and "```" in `text`, one piece for each block.
+priv fn blocks(text: str, lang: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now: Option<str> = .None
+    for line in text.split("\n") {
+        if now is .Some(got) {
+            if line == "```" {
+                out.push(got.clone())
+                now = .None
+            } else {
+                now = .Some("$got$line\n")
+            }
+        } else if line == "```$lang" {
+            now = .Some("")
+        }
+    }
+    out
+}
+
+/// The part of `text` from `from` up to `to`.
+priv fn part_of(text: str, from: str, to: str) -> str {
+    let start = at_text(text, from) ?? return ""
+    let rest = text[start + from.len()..].clone()
+    rest[..at_text(rest, to) ?? rest.len()].clone()
+}
+
+/// The layout, or "" and its problems and hints on the terminal.
+priv fn accepted(text: str, what: str) -> Option<bloodpad.core.Layout> needs { std.sys.Stdio } {
+    match try read_layout(text, what) {
+        .Ok(r) => {
+            for h in r.hints { std.sys.Stdio.eprintln(h.text()) }
+            if r.hints.is_empty() && r.layout.unknown_shapes(bloodpad.core.ShapeSet.new([]).names().view_of()).is_empty() { .Some(r.layout.clone()) } else { .None }
+        },
+        .Err(e) => {
+            for p in e.problems { std.sys.Stdio.eprintln(p.text()) }
+            .None
+        },
+    }
+}
+
+test "the examples for layout.toml and settings.toml in the documentation work" {
+    provide { std.sys.Host } {
+        let docs = std.sys.Fs.read_text("docs/config.md")?
+        // They form one file, as the text says.
+        let parts = blocks(part_of(docs, "\n## layout.toml\n", "\n## settings.toml\n"), "toml")
+        assert parts.len() > 7
+        let .Some(all) = accepted(std.text.join(parts, "\n"), "docs/config.md") else {
+            assert false
+            return
+        }
+        assert all.layers.len() == 2 && all.apps.len() == 1 && all.macros.len() == 2
+
+        // The example shows the defaults, and every setting there is.
+        let settings = blocks(part_of(docs, "\n## settings.toml\n", "\n## config.blood\n"), "toml")
+        assert settings.len() == 1 && read_settings(settings[0])? == Settings {}
+        for key in SETTINGS { assert settings[0].contains("$key = ") && (key == "version" || docs.contains("`$key`")) }
+
+        let readme = blocks(std.sys.Fs.read_text("README.md")?, "toml")
+        assert readme.len() > 0
+        for text in readme { assert accepted(text, "README.md") is .Some(_) }
+    }
+}
+
+test "the lists in the documentation name everything there is" {
+    provide { std.sys.Host } {
+        let docs = std.sys.Fs.read_text("docs/config.md")?
+        let list = part_of(docs, "**Windows.**", "**Files.**")
+        for p in bloodpad.core.WINDOW_PLACES { assert list.contains("`${p.name}`") }
+        let sample = default_layout_text()
+        for p in bloodpad.core.WINDOW_PLACES { assert sample.contains(p.name) }
+        for m in bloodpad.core.MODIFIERS { assert docs.contains("`${m.name()}`") }
+        for key in ZONE_FIELDS { assert docs.contains("| `$key`") || docs.contains("`up`, `down`") && (key == "up" || key == "down") }
+        for c in CONTROLS { assert docs.contains("`\"$c\"`") }
+        for m in MEDIA { assert docs.contains("`$m`") }
+
+        // Every action of the table, one shape for each.
+        let table = part_of(docs, "\n### Actions\n", "**Keys.**")
+        let shapes = "version = 1\n[macro.new_note]\nsteps = [{ wait_ms = 1 }]\n"
+        let n: u64 = 0
+        for line in table.split("\n") {
+            if !line.starts_with("| `{ ") { continue }
+            let action = part_of(line, "| `", "` |")
+            shapes.push("[layer.l$n]\nhold = \"${HOLDS[n]}\"\n[layer.l$n.shapes]\ncircle = $action\n")
+            for a in ACTIONS { if action.starts_with("{ $a = ") { n += 1 } }
+        }
+        // Window is there twice: by name, and with numbers.
+        assert n == ACTIONS.len() + 1
+        assert accepted(shapes, "docs/config.md, Actions") is .Some(_)
+    }
+}
+
+/// One for each layer of the test above.
+priv const HOLDS: [str; 13] = [
+    "left_cmd", "right_cmd", "left_option", "right_option", "left_shift", "right_shift", "left_ctrl", "right_ctrl", "fn", "fn+left_cmd", "fn+right_cmd", "fn+left_option", "fn+right_option",
+]
+
+test "the examples for config.blood in the documentation work" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let examples = blocks(std.sys.Fs.read_text("docs/config.md")?, "blood")
+        for text in blocks(std.sys.Fs.read_text("README.md")?, "blood") { examples.push(text.clone()) }
+        assert examples.len() == 2
+        for text in examples {
+            let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let f = Folder.open(std.path.join(dir.path(), "files"))?
+            write(f, SETTINGS_TOML, blood_settings())
+            write(f, CONFIG_BLOOD, text)
+            let live = Live.new(f, std.path.join(dir.path(), "cache"), Surroundings.read())
+            defer Live.close(move live)
+            scope {
+                let task = fork { live.run() }
+                defer std.tasks.Task.join_ok(move task)
+                defer live.stop()
+                let got = event_where(live, { e => e is .Layout { source, .. } && source is .Blood || e is .Notes { problems, .. } && !problems.is_empty() })
+                assert got is .Some(.Layout { .. })
+            }
+        }
+    }
+}

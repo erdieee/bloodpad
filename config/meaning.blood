@@ -1,0 +1,129 @@
+/// Whether an edit did what it should: the new file is read again and compared with the layout that was meant.
+namespace bloodpad.config
+
+/// `l` as another layout that means the same would look: without what makes no difference, and with numbers as the file has them.
+priv fn meaning(l: bloodpad.core.Layout) -> bloodpad.core.Layout {
+    let out = l.clone()
+    for i in 0..out.layers.len() {
+        out.layers[i].hold = [k for k in bloodpad.core.MODIFIERS if l.layers[i].hold.contains(k)]
+        out.layers[i].zones = [plain_zone(z) for z in l.layers[i].zones]
+    }
+    for i in 0..out.apps.len() {
+        let changes: Vec<bloodpad.core.LayerChange> = []
+        for c in l.apps[i].layers {
+            let zones = [plain_change(z) for z in c.zones if !says_nothing(z)]
+            if zones.is_empty() && c.remove.is_empty() && c.shapes.is_empty() { continue }
+            changes.push(bloodpad.core.LayerChange { name: c.name.clone(), remove: c.remove.clone(), zones, shapes: c.shapes.clone() })
+        }
+        out.apps[i].layers = changes
+    }
+    out
+}
+
+priv fn says_nothing(c: bloodpad.core.ZoneChange) -> bool { fields(c).all({ f => f.value.is_empty() }) }
+
+/// A number as `number_text` writes it.
+priv fn rounded(x: f64) -> f64 { std.num.parse_f64(number_text(x)) ?? x }
+
+/// A rect as the file will have it. Rounding must not push a zone over the edge.
+priv fn rounded_rect(r: bloodpad.core.Rect) -> bloodpad.core.Rect {
+    let x = rounded(r.x)
+    let y = rounded(r.y)
+    bloodpad.core.Rect { x, y, w: rounded_side(x, r.x, r.w), h: rounded_side(y, r.y, r.h) }
+}
+
+priv fn rounded_side(new_start: f64, start: f64, side: f64) -> f64 {
+    let out = rounded(side)
+    if new_start + out > 1.0 && start + side <= 1.0 + SLACK { rounded(1.0 - new_start) } else { out }
+}
+
+/// Without the settings that mean nothing for its kind.
+priv fn plain_zone(z: bloodpad.core.Zone) -> bloodpad.core.Zone {
+    let out = bloodpad.core.Zone { name: z.name.clone(), kind: z.kind, rect: rounded_rect(z.rect), fingers: z.fingers, press: z.press }
+    match z.kind {
+        .Slider => {
+            out.controls = z.controls
+            if z.controls is .Some(.Keys) {
+                out.up = z.up.clone()
+                out.down = z.down.clone()
+            }
+            out.step = rounded(z.step)
+            out.sensitivity = rounded(z.sensitivity)
+            out.fine = z.fine
+            out.reverse = z.reverse
+            out.ticks = z.ticks
+        },
+        .Button => {
+            out.action = z.action.clone()
+            out.double = z.double.clone()
+            out.long = z.long.clone()
+        },
+        .Draw => {},
+    }
+    out
+}
+
+priv fn plain_change(c: bloodpad.core.ZoneChange) -> bloodpad.core.ZoneChange {
+    let out = c.clone()
+    if c.rect is .Some(r) { out.rect = .Some(rounded_rect(r)) }
+    if c.step is .Some(x) { out.step = .Some(rounded(x)) }
+    if c.sensitivity is .Some(x) { out.sensitivity = .Some(rounded(x)) }
+    out
+}
+
+priv fn not_here() -> Refused { no("this can't be done here because of the way the file is written. Edit the file instead.") }
+
+/// Every edit of the layout ends here: `after` has to be sound, and to mean `want`.
+priv fn agreed(move after: str, want: bloodpad.core.Layout) -> str fails { Refused } {
+    let sound = sound(move after)?
+    if meaning(now(sound)?) != meaning(want) { fail not_here() }
+    sound
+}
+
+/// Whether two values are the same but for the order of settings.
+priv fn same_value(a: toml.Value, b: toml.Value) -> bool {
+    match a {
+        .Table(x) => {
+            let .Table(y) = b else { return false }
+            x.len() == y.len() && x.all({ e => look(y, e.key) is .Some(i) && same_value(e.value, y[i].value) })
+        },
+        .Array(x) => {
+            let .Array(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same_value(x[i], y[i]) { return false }
+            }
+            true
+        },
+        .Str(x) => b is .Str(y) && x == y,
+        .Int(x) => b is .Int(y) && x == y,
+        .Float(x) => b is .Float(y) && x == y,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .DateTime { raw: x, .. } => b is .DateTime { raw: y, .. } && x == y,
+    }
+}
+
+/// `v` with the setting at `keys` set to `to`.
+priv fn placed(v: toml.Value, keys: [str], to: toml.Value) -> toml.Value {
+    if keys.len() == 0 { return to.clone() }
+    let out: Vec<toml.Entry> = []
+    let was = toml.Value.Table([])
+    if v is .Table(t) {
+        for e in t {
+            if e.key == keys[0] { was = e.value.clone() } else { out.push(e.clone()) }
+        }
+    }
+    out.push(toml.Entry { key: keys[0].clone(), value: placed(was, keys[1..], to) })
+    .Table(out)
+}
+
+/// Whether anything is written at `keys`.
+priv fn is_there(text: str, keys: [str]) -> bool {
+    let v = toml.parse(text) catch { toml.Error { .. } => return false }
+    for k in keys {
+        let .Table(t) = v else { return false }
+        let .Some(i) = look(t, k) else { return false }
+        v = t[i].value.clone()
+    }
+    true
+}

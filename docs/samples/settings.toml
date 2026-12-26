@@ -1,0 +1,50 @@
+# Bloodpad settings
+#
+# These belong to this Mac. A layout, also one from somebody else, can't change them. The settings window edits
+# this same file and leaves your comments alone. Bloodpad uses a change as soon as the file is saved.
+
+version = 1
+
+# Where the layout comes from: "toml" is layout.toml, "blood" is config.blood (for people who write Blood).
+layout = "toml"
+
+# The Blood compiler for config.blood, such as "/Users/me/.blood/bin/blood". Empty: Bloodpad looks for it.
+blood = ""
+
+# Whether layouts may run shell commands and AppleScript. Turn it on only if you know every one in your layout.
+scripts = false
+
+# Feel a small tap at every step of a slider, and when a long press works: "off", "light", "medium" or "strong".
+haptics = "medium"
+
+# For buttons with a double tap: the second tap has to follow within this many milliseconds (150 to 600). A single tap
+# on such a button waits for that long. For buttons with a long press: how long the finger has to rest (300 to 1200).
+double_ms = 300
+long_ms = 500
+
+# The pointer comes back by itself after this many seconds without a finger on the trackpad (at most 10), and
+# after this many seconds in any case (at most 60).
+idle_limit_s = 10
+hold_limit_s = 60
+
+# When a touch is a palm (its size, and its width in millimetres), and when a press is firm. These numbers come from one Mac
+# and one hand. "How hard a firm press is > Set up" in the settings window, under General, Advanced, adjusts the last two to yours.
+palm_size = 5.2
+palm_width = 21.0
+firm_on = 157.0
+firm_off = 128.0
+
+# Popups at the bottom of the screen. With overlay = false there is never one, and the next three lines count for nothing.
+# cards: a small card says what was done. map: the zones, when you hold the key without touching the trackpad for map_ms
+# milliseconds (200 to 3000).
+overlay = true
+cards = true
+map = true
+map_ms = 1500
+
+# Experimental: clicks and scrolling don't reach the app below while a layer is open. If it ever goes wrong, press
+# Ctrl+Opt+Cmd+Esc.
+blocks_input = false
+
+# The icon is in the Dock while a window of Bloodpad is open. With dock = true it is always there.
+dock = false

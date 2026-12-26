@@ -1,0 +1,772 @@
+/// Changes `layout.toml` the way the settings window does: only the lines that have to change, change. Each function takes the text and gives
+/// back the new one, or says why not; a result that Bloodpad would refuse to load, or that isn't exactly what was asked for, is never given
+/// back. pkg/toml sets single values well.
+/// Adding, renaming and deleting whole blocks is done here, because pkg/toml adds at the end of the file and its delete takes the
+/// next section's separate comments along.
+namespace bloodpad.config
+
+/// One zone of a layer.
+pub struct ZoneAt { pub layer: str, pub zone: str }
+
+/// Where zones and shapes are: in a layer, or in what an app changes in that layer.
+pub struct Spot { pub layer: str, pub app: str = "" }
+
+priv fn keys_of(s: Spot) -> Vec<str> {
+    if s.app.is_empty() { ["layer", s.layer.clone()] } else { ["app", s.app.clone(), "layer", s.layer.clone()] }
+}
+
+priv fn with(keys: [str], more: [str]) -> Vec<str> {
+    let out = [k.clone() for k in keys]
+    for k in more { out.push(k.clone()) }
+    out
+}
+
+priv fn no(reason: str) -> Refused { Refused.one("layout.toml", reason) }
+
+/// `keys` as a TOML path, with quotes where a name needs them.
+priv fn dotted(keys: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut out, keys)
+    out.to_str() ?? ""
+}
+
+priv fn why(e: toml.EditError) -> str {
+    match e {
+        .Parse(error) => "line ${error.line}: ${error.msg}.",
+        .NotFound(path) => "there is no setting \"${shown(path)}\".",
+        .Conflict { path, msg } => "\"${shown(path)}\" can't be changed here, edit the file instead: $msg.",
+    }
+}
+
+/// The text, if Bloodpad would load it.
+priv fn sound(move after: str) -> str fails { Refused } {
+    if after.len() > MOST_BYTES { fail no("the file would get too big.") }
+    let _ = read_layout(after, "layout.toml")?
+    after
+}
+
+priv fn now(text: str) -> bloodpad.core.Layout fails { Refused } { read_layout(text, "layout.toml")?.layout }
+
+priv fn put(text: str, keys: [str], raw: str) -> str fails { Refused } {
+    toml.set_value(text, dotted(keys), raw) catch { e => fail no(why(e)) }
+}
+
+priv fn drop_path(text: str, path: str) -> str fails { Refused } {
+    toml.delete_path(text, path) catch { e => fail no(why(e)) }
+}
+
+priv fn drop_if_there(text: str, path: str) -> str fails { Refused } {
+    toml.delete_path_with(text, path, true, .V1_1) catch { e => fail no(why(e)) }
+}
+
+/// Sets one setting to the TOML value `raw`, such as `0.05` or `[0.0, 0.0, 0.1, 1.0]`.
+pub fn set(text: str, keys: [str], raw: str) -> str fails { Refused } {
+    let after = sound(put(text, keys, raw)?)?
+    let read = try {
+        let .Table(value) = toml.parse("x = $raw")? else { fail not_here() }
+        if value.len() != 1 { fail not_here() }
+        same_value(toml.parse(after)?, placed(toml.parse(text)?, keys, value[0].value))
+    } catch {
+        toml.Error { .. } => false,
+        Refused { .. } => false,
+    }
+    if !read { fail not_here() }
+    after
+}
+
+pub fn set_text(text: str, keys: [str], value: str) -> str fails { Refused } { set(text, keys, toml.format_toml_string(value))? }
+
+priv fn under(addr: Vec<toml.AddrPart>, keys: [str]) -> bool {
+    if addr.len() < keys.len() { return false }
+    for i in 0..keys.len() {
+        if addr[i].key != keys[i] { return false }
+    }
+    true
+}
+
+/// The end of a section's last setting, so blank lines and separate comments after it stay out.
+priv fn last_setting(s: toml.CstSection) -> u64 {
+    let end: u64 = s.header_line_span.end
+    for item in s.items {
+        if item is .Entry(e) { end = e.line_span.end }
+    }
+    end
+}
+
+priv fn tree(text: str) -> toml.CstDoc fails { Refused } {
+    toml.parse_cst_bytes_with(text, .V1_1) catch { e => fail no("line ${e.line}: ${e.msg}.") }
+}
+
+/// Puts `block` after the last heading that starts with `keys`, or with fewer of them, or at the end when there is none.
+priv fn insert(text: str, keys: [str], block: str) -> str fails { Refused } {
+    let doc = tree(text)?
+    let at: Option<u64> = .None
+    for up in 0..keys.len() {
+        for s in doc.sections {
+            if under(s.addr, keys[..keys.len() - up]) { at = .Some(last_setting(s)) }
+        }
+        if at is .Some(_) { break }
+    }
+    let from = at ?? text.len()
+    let eol = if doc.crlf { "\r\n" } else { "\n" }
+    let out: str = text[..from].clone()
+    if from > 0 && !out.ends_with("\n") { out.push(eol) }
+    out.push(eol)
+    out.push(if doc.crlf { block.replace("\n", "\r\n") } else { block.clone() })
+    out.push(text[from..])
+    out
+}
+
+/// Takes out every heading that starts with `keys`, with its settings and the comment right above it, and one blank line before it.
+/// A comment with a blank line under it belongs to no heading, and stays.
+priv fn cut(text: str, keys: [str]) -> str fails { Refused } {
+    let doc = tree(text)?
+    let bytes: [u8] = text
+    let out: str = ""
+    let from: u64 = 0
+    let found = false
+    for s in doc.sections {
+        if s.addr.len() == 0 || !under(s.addr, keys) { continue }
+        found = true
+        let start = s.start_offset
+        if start >= 2 && bytes[start - 1] == '\n' && bytes[start - 2] == '\n' { start -= 1 }
+        else if start >= 4 && bytes[start - 1] == '\n' && bytes[start - 2] == '\r' && bytes[start - 3] == '\n' { start -= 2 }
+        if start < from { start = from }
+        out.push(text[from..start])
+        from = last_setting(s)
+    }
+    out.push(text[from..])
+    // Written another way, such as `zone.volume = { .. }` on one line, or `volume.step = 0.1` under the heading above.
+    if !found || is_there(out, keys) { return drop_path(out, dotted(keys))? }
+    out
+}
+
+/// Every place where the last of `path` is written as a key.
+priv fn key_spans(doc: toml.CstDoc, path: [str]) -> Vec<toml.Span> {
+    let out: Vec<toml.Span> = []
+    for s in doc.sections {
+        if under(s.addr, path) {
+            if path.len() > 0 && s.header_keys.len() >= path.len() { out.push(s.header_keys[path.len() - 1].span) }
+            continue
+        }
+        let same = true
+        for i in 0..std.num.min(s.addr.len(), path.len()) {
+            if s.addr[i].key != path[i] { same = false }
+        }
+        if !same { continue }
+        for item in s.items {
+            if item is .Entry(e) { entry_spans(mut out, e.keys.view_of(), e.value, path[s.addr.len()..]) }
+        }
+    }
+    out
+}
+
+priv fn entry_spans(mut out: Vec<toml.Span>, keys: [toml.KeySegment], v: toml.CstValue, path: [str]) {
+    for i in 0..std.num.min(keys.len(), path.len()) {
+        if keys[i].name != path[i] { return }
+    }
+    if keys.len() >= path.len() {
+        if path.len() > 0 { out.push(keys[path.len() - 1].span) }
+        return
+    }
+    if v is .InlineTable(t) {
+        for e in t.entries { entry_spans(mut out, e.keys.view_of(), e.value, path[keys.len()..]) }
+    }
+}
+
+/// Gives the block at `path` another name.
+priv fn rename(text: str, path: [str], name: str) -> str fails { Refused } {
+    let spans = key_spans(tree(text)?, path)
+    spans.sort_by { a, b => a.start.cmp(b.start) }
+    let out = ""
+    let from: u64 = 0
+    for s in spans {
+        out.push(text[from..s.start])
+        out.push(dotted([name.clone()]))
+        from = s.end
+    }
+    out.push(text[from..])
+    out
+}
+
+/// The list written at `path`.
+priv fn list_at(doc: toml.CstDoc, path: [str]) -> Option<toml.CstArray> {
+    for s in doc.sections {
+        for item in s.items {
+            let .Entry(e) = item else { continue }
+            let .Array(list) = e.value else { continue }
+            if s.addr.len() + e.keys.len() != path.len() || !under(s.addr, path[..s.addr.len()]) { continue }
+            let same = true
+            for i in 0..e.keys.len() {
+                if e.keys[i].name != path[s.addr.len() + i] { same = false }
+            }
+            if same { return .Some(list.clone()) }
+        }
+    }
+    .None
+}
+
+/// Adds `raw` at the end of a list, which pkg/toml can't, in the way the item before it is written.
+priv fn append(text: str, keys: [str], raw: str) -> str fails { Refused } {
+    let doc = tree(text)?
+    let .Some(list) = list_at(doc, keys) else { fail no("\"${shown(dotted(keys))}\" can't be changed here, edit the file instead.") }
+    if list.items.is_empty() { return put(text, keys, "[$raw]")? }
+    let last = list.items[list.items.len() - 1]
+    let after = last.value_span.end
+    if !list.multiline { return "${text[..after]}, $raw${text[after..]}" }
+    let line_start = last.value_span.start
+    let bytes: [u8] = text
+    while line_start > 0 && (bytes[line_start - 1] == ' ' || bytes[line_start - 1] == '\t') { line_start -= 1 }
+    let indent = text[line_start..last.value_span.start].clone()
+    let comma = if last.comma_span is .Some(c) { c.end } else { after }
+    let end = if last.inline_comment is .Some(c) { c.end } else { comma }
+    let eol = if doc.crlf { "\r\n" } else { "\n" }
+    let between = if last.comma_span is .Some(_) { "" } else { "," }
+    "${text[..after]}$between${text[after..end]}$eol$indent$raw,${text[end..]}"
+}
+
+priv fn fresh(what: str, name: str, names: Vec<str>) fails { Refused } {
+    if name.is_empty() { fail no("a $what needs a name.") }
+    if names.contains(name) { fail no("there is already a $what called \"${shown(name)}\".") }
+}
+
+priv fn known(what: str, name: str, names: Vec<str>) fails { Refused } {
+    if !names.contains(name) { fail no("there is no $what called \"${shown(name)}\".") }
+}
+
+priv fn layer_names(l: bloodpad.core.Layout) -> Vec<str> { [x.name.clone() for x in l.layers] }
+
+/// A number the way a person writes it: 1.0 or 0.05.
+priv fn number_text(x: f64) -> str {
+    let out = ""
+    out.push_f64_trimmed(x, 4)
+    if !out.contains(".") && x.is_finite() { out.push(".0") }
+    out
+}
+
+/// An action the way layout.toml writes it.
+pub fn action_text(a: bloodpad.core.Action) -> str { "{ ${action_setting(a)} }" }
+
+priv fn action_setting(a: bloodpad.core.Action) -> str {
+    if a is .WindowAt { x, y, width, height } {
+        return "window = { x = ${plain_number(x)}, y = ${plain_number(y)}, width = ${plain_number(width)}, height = ${plain_number(height)} }"
+    }
+    "${action_name(a)} = ${toml.format_toml_string(action_value(a))}"
+}
+
+/// All of the number, and "60" instead of "60.0".
+priv fn plain_number(x: f64) -> str {
+    let out = "$x"
+    if out.ends_with(".0") { out[..out.len() - 2].clone() } else { out }
+}
+
+priv fn step_text(s: bloodpad.core.Step) -> str {
+    match s {
+        .Run(a) => action_text(a),
+        .Wait(ms) => "{ wait_ms = $ms }",
+        .IfApp { app, action } => "{ if_app = ${toml.format_toml_string(app)}, ${action_setting(action)} }",
+    }
+}
+
+priv fn rect_text(r: bloodpad.core.Rect) -> str { "[${number_text(r.x)}, ${number_text(r.y)}, ${number_text(r.w)}, ${number_text(r.h)}]" }
+
+priv struct Field { key: str, value: str }
+
+/// The settings of a zone the way layout.toml writes them. What isn't set has the value "".
+priv fn fields(c: bloodpad.core.ZoneChange) -> Vec<Field> {
+    let out: Vec<Field> = []
+    out.push(Field { key: "kind", value: if c.kind is .Some(v) { toml.format_toml_string(pad.name_of(v)) } else { "" } })
+    out.push(Field { key: "rect", value: if c.rect is .Some(r) {
+        "${rect_text(rounded_rect(r))}"
+    } else {
+        ""
+    } })
+    out.push(Field { key: "fingers", value: if c.fingers is .Some(v) { "$v" } else { "" } })
+    out.push(Field { key: "press", value: if c.press is .Some(v) { toml.format_toml_string(pad.name_of(v)) } else { "" } })
+    out.push(Field { key: "controls", value: if c.controls is .Some(v) { toml.format_toml_string(pad.name_of(v)) } else { "" } })
+    out.push(Field { key: "up", value: if c.up is .Some(v) { toml.format_toml_string(v) } else { "" } })
+    out.push(Field { key: "down", value: if c.down is .Some(v) { toml.format_toml_string(v) } else { "" } })
+    out.push(Field { key: "step", value: if c.step is .Some(v) { number_text(v) } else { "" } })
+    out.push(Field { key: "sensitivity", value: if c.sensitivity is .Some(v) { number_text(v) } else { "" } })
+    out.push(Field { key: "fine", value: if c.fine is .Some(v) { "$v" } else { "" } })
+    out.push(Field { key: "reverse", value: if c.reverse is .Some(v) { "$v" } else { "" } })
+    out.push(Field { key: "ticks", value: if c.ticks is .Some(v) { "$v" } else { "" } })
+    out.push(Field { key: "action", value: if c.action is .Some(a) { action_text(a) } else { "" } })
+    out.push(Field { key: "double", value: if c.double is .Some(a) { action_text(a) } else { "" } })
+    out.push(Field { key: "long", value: if c.long is .Some(a) { action_text(a) } else { "" } })
+    out
+}
+
+/// A whole zone as a change, without the settings that mean nothing for its kind.
+priv fn as_change(z: bloodpad.core.Zone) -> bloodpad.core.ZoneChange {
+    let c = bloodpad.core.ZoneChange {
+        name: z.name.clone(), kind: .Some(z.kind), rect: .Some(z.rect), fingers: .Some(z.fingers), press: .Some(z.press),
+    }
+    match z.kind {
+        .Slider => {
+            c.controls = z.controls
+            if z.controls is .Some(.Keys) {
+                c.up = z.up.clone()
+                c.down = z.down.clone()
+            }
+            c.step = .Some(z.step)
+            c.sensitivity = .Some(z.sensitivity)
+            c.fine = .Some(z.fine)
+            c.reverse = .Some(z.reverse)
+            c.ticks = .Some(z.ticks)
+        },
+        .Button => {
+            c.action = z.action.clone()
+            c.double = z.double.clone()
+            c.long = z.long.clone()
+        },
+        .Draw => {},
+    }
+    c
+}
+
+/// What a zone like `z` has when the file doesn't say.
+priv fn plain_fields(z: bloodpad.core.Zone) -> Vec<Field> {
+    let plain = bloodpad.core.Zone { name: "", kind: z.kind, rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    if z.controls is .Some(c) {
+        plain.step = c.usual_step()
+        plain.fine = c.usual_fine()
+    }
+    let out = fields(as_change(plain))
+    // These have no default.
+    for f in mut out {
+        if f.key == "kind" || f.key == "rect" { f.value = "" }
+    }
+    out
+}
+
+/// A new block with this heading, leaving out what is at its default anyway.
+priv fn zone_block(keys: [str], c: bloodpad.core.ZoneChange, plain: Vec<Field>) -> str {
+    let out: str = "[${dotted(keys)}]\n"
+    for f in fields(c) {
+        if f.value.is_empty() || plain.any({ p => p.key == f.key && p.value == f.value }) { continue }
+        out.push("${f.key} = ${f.value}\n")
+    }
+    out
+}
+
+/// Turns the zone block at `keys` from `old` into `new`, setting by setting.
+priv fn change_fields(text: str, keys: [str], old: Vec<Field>, new: Vec<Field>, plain: Vec<Field>) -> str fails { Refused } {
+    let after = text.clone()
+    for i in 0..std.num.min(old.len(), new.len()) {
+        let want = new[i].value.clone()
+        if want == old[i].value { continue }
+        let path = with(keys, [new[i].key.clone()])
+        if want.is_empty() {
+            // What is only there by default can't be deleted.
+            after = drop_if_there(after, dotted(path))?
+        } else if !old[i].value.is_empty() || !plain.any({ p => p.key == new[i].key && p.value == want }) {
+            after = put(after, path, want)?
+        }
+    }
+    after
+}
+
+/// Where `name` is in a list of names that has it.
+priv fn place_of(name: str, names: Vec<str>) -> u64 { names.find_index({ n => n == name }) ?? 0 }
+
+priv fn layer_at(l: bloodpad.core.Layout, name: str) -> u64 fails { Refused } {
+    known("layer", name, layer_names(l))?
+    place_of(name, layer_names(l))
+}
+
+priv fn zone_names_of(l: bloodpad.core.Layer) -> Vec<str> { [z.name.clone() for z in l.zones] }
+
+/// Where the zone is: the layer, and the zone in it.
+priv fn zone_at(l: bloodpad.core.Layout, at: ZoneAt) -> (u64, u64) fails { Refused } {
+    let i = layer_at(l, at.layer)?
+    let names = zone_names_of(l.layers[i])
+    known("zone", at.zone, names)?
+    (i, place_of(at.zone, names))
+}
+
+priv fn app_names(l: bloodpad.core.Layout) -> Vec<str> { [a.name.clone() for a in l.apps] }
+
+priv fn app_at(l: bloodpad.core.Layout, name: str) -> u64 fails { Refused } {
+    known("app", name, app_names(l))?
+    place_of(name, app_names(l))
+}
+
+/// Where app `a` changes `layer`; adds an empty change if there is none, which means nothing.
+priv fn change_at(mut l: bloodpad.core.Layout, a: u64, layer: str) -> u64 {
+    if l.apps[a].layers.find_index({ c => c.name == layer }) is .Some(i) { return i }
+    l.apps[a].layers.push(bloodpad.core.LayerChange { name: layer.clone(), remove: [], zones: [], shapes: [] })
+    l.apps[a].layers.len() - 1
+}
+
+pub fn add_zone(text: str, layer: str, z: bloodpad.core.Zone) -> str fails { Refused } {
+    let want = now(text)?
+    let i = layer_at(want, layer)?
+    fresh("zone", z.name, zone_names_of(want.layers[i]))?
+    want.layers[i].zones.push(z.clone())
+    let keys = ["layer", layer.clone(), "zone", z.name.clone()]
+    agreed(insert(text, keys[..2], zone_block(keys, as_change(z), plain_fields(z)))?, want)?
+}
+
+/// Makes the zone look like `z`, which may have another name.
+pub fn change_zone(text: str, at: ZoneAt, z: bloodpad.core.Zone) -> str fails { Refused } {
+    let want = now(text)?
+    let (i, k) = zone_at(want, at)?
+    let old = want.layers[i].zones[k].clone()
+    let (have, plain) = (fields(as_change(old)), plain_fields(z))
+    if z.kind is .Slider && (old.controls is .Some(.Keys)) != (z.controls is .Some(.Keys)) {
+        // What `step` and `fine` are without a line of their own is about to change, so they get one.
+        for f in mut have { if f.key == "step" || f.key == "fine" { f.value = "" } }
+        plain = [f.clone() for f in plain if f.key != "step" && f.key != "fine"]
+    }
+    let after = change_fields(text, ["layer", at.layer.clone(), "zone", at.zone.clone()], have, fields(as_change(z)), plain)?
+    want.layers[i].zones[k] = z.clone()
+    want.layers[i].zones[k].name = at.zone.clone()
+    rename_zone(agreed(after, want)?, at, z.name)?
+}
+
+/// Also where apps change the zone.
+pub fn rename_zone(text: str, at: ZoneAt, to: str) -> str fails { Refused } {
+    let (layer, name) = (at.layer.clone(), at.zone.clone())
+    let l = now(text)?
+    let (i, k) = zone_at(l, at)?
+    if name == to { return text.clone() }
+    fresh("zone", to, zone_names_of(l.layers[i]))?
+    let want = l.clone()
+    want.layers[i].zones[k].name = to.clone()
+    let after = rename(text, ["layer", layer.clone(), "zone", name.clone()], to)?
+    for a in 0..l.apps.len() {
+        let app = l.apps[a]
+        let keys: Vec<str> = ["app", app.name.clone(), "layer", layer.clone()]
+        after = rename(after, with(keys, ["zone", name.clone()]), to)?
+        for c in 0..app.layers.len() {
+            if app.layers[c].name != layer { continue }
+            for z in 0..app.layers[c].zones.len() {
+                if app.layers[c].zones[z].name == name { want.apps[a].layers[c].zones[z].name = to.clone() }
+            }
+            for r in 0..app.layers[c].remove.len() {
+                if app.layers[c].remove[r] != name { continue }
+                want.apps[a].layers[c].remove[r] = to.clone()
+                after = toml.set_value(after, "${dotted(with(keys, ["remove"]))}[$r]", toml.format_toml_string(to)) catch { e => fail no(why(e)) }
+            }
+        }
+    }
+    agreed(after, want)?
+}
+
+/// Where `app` lists the zone among those it switches off.
+priv fn removed_at(app: bloodpad.core.App, layer: str, zone: str) -> Option<u64> {
+    let at = app.layers.find_index({ c => c.name == layer })?
+    app.layers[at].remove.find_index({ n => n == zone })
+}
+
+/// Deletes the zone, and what apps change about it, which would otherwise point at nothing.
+pub fn delete_zone(text: str, at: ZoneAt) -> str fails { Refused } {
+    let (layer, zone) = (at.layer.clone(), at.zone.clone())
+    let l = now(text)?
+    let (i, _) = zone_at(l, at)?
+    let want = l.clone()
+    want.layers[i].zones = [z.clone() for z in l.layers[i].zones if z.name != zone]
+    let after = cut(text, ["layer", layer.clone(), "zone", zone.clone()])?
+    for a in 0..l.apps.len() {
+        let app = l.apps[a]
+        let keys = keys_of(Spot { layer: layer.clone(), app: app.name.clone() })
+        for c in 0..app.layers.len() {
+            let change = app.layers[c]
+            if change.name != layer { continue }
+            want.apps[a].layers[c].zones = [z.clone() for z in change.zones if z.name != zone]
+            want.apps[a].layers[c].remove = [n.clone() for n in change.remove if n != zone]
+            if change.zones.any({ z => z.name == zone }) { after = cut(after, with(keys, ["zone", zone.clone()]))? }
+            let r = change.remove.len()
+            while r > 0 {
+                r -= 1
+                if change.remove[r] == zone { after = drop_path(after, "${dotted(with(keys, ["remove"]))}[$r]")? }
+            }
+        }
+    }
+    agreed(after, want)?
+}
+
+pub fn add_layer(text: str, layer: bloodpad.core.Layer) -> str fails { Refused } {
+    let want = now(text)?
+    fresh("layer", layer.name, layer_names(want))?
+    want.layers.push(layer.clone())
+    let keys: Vec<str> = ["layer", layer.name.clone()]
+    let block: str = "[${dotted(keys)}]\nhold = \"${bloodpad.core.Mods.of(layer.hold.view_of()).text()}\"\n"
+    for z in layer.zones { block.push("\n${zone_block(with(keys, ["zone", z.name.clone()]), as_change(z), plain_fields(z))}") }
+    if layer.shapes.len() > 0 { block.push("\n[${dotted(with(keys, ["shapes"]))}]\n") }
+    for s in layer.shapes { block.push("${dotted([s.shape.clone()])} = ${action_text(s.action)}\n") }
+    agreed(insert(text, ["layer"], block)?, want)?
+}
+
+/// Also where apps change the layer.
+pub fn rename_layer(text: str, name: str, to: str) -> str fails { Refused } {
+    let want = now(text)?
+    let i = layer_at(want, name)?
+    if name == to { return text.clone() }
+    fresh("layer", to, layer_names(want))?
+    want.layers[i].name = to.clone()
+    let after = rename(text, ["layer", name.clone()], to)?
+    for a in 0..want.apps.len() {
+        after = rename(after, ["app", want.apps[a].name.clone(), "layer", name.clone()], to)?
+        for c in 0..want.apps[a].layers.len() {
+            if want.apps[a].layers[c].name == name { want.apps[a].layers[c].name = to.clone() }
+        }
+    }
+    agreed(after, want)?
+}
+
+/// Deletes the layer, and what apps change about it.
+pub fn delete_layer(text: str, name: str) -> str fails { Refused } {
+    let l = now(text)?
+    let _ = layer_at(l, name)?
+    let want = l.clone()
+    want.layers = [x.clone() for x in l.layers if x.name != name]
+    let after = cut(text, ["layer", name.clone()])?
+    for a in 0..l.apps.len() {
+        let app = l.apps[a]
+        want.apps[a].layers = [c.clone() for c in app.layers if c.name != name]
+        if app.layers.any({ c => c.name == name }) { after = cut(after, ["app", app.name.clone(), "layer", name.clone()])? }
+    }
+    agreed(after, want)?
+}
+
+/// Changes the keys that open a layer.
+pub fn set_hold(text: str, layer: str, hold: Vec<bloodpad.core.Modifier>) -> str fails { Refused } {
+    let want = now(text)?
+    let i = layer_at(want, layer)?
+    if hold.is_empty() { fail no("a layer needs at least one key to hold.") }
+    want.layers[i].hold = hold.clone()
+    let keys = toml.format_toml_string(std.text.join([k.name() for k in hold], "+"))
+    agreed(put(text, ["layer", layer.clone(), "hold"], keys)?, want)?
+}
+
+/// `shapes` with the action of `shape` set, or without it.
+priv fn with_shape(shapes: Vec<bloodpad.core.Shape>, shape: str, action: Option<bloodpad.core.Action>) -> Vec<bloodpad.core.Shape> {
+    let out: Vec<bloodpad.core.Shape> = []
+    let is_new = true
+    for s in shapes {
+        if s.shape != shape {
+            out.push(s.clone())
+            continue
+        }
+        is_new = false
+        if action is .Some(a) { out.push(bloodpad.core.Shape { shape: shape.clone(), action: a.clone() }) }
+    }
+    if is_new && action is .Some(a) { out.push(bloodpad.core.Shape { shape: shape.clone(), action: a.clone() }) }
+    out
+}
+
+/// What an edit of a shape has to give, and the shapes that were at `spot`.
+priv fn want_shape(text: str, spot: Spot, shape: str, action: Option<bloodpad.core.Action>) -> (bloodpad.core.Layout, Vec<bloodpad.core.Shape>) fails { Refused } {
+    let want = now(text)?
+    let i = layer_at(want, spot.layer)?
+    if spot.app.is_empty() {
+        let old = want.layers[i].shapes.clone()
+        want.layers[i].shapes = with_shape(old, shape, action)
+        return (want, old)
+    }
+    let a = app_at(want, spot.app)?
+    let c = change_at(mut want, a, spot.layer)
+    let old = want.apps[a].layers[c].shapes.clone()
+    want.apps[a].layers[c].shapes = with_shape(old, shape, action)
+    (want, old)
+}
+
+/// Says what drawing `shape` does.
+pub fn set_shape(text: str, spot: Spot, shape: str, action: bloodpad.core.Action) -> str fails { Refused } {
+    let (want, old) = want_shape(text, spot, shape, .Some(action.clone()))?
+    let keys = with(keys_of(spot), ["shapes"])
+    let after = if old.is_empty() && !is_there(text, keys) {
+        insert(text, keys, "[${dotted(keys)}]\n${dotted([shape.clone()])} = ${action_text(action)}\n")?
+    } else {
+        put(text, with(keys, [shape.clone()]), action_text(action))?
+    }
+    agreed(after, want)?
+}
+
+pub fn delete_shape(text: str, spot: Spot, shape: str) -> str fails { Refused } {
+    let (want, old) = want_shape(text, spot, shape, .None)?
+    if !old.any({ s => s.shape == shape }) { fail no("there is no action for the shape \"${shown(shape)}\".") }
+    agreed(drop_path(text, dotted(with(keys_of(spot), ["shapes", shape.clone()])))?, want)?
+}
+
+pub fn add_app(text: str, name: str, bundle_id: str) -> str fails { Refused } {
+    let want = now(text)?
+    fresh("app", name, app_names(want))?
+    want.apps.push(bloodpad.core.App { name: name.clone(), bundle_id: bundle_id.clone(), layers: [] })
+    agreed(insert(text, ["app"], "[${dotted(["app", name.clone()])}]\nbundle_id = ${toml.format_toml_string(bundle_id)}\n")?, want)?
+}
+
+pub fn rename_app(text: str, name: str, to: str) -> str fails { Refused } {
+    let want = now(text)?
+    let a = app_at(want, name)?
+    if name == to { return text.clone() }
+    fresh("app", to, app_names(want))?
+    want.apps[a].name = to.clone()
+    agreed(rename(text, ["app", name.clone()], to)?, want)?
+}
+
+pub fn delete_app(text: str, name: str) -> str fails { Refused } {
+    let l = now(text)?
+    let _ = app_at(l, name)?
+    let want = l.clone()
+    want.apps = [a.clone() for a in l.apps if a.name != name]
+    agreed(cut(text, ["app", name.clone()])?, want)?
+}
+
+/// Makes `c` all that the app changes in the zone called `c.name`. A change that says nothing is taken out.
+pub fn change_app_zone(text: str, app: str, layer: str, c: bloodpad.core.ZoneChange) -> str fails { Refused } {
+    let want = now(text)?
+    let a = app_at(want, app)?
+    let _ = layer_at(want, layer)?
+    let i = change_at(mut want, a, layer)
+    let keys = with(keys_of(Spot { layer: layer.clone(), app: app.clone() }), ["zone", c.name.clone()])
+    let zones = want.apps[a].layers[i].zones.clone()
+    let old = zones.find_index({ z => z.name == c.name })
+    if says_nothing(c) {
+        if old is .None { return text.clone() }
+        want.apps[a].layers[i].zones = [z.clone() for z in zones if z.name != c.name]
+        return agreed(cut(text, keys)?, want)?
+    }
+    let after = if old is .Some(k) {
+        want.apps[a].layers[i].zones[k] = c.clone()
+        change_fields(text, keys, fields(zones[k]), fields(c), [])?
+    } else {
+        want.apps[a].layers[i].zones.push(c.clone())
+        insert(text, keys[..4], zone_block(keys, c, []))?
+    }
+    agreed(after, want)?
+}
+
+/// Switches a zone of the layer off while the app is in front, or on again.
+pub fn set_app_removed(text: str, app: str, at: ZoneAt, off: bool) -> str fails { Refused } {
+    let want = now(text)?
+    let a = app_at(want, app)?
+    let _ = zone_at(want, at)?
+    let place = removed_at(want.apps[a], at.layer, at.zone)
+    if off == (place is .Some(_)) { return text.clone() }
+    let keys = keys_of(Spot { layer: at.layer.clone(), app: app.clone() })
+    let list = with(keys, ["remove"])
+    let c = change_at(mut want, a, at.layer)
+    let old = want.apps[a].layers[c].remove.clone()
+    if place is .Some(i) {
+        want.apps[a].layers[c].remove = [n.clone() for n in old if n != at.zone]
+        return agreed(drop_path(text, "${dotted(list)}[$i]")?, want)?
+    }
+    want.apps[a].layers[c].remove.push(at.zone.clone())
+    let name = toml.format_toml_string(at.zone)
+    let after = if !old.is_empty() {
+        append(text, list, name)?
+    } else if is_there(text, keys) {
+        put(text, list, "[$name]")?
+    } else {
+        insert(text, keys[..2], "[${dotted(keys)}]\nremove = [$name]\n")?
+    }
+    agreed(after, want)?
+}
+
+/// Adds the macro, or makes the one with its name look like it. Steps that stay the same keep their comments.
+pub fn put_macro(text: str, m: bloodpad.core.Macro) -> str fails { Refused } {
+    let want = now(text)?
+    let keys: Vec<str> = ["macro", m.name.clone()]
+    let .Some(at) = want.macros.find_index({ x => x.name == m.name }) else {
+        fresh("macro", m.name, [])?
+        want.macros.push(m.clone())
+        let block: str = "[${dotted(keys)}]\ntimeout_ms = ${m.timeout_ms}\nsteps = [\n"
+        for s in m.steps { block.push("    ${step_text(s)},\n") }
+        block.push("]\n")
+        return agreed(insert(text, ["macro"], block)?, want)?
+    }
+    let old = want.macros[at].clone()
+    want.macros[at] = m.clone()
+    let after = text.clone()
+    if old.timeout_ms != m.timeout_ms { after = put(after, with(keys, ["timeout_ms"]), "${m.timeout_ms}")? }
+    let list = dotted(with(keys, ["steps"]))
+    for i in 0..m.steps.len() {
+        if i < old.steps.len() && old.steps[i] == m.steps[i] { continue }
+        let step = step_text(m.steps[i])
+        after = if i < old.steps.len() {
+            toml.set_value(after, "$list[$i]", step) catch { e => fail no(why(e)) }
+        } else {
+            append(after, with(keys, ["steps"]), step)?
+        }
+    }
+    let n = old.steps.len()
+    while n > m.steps.len() {
+        n -= 1
+        after = drop_path(after, "$list[$n]")?
+    }
+    agreed(after, want)?
+}
+
+/// `a`, or if it runs the macro `name`, the same for `to`.
+priv fn renamed(a: bloodpad.core.Action, name: str, to: str) -> bloodpad.core.Action { if a is .Macro(m) && m == name { .Macro(to.clone()) } else { a.clone() } }
+
+/// `l` with the macro `name` called `to` everywhere.
+priv fn macro_renamed(l: bloodpad.core.Layout, name: str, to: str) -> bloodpad.core.Layout {
+    let out = l.clone()
+    for i in 0..out.layers.len() {
+        for k in 0..out.layers[i].zones.len() {
+            let z = l.layers[i].zones[k]
+            if z.action is .Some(a) { out.layers[i].zones[k].action = .Some(renamed(a, name, to)) }
+            if z.double is .Some(a) { out.layers[i].zones[k].double = .Some(renamed(a, name, to)) }
+            if z.long is .Some(a) { out.layers[i].zones[k].long = .Some(renamed(a, name, to)) }
+        }
+        for k in 0..out.layers[i].shapes.len() { out.layers[i].shapes[k].action = renamed(l.layers[i].shapes[k].action, name, to) }
+    }
+    for a in 0..out.apps.len() {
+        for i in 0..out.apps[a].layers.len() {
+            let old = l.apps[a].layers[i]
+            for k in 0..old.zones.len() {
+                if old.zones[k].action is .Some(x) { out.apps[a].layers[i].zones[k].action = .Some(renamed(x, name, to)) }
+                if old.zones[k].double is .Some(x) { out.apps[a].layers[i].zones[k].double = .Some(renamed(x, name, to)) }
+                if old.zones[k].long is .Some(x) { out.apps[a].layers[i].zones[k].long = .Some(renamed(x, name, to)) }
+            }
+            for k in 0..old.shapes.len() { out.apps[a].layers[i].shapes[k].action = renamed(old.shapes[k].action, name, to) }
+        }
+    }
+    for i in 0..out.macros.len() {
+        if out.macros[i].name == name { out.macros[i].name = to.clone() }
+    }
+    out
+}
+
+/// Also in every action that runs it.
+pub fn rename_macro(text: str, name: str, to: str) -> str fails { Refused } {
+    let l = now(text)?
+    let names = [m.name.clone() for m in l.macros]
+    known("macro", name, names)?
+    if name == to { return text.clone() }
+    fresh("macro", to, names)?
+    let doc = toml.parse(text) catch { e => fail no("line ${e.line}: ${e.msg}.") }
+    let after = rename(text, ["macro", name.clone()], to)?
+    for path in users_of(l, name) {
+        let (at, _) = segments(doc, path)
+        let keys = [name_of_seg(s) for s in at]
+        keys.push("macro")
+        after = put(after, keys, toml.format_toml_string(to))?
+    }
+    agreed(after, macro_renamed(l, name, to))?
+}
+
+/// The core allows macros only in zones and shapes, so there are no list items on the way. If there were, the edit would be refused.
+priv fn name_of_seg(s: toml.PathSeg) -> str { if s is .Key(k) { k.clone() } else { "" } }
+
+priv fn users_of(l: bloodpad.core.Layout, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    each_action(l) { path, action =>
+        if action is .Macro(m) && m == name { out.push(path.clone()) }
+    }
+    out
+}
+
+pub fn delete_macro(text: str, name: str) -> str fails { Refused } {
+    let l = now(text)?
+    known("macro", name, [m.name.clone() for m in l.macros])?
+    let users = users_of(l, name)
+    if users.len() > 0 { fail no("macro \"${shown(name)}\" is still used in ${shown(users[0])}.") }
+    let want = l.clone()
+    want.macros = [m.clone() for m in l.macros if m.name != name]
+    agreed(cut(text, ["macro", name.clone()])?, want)?
+}

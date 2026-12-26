@@ -1,0 +1,155 @@
+/// `settings.toml`: what belongs to this Mac and its user, and never comes with a shared layout.
+namespace bloodpad.config
+
+/// Which file the layout comes from.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Source { Toml, Blood }
+
+@derive(Eq, std.Show)
+pub struct Settings {
+    pub source: Source = .Toml,
+    /// The Blood compiler for config.blood; "" looks for one.
+    pub blood: str = "",
+    /// Whether layouts may run shell commands and AppleScript.
+    pub scripts: bool = false,
+    pub haptics: bloodpad.core.HapticStrength = .Medium,
+    /// How soon the second tap of a double tap has to follow, and how long a finger has to rest for a long press.
+    pub double_ms: u64 = 300,
+    pub long_ms: u64 = 500,
+    /// The pointer is let go after this many seconds without a finger, and after this many in any case.
+    pub idle_limit_s: u64 = MOST_IDLE_S,
+    pub hold_limit_s: u64 = MOST_HOLD_S,
+    /// These four were measured on one Mac, with one hand. "How hard a firm press is > Set up" adjusts the last two.
+    pub palm_size: f64 = 5.2,
+    pub palm_width: f64 = 21.0,
+    pub firm_on: f64 = 157.0,
+    pub firm_off: f64 = 128.0,
+    /// Popups: anything at all of ours on the screen while a key is held. Without it, the next two count for nothing.
+    pub overlay: bool = true,
+    /// The small card that says what was done.
+    pub cards: bool = true,
+    /// Holding a key without touching the trackpad shows the zones, after this long.
+    pub map: bool = true,
+    pub map_ms: u64 = 1500,
+    /// Experimental: clicks and scrolling don't get through while a layer is open.
+    pub blocks_input: bool = false,
+    /// The icon stays in the Dock when no window is open.
+    pub dock: bool = false,
+}
+
+/// Users can shorten both limits, but never lengthen them or switch them off.
+pub const MOST_IDLE_S: u64 = 10
+pub const MOST_HOLD_S: u64 = 60
+pub const LEAST_DOUBLE_MS: u64 = 150
+pub const MOST_DOUBLE_MS: u64 = 600
+pub const LEAST_LONG_MS: u64 = 300
+pub const MOST_LONG_MS: u64 = 1200
+pub const LEAST_MAP_MS: u64 = 200
+pub const MOST_MAP_MS: u64 = 3000
+
+priv const SOURCES: [str; 2] = ["toml", "blood"]
+priv const HAPTICS: [str; 4] = ["off", "light", "medium", "strong"]
+priv const SETTINGS: [str; 19] = [
+    "version", "layout", "blood", "scripts", "haptics", "double_ms", "long_ms", "idle_limit_s", "hold_limit_s", "palm_size", "palm_width", "firm_on", "firm_off",
+    "overlay", "cards", "map", "map_ms", "blocks_input", "dock",
+]
+
+pub fn Settings.limits(s: Settings) -> bloodpad.core.Lease.Limits {
+    bloodpad.core.Lease.Limits.new(s.idle_limit_s.saturating_mul(1_000_000_000), s.hold_limit_s.saturating_mul(1_000_000_000))
+}
+
+/// `base` with the numbers the user may change.
+pub fn Settings.engine(s: Settings, move base: bloodpad.core.Settings) -> bloodpad.core.Settings {
+    bloodpad.core.Settings {
+        palm_size: s.palm_size, palm_width: s.palm_width, firm: bloodpad.core.FirmLevel { on: s.firm_on, off: s.firm_off },
+        double_ns: s.double_ms.saturating_mul(1_000_000), long_ns: s.long_ms.saturating_mul(1_000_000), ..base
+    }
+}
+
+/// Reads a whole `settings.toml`. What it doesn't say has its default.
+pub fn read_settings(text: str) -> Settings fails { Refused } {
+    let (doc, r) = parse(text, "settings.toml")?
+    let .Table(t) = doc else { fail Refused.one("settings.toml", "these are not settings.") }
+    only(mut r, t, SETTINGS, "settings.toml")
+    let base = Settings {}
+    let _ = in_range(mut r, t, "version", 1, 1)
+    let s = Settings {
+        source: choice<Source>(mut r, t, "layout", SOURCES) ?? base.source,
+        blood: text_of(mut r, t, "blood") ?? "",
+        scripts: flag(mut r, t, "scripts") ?? base.scripts,
+        haptics: choice<bloodpad.core.HapticStrength>(mut r, t, "haptics", HAPTICS) ?? base.haptics,
+        double_ms: in_range(mut r, t, "double_ms", LEAST_DOUBLE_MS, MOST_DOUBLE_MS) ?? base.double_ms,
+        long_ms: in_range(mut r, t, "long_ms", LEAST_LONG_MS, MOST_LONG_MS) ?? base.long_ms,
+        idle_limit_s: in_range(mut r, t, "idle_limit_s", 1, MOST_IDLE_S) ?? base.idle_limit_s,
+        hold_limit_s: in_range(mut r, t, "hold_limit_s", 1, MOST_HOLD_S) ?? base.hold_limit_s,
+        palm_size: positive(mut r, t, "palm_size") ?? base.palm_size,
+        palm_width: positive(mut r, t, "palm_width") ?? base.palm_width,
+        firm_on: positive(mut r, t, "firm_on") ?? base.firm_on,
+        firm_off: positive(mut r, t, "firm_off") ?? base.firm_off,
+        overlay: flag(mut r, t, "overlay") ?? base.overlay,
+        cards: flag(mut r, t, "cards") ?? base.cards,
+        map: flag(mut r, t, "map") ?? base.map,
+        map_ms: in_range(mut r, t, "map_ms", LEAST_MAP_MS, MOST_MAP_MS) ?? base.map_ms,
+        blocks_input: flag(mut r, t, "blocks_input") ?? base.blocks_input,
+        dock: flag(mut r, t, "dock") ?? base.dock,
+    }
+    if !(s.firm_off <= s.firm_on) { say_at(mut r, "firm_off", .Value, "firm_off can't be more than firm_on, or no press would ever stop being firm.") }
+    finish(r, text, "settings.toml")?
+    s
+}
+
+priv fn in_range(mut r: Reader, t: Vec<toml.Entry>, key: str, low: u64, high: u64) -> Option<u64> {
+    let n = whole(mut r, t, key)?
+    if n < low || n > high {
+        let range = if low == high { "$low" } else { "from $low to $high" }
+        say_at(mut r, key, .Value, "$key must be $range, but this is $n.")
+    }
+    .Some(n)
+}
+
+/// The numbers of the trackpad. None of them needs to be larger than this.
+priv const MOST_NUMBER: f64 = 10_000.0
+
+priv fn positive(mut r: Reader, t: Vec<toml.Entry>, key: str) -> Option<f64> {
+    let n = number(mut r, t, key)?
+    if !(n > 0.0 && n <= MOST_NUMBER) { say_at(mut r, key, .Value, "$key must be more than 0 and at most $MOST_NUMBER, but this is $n.") }
+    .Some(n)
+}
+
+/// The settings that a file has to spell out to mean `s`.
+priv fn setting_fields(s: Settings) -> Vec<Field> {
+    [
+        Field { key: "layout", value: toml.format_toml_string(pad.name_of(s.source)) },
+        Field { key: "blood", value: toml.format_toml_string(s.blood) },
+        Field { key: "scripts", value: "${s.scripts}" },
+        Field { key: "haptics", value: toml.format_toml_string(pad.name_of(s.haptics)) },
+        Field { key: "double_ms", value: "${s.double_ms}" },
+        Field { key: "long_ms", value: "${s.long_ms}" },
+        Field { key: "idle_limit_s", value: "${s.idle_limit_s}" },
+        Field { key: "hold_limit_s", value: "${s.hold_limit_s}" },
+        Field { key: "palm_size", value: number_text(s.palm_size) },
+        Field { key: "palm_width", value: number_text(s.palm_width) },
+        Field { key: "firm_on", value: number_text(s.firm_on) },
+        Field { key: "firm_off", value: number_text(s.firm_off) },
+        Field { key: "overlay", value: "${s.overlay}" },
+        Field { key: "cards", value: "${s.cards}" },
+        Field { key: "map", value: "${s.map}" },
+        Field { key: "map_ms", value: "${s.map_ms}" },
+        Field { key: "blocks_input", value: "${s.blocks_input}" },
+        Field { key: "dock", value: "${s.dock}" },
+    ]
+}
+
+/// `text` with what is different in `to` changed, and nothing else.
+pub fn change_settings(text: str, to: Settings) -> str fails { Refused } {
+    let after = change_fields(text, [], setting_fields(read_settings(text)?), setting_fields(to), [])?
+    let got = read_settings(after)?
+    // Compared as they are written, because numbers get rounded.
+    let have = setting_fields(got)
+    let want = setting_fields(to)
+    for i in 0..std.num.min(have.len(), want.len()) {
+        if have[i].value != want[i].value { fail Refused.one("settings.toml", "\"${want[i].key}\" can't be changed here because of the way the file is written. Edit the file instead.") }
+    }
+    after
+}

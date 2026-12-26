@@ -1,0 +1,278 @@
+namespace bloodpad.config
+
+/// Whether `long` is `short` with one piece put in, and nothing else touched.
+priv fn grew(short: str, long: str) -> bool {
+    let a: [u8] = short
+    let b: [u8] = long
+    if a.len() >= b.len() { return false }
+    let at: u64 = 0
+    while at < a.len() && a[at] == b[at] { at += 1 }
+    std.bytes.eq(a[at..], b[b.len() - (a.len() - at)..])
+}
+
+/// How many lines differ, for texts with as many lines as each other.
+priv fn changed_lines(a: str, b: str) -> u64 {
+    let x = a.split("\n")
+    let y = b.split("\n")
+    if x.len() != y.len() { return 9999 }
+    let n: u64 = 0
+    for i in 0..x.len() {
+        if x[i] != y[i] { n += 1 }
+    }
+    n
+}
+
+priv fn layout_of(text: str) -> bloodpad.core.Layout fails { Refused } { read_layout(text, LAYOUT_TOML)?.layout }
+
+priv fn at(zone: str) -> ZoneAt { ZoneAt { layer: "media", zone: zone.clone() } }
+
+priv fn spot() -> Spot { Spot { layer: "media" } }
+
+priv fn some_zone(name: str) -> bloodpad.core.Zone {
+    bloodpad.core.Zone { name: name.clone(), kind: .Button, rect: bloodpad.core.Rect { x: 0.1, y: 0.0, w: 0.1, h: 0.18 }, action: .Some(.OpenApp("Notes")) }
+}
+
+test "changing a value and the hold key touches one line each" {
+    let before = default_layout_text()
+    let step = set(before, ["layer", "media", "zone", "volume", "sensitivity"], "1.5")?
+    assert changed_lines(before, step) == 1 && step.contains("sensitivity = 1.5           # 2.0 needs half the finger movement\n")
+    let held = set_hold(before, "media", [.Fn, .LeftOption])?
+    assert changed_lines(before, held) == 1 && layout_of(held)?.layers[0].hold.len() == 2
+    assert (try set_hold(before, "media", [])) is .Err(_)
+}
+
+test "adding a zone or a layer only puts a block in" {
+    let before = default_layout_text()
+    let zone = some_zone("my notes")
+    let more = add_zone(before, "media", zone)?
+    assert grew(before, more) && more.contains("[layer.media.zone.\"my notes\"]\nkind = \"button\"\n")
+    assert layout_of(more)?.layers[0].zones.contains(zone)
+    let layer = bloodpad.core.Layer { name: "work", hold: [.Fn], zones: [zone.clone()], shapes: [bloodpad.core.Shape { shape: "my-shape", action: .Keys("cmd+c") }] }
+    let two = add_layer(before, layer)?
+    let l = layout_of(two)?
+    assert grew(before, two) && l.layers.len() == 2 && l.layers[1] == layer
+    // The new layer stands with the other layer, before the apps.
+    assert two.find("[layer.work]")? < two.find("# Apps:")?
+    assert delete_layer(two, "work")? == before
+    assert (try add_zone(before, "media", some_zone("volume"))) is .Err(_) && (try add_zone(before, "nope", zone)) is .Err(_)
+}
+
+test "adding and then deleting a zone gives the same bytes back, also with Windows line ends" {
+    let unix = default_layout_text()
+    for before in [unix.clone(), unix.replace("\n", "\r\n")] {
+        let more = add_zone(before, "media", some_zone("extra"))?
+        assert grew(before, more) && delete_zone(more, at("extra"))? == before
+    }
+}
+
+test "deleting a zone keeps every comment that isn't its own" {
+    let before = default_layout_text()
+    let gone = delete_zone(before, at("volume"))?
+    assert grew(gone, before) && !gone.contains("# Right edge.") && gone.contains("# Top row: three buttons.")
+    // An app that changed the zone is cleaned up too.
+    let less = delete_zone(delete_zone(before, at("next"))?, at("play_pause"))?
+    assert less.contains("remove = []") && !less.contains("cmd+shift+t\" }\n\n\n# ---") && less.contains("# Macros: several actions")
+    assert layout_of(less)?.layers[0].zones.len() == 4
+}
+
+test "changing a zone changes only the settings that differ" {
+    let before = default_layout_text()
+    let zone = layout_of(before)?.layers[0].zones[1].clone()
+    assert zone.name == "volume" && change_zone(before, at("volume"), zone)? == before
+    zone.step = 0.05
+    let after = change_zone(before, at("volume"), zone)?
+    assert changed_lines(before, after) == 1
+    zone.name = "loudness"
+    let named = change_zone(after, at("volume"), zone)?
+    assert layout_of(named)?.layers[0].zones[1] == zone && changed_lines(before, named) == 2
+}
+
+test "renaming follows the name everywhere, and back gives the same bytes" {
+    let before = default_layout_text()
+    let zone = rename_zone(before, at("next"), "skip it")?
+    assert zone.contains("remove = [\"skip it\"]") && rename_zone(zone, at("skip it"), "next")? == before
+    let pause = rename_zone(before, at("play_pause"), "pause")?
+    assert layout_of(pause)?.apps[0].layers[0].zones[0].name == "pause" && rename_zone(pause, at("pause"), "play_pause")? == before
+    let layer = rename_layer(before, "media", "m")?
+    assert layout_of(layer)?.apps[0].layers[0].name == "m" && rename_layer(layer, "m", "media")? == before
+    let made = rename_macro(before, "new_note", "note")?
+    assert layout_of(made)?.layers[0].shapes[1].action == bloodpad.core.Action.Macro("note") && rename_macro(made, "note", "new_note")? == before
+    let app = rename_app(before, "safari", "web")?
+    assert layout_of(app)?.apps[0].name == "web" && rename_app(app, "web", "safari")? == before
+    assert (try rename_zone(before, at("next"), "volume")) is .Err(_) && (try rename_zone(before, at("nope"), "x")) is .Err(_)
+}
+
+test "shapes can be set, added and deleted" {
+    let before = default_layout_text()
+    let other = set_shape(before, spot(), "circle", .OpenApp("Mail"))?
+    assert changed_lines(before, other) == 1
+    let more = set_shape(before, spot(), "my-shape", .Keys("cmd+c"))?
+    assert layout_of(more)?.layers[0].shapes.len() == 5 && delete_shape(more, spot(), "my-shape")? == before
+    let app = Spot { layer: "media", app: "safari" }
+    let in_app = set_shape(before, app, "zigzag", .Keys("cmd+w"))?
+    assert grew(before, in_app) && layout_of(in_app)?.apps[0].layers[0].shapes.len() == 1
+    // A name is a name, whatever is in it.
+    assert (try set_shape(before, app, "a = 1\n[macro.x]\nb", .Keys("cmd+w"))) is .Err(_)
+    assert (try delete_shape(before, spot(), "zigzag")) is .Err(_)
+}
+
+test "what an app changes can be edited" {
+    let before = default_layout_text()
+    let on = set_app_removed(before, "safari", at("next"), false)?
+    assert layout_of(on)?.apps[0].layers[0].remove.is_empty() && set_app_removed(on, "safari", at("next"), true)? == before
+    let two = set_app_removed(before, "safari", at("previous"), true)?
+    assert layout_of(two)?.apps[0].layers[0].remove == ["next", "previous"] && changed_lines(before, two) == 1
+    let mail = add_app(before, "mail", "com.apple.mail")?
+    assert grew(before, mail) && delete_app(mail, "mail")? == before
+    let c = bloodpad.core.ZoneChange { name: "volume", step: .Some(0.1) }
+    let step = change_app_zone(mail, "mail", "media", c)?
+    assert layout_of(step)?.apps[1].layers[0].zones == [c.clone()]
+    assert layout_of(change_app_zone(step, "mail", "media", bloodpad.core.ZoneChange { name: "volume" })?)?.apps[1].layers.all({ l => l.zones.is_empty() })
+}
+
+test "macros keep the comments of steps that stay" {
+    let before = default_layout_text()
+    let m = layout_of(before)?.macros[0].clone()
+    assert put_macro(before, m)? == before
+    m.steps[1] = .Wait(500)
+    let after = put_macro(before, m)?
+    assert changed_lines(before, after) == 1 && after.contains("# only if Notes really is in front")
+    m.steps.push(.Run(.Text("say \"hi\"\n")))
+    let longer = put_macro(after, m)?
+    assert layout_of(longer)?.macros[0] == m
+    m.steps.truncate(1)
+    assert layout_of(put_macro(longer, m)?)?.macros[0] == m
+    let new = bloodpad.core.Macro { name: "other", timeout_ms: 1000, steps: [.Run(.Keys("cmd+c"))] }
+    let more = put_macro(before, new)?
+    assert grew(before, more) && delete_macro(more, "other")? == before
+    assert (try delete_macro(before, "new_note")) is .Err(e) && e.problems[0].reason.contains("still used")
+}
+
+test "an edit that would break the layout is refused" {
+    let before = default_layout_text()
+    let out = try set(before, ["layer", "media", "zone", "volume", "rect"], "[0.95, 0.0, 0.1, 1.0]")
+    assert out is .Err(e) && e.problems[0].line == line_of(before, "rect = [0.9,") && e.problems[0].reason.contains("right side")
+    assert (try set(before, ["scripts"], "true")) is .Err(_) && (try set("version = ", ["version"], "1")) is .Err(_)
+}
+
+test "blocks written in other ways are deleted whole, or not at all" {
+    let zone = "kind = \"draw\"\nrect = [0.0, 0.0, 1.0, 1.0]\n"
+    let other = "[layer.b]\nhold = \"left_cmd\"\n"
+    for text in [
+        "version = 1\n[layer]\nm.hold = \"fn\"\n[layer.m.zone.a]\n$zone$other",
+        "version = 1\nlayer.m.hold = \"fn\"\n[layer.m.zone.a]\n$zone$other",
+        "version = 1\n[layer]\nm = { hold = \"fn\" }\n$other",
+        "version = 1\n[layer.m]\nhold = \"fn\"\nzone.a = { kind = \"draw\", rect = [0.0, 0.0, 1.0, 1.0] }\n$other",
+    ] {
+        assert layout_of(text)?.layers.len() == 2
+        match try delete_layer(text, "m") {
+            .Ok(after) => assert layout_of(after)?.layers.len() == 1 && layout_of(after)?.layers[0].name == "b",
+            .Err(e) => assert e.problems[0].reason.contains("dit the file instead"),
+        }
+    }
+    let apps = "version = 1\n$other[app]\ns.bundle_id = \"x\"\n[app.s.layer.b.zone.n]\n$zone"
+    assert layout_of(apps)?.apps.len() == 1
+    match try delete_app(apps, "s") {
+        .Ok(after) => assert layout_of(after)?.apps.is_empty(),
+        .Err(e) => assert e.problems[0].reason.contains("dit the file instead"),
+    }
+}
+
+test "a result that isn't what was meant is refused" {
+    let text = default_layout_text()
+    let want = layout_of(text)?
+    assert agreed(text.clone(), want)? == text
+    want.layers[0].zones[0].fingers = 2
+    assert (try agreed(text.clone(), want)) is .Err(_)
+    assert (try set(text, ["layer", "media", "zone", "volume", "step"], "0.05\nfine = false")) is .Err(_)
+}
+
+test "numbers with many digits are rounded, and never over the edge" {
+    let zone = some_zone("third")
+    zone.rect = bloodpad.core.Rect { x: 0.33335, y: 1.0 / 3.0, w: 0.66665, h: 2.0 / 3.0 }
+    let after = add_zone(default_layout_text(), "media", zone)?
+    let r = layout_of(after)?.layers[0].zones[6].rect
+    assert r.x + r.w <= 1.000001 && r.y + r.h <= 1.000001 && (r.x - 0.33335).abs() < 0.0001
+}
+
+test "the new fields can be edited, and back gives the same bytes" {
+    let before = default_layout_text()
+    let zone = layout_of(before)?.layers[0].zones[4].clone()
+    assert zone.name == "next"
+    zone.double = .Some(.Macro("new_note"))
+    zone.long = .Some(.Text("hi"))
+    let rich = change_zone(before, at("next"), zone)?
+    assert rich.contains("double = { macro = \"new_note\" }") && layout_of(rich)?.layers[0].zones[4] == zone
+    // A new name of the macro gets there too, and a macro in use stays.
+    let named = rename_macro(rich, "new_note", "note")?
+    assert layout_of(named)?.layers[0].zones[4].double == .Some(.Macro("note")) && rename_macro(named, "note", "new_note")? == rich
+    let alone = before.replace("check = { macro = \"new_note\" }", "")
+    let only = change_zone(alone, at("next"), zone)?
+    assert (try delete_macro(only, "new_note")) is .Err(e) && e.problems[0].reason.contains("still used")
+    zone.double = .None
+    zone.long = .None
+    assert change_zone(rich, at("next"), zone)? == before
+    // For one app.
+    let c = bloodpad.core.ZoneChange { name: "previous", long: .Some(.Macro("new_note")), double: .Some(.Keys("cmd+t")) }
+    let in_app = change_app_zone(before, "safari", "media", c)?
+    assert layout_of(in_app)?.apps[0].layers[0].zones.contains(c)
+    assert layout_of(rename_macro(in_app, "new_note", "note")?)?.apps[0].layers[0].zones.any({ z => z.long == .Some(.Macro("note")) })
+    let keys = bloodpad.core.ZoneChange { name: "volume", controls: .Some(.Keys), up: .Some("cmd+\""), down: .Some("left") }
+    assert layout_of(change_app_zone(before, "safari", "media", keys)?)?.apps[0].layers[0].zones.contains(keys)
+}
+
+test "a slider can begin and stop pressing keys, whatever its step was" {
+    // One has "step" and "fine" in the file, one only "step", and one nothing.
+    let bare = default_layout_text().replace("step = 0.02                 # how much one tick changes: 0.02 is 2 %\n", "")
+    for text in [default_layout_text(), bare] {
+        for name in ["volume", "brightness"] {
+            for (step, fine) in [(0.02f64, true), (0.05, false), (0.05, true), (0.1, false)] {
+                let i: u64 = if name == "volume" { 1 } else { 0 }
+                let old = layout_of(text)?.layers[0].zones[i].clone()
+                let new = bloodpad.core.Zone { controls: .Some(.Keys), up: .Some("right"), down: .Some("left"), step, fine, ..old.clone() }
+                let after = change_zone(text, at(name), new)?
+                assert layout_of(after)?.layers[0].zones[i] == new
+                assert layout_of(change_zone(after, at(name), old)?)?.layers[0].zones[i] == old
+            }
+        }
+    }
+    let zone = bloodpad.core.Zone { name: "seek", controls: .Some(.Keys), up: .Some("up"), down: .Some("down"), step: 0.05, fine: false, ..some_zone("seek") }
+    zone.kind = .Slider
+    zone.action = .None
+    zone.rect = bloodpad.core.Rect { x: 0.1, y: 0.2, w: 0.1, h: 0.8 }
+    let more = add_zone(default_layout_text(), "media", zone)?
+    // As a button or a drawing it has none of these, and nothing stays behind in the file.
+    let video = read_layout(add_layer(default_layout_text(), ready_pads()[3].clone())?, LAYOUT_TOML)?.layout.clone()
+    let undo = video.layers[1].zones[0].clone()
+    assert undo.name == "undo_redo" && undo.controls is .Some(.Keys)
+    for (text, place, i, k) in [
+        (add_layer(default_layout_text(), video.layers[1].clone())?, ZoneAt { layer: "video_editing", zone: "undo_redo" }, 1u64, 0u64),
+        (change_zone(default_layout_text(), at("volume"), bloodpad.core.Zone { controls: .Some(.Keys), up: .Some("up"), down: .Some("down"), step: 0.1, fine: true, ..layout_of(default_layout_text())?.layers[0].zones[1].clone() })?, at("volume"), 0, 1),
+    ] {
+        let from = layout_of(text)?.layers[i].zones[k].clone()
+        for kind in [bloodpad.core.Kind.Button, .Draw] {
+            let new = bloodpad.core.Zone { name: from.name.clone(), kind, rect: from.rect, action: if kind is .Button { .Some(.Media(.Mute)) } else { .None } }
+            let after = change_zone(text, place, new)?
+            assert layout_of(after)?.layers[i].zones[k] == new
+            assert layout_of(change_zone(after, place, from)?)?.layers[i].zones[k] == from
+        }
+    }
+    // The usual step needs no line.
+    assert layout_of(more)?.layers[0].zones.contains(zone) && !more.contains("step = 0.05") && delete_zone(more, at("seek"))? == default_layout_text()
+}
+
+test "a window place of one's own is written as it is, and back gives the same bytes" {
+    let before = default_layout_text()
+    let old = layout_of(before)?.layers[0].zones[4].clone()
+    for (x, width) in [(0.0f64, 60.0f64), (33.333333333333336, 66.66666666666667), (12.5, 0.1 + 1.2)] {
+        let own = bloodpad.core.Action.WindowAt { x, y: 0.0, width, height: 100.0 }
+        let zone = bloodpad.core.Zone { action: .Some(own.clone()), long: .Some(own.clone()), ..old.clone() }
+        let after = change_zone(before, at("next"), zone)?
+        assert layout_of(after)?.layers[0].zones[4] == zone && change_zone(after, at("next"), old)? == before
+        let drawn = set_shape(before, Spot { layer: "media" }, "zigzag", own)?
+        assert layout_of(drawn)?.layers[0].shapes.any({ s => s.action == own })
+    }
+    assert action_text(.WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 }) == "{ window = { x = 0, y = 0, width = 60, height = 100 } }"
+    let bad = bloodpad.core.Zone { action: .Some(.WindowAt { x: 50.0, y: 0.0, width: 60.0, height: 100.0 }), ..old.clone() }
+    assert (try change_zone(before, at("next"), bad)) is .Err(e) && e.problems[0].reason.contains("more than 100")
+}

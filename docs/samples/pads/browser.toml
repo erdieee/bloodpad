@@ -1,0 +1,54 @@
+# Ready-made pad: tabs, back and forward, scrolling. Made for Safari, Chrome and Firefox, which share these shortcuts.
+# Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.browser]
+hold = "right_option"
+
+# Slide right for the next tab, left for the one before. Firefox can also go to the tab that was used last: a switch for Ctrl+Tab in its settings.
+[layer.browser.zone.tabs]
+kind = "slider"
+rect = [0.0, 0.0, 1.0, 0.2]
+controls = "keys"
+up = "ctrl+tab"
+down = "ctrl+shift+tab"
+step = 0.1
+
+# The arrows and not cmd+[ and cmd+], because many keyboards have no key of their own for [ and ]. While one types in a text field, these
+# two move the cursor there instead.
+[layer.browser.zone.back]
+kind = "button"
+rect = [0.0, 0.2, 0.29, 0.4]
+action = { keys = "cmd+left" }
+
+[layer.browser.zone.reload]
+kind = "button"
+rect = [0.29, 0.2, 0.3, 0.4]
+action = { keys = "cmd+r" }
+
+[layer.browser.zone.forward]
+kind = "button"
+rect = [0.59, 0.2, 0.29, 0.4]
+action = { keys = "cmd+right" }
+
+[layer.browser.zone.new_tab]
+kind = "button"
+rect = [0.0, 0.6, 0.29, 0.4]
+action = { keys = "cmd+t" }
+
+# The tab that was closed last.
+[layer.browser.zone.reopen_tab]
+kind = "button"
+rect = [0.29, 0.6, 0.3, 0.4]
+action = { keys = "cmd+shift+t" }
+
+[layer.browser.zone.close_tab]
+kind = "button"
+rect = [0.59, 0.6, 0.29, 0.4]
+action = { keys = "cmd+w" }
+
+[layer.browser.zone.scroll]
+kind = "slider"
+rect = [0.88, 0.2, 0.12, 0.8]
+controls = "scroll"

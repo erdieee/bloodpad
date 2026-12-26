@@ -1,0 +1,52 @@
+# Ready-made pad: moves the window in front. The trackpad is the screen: tap where the window should go.
+# Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.windows]
+hold = "right_option"
+
+[layer.windows.zone.top_left]
+kind = "button"
+rect = [0.0, 0.0, 0.33, 0.33]
+action = { window = "top_left" }
+
+[layer.windows.zone.top]
+kind = "button"
+rect = [0.33, 0.0, 0.34, 0.33]
+action = { window = "top_half" }
+
+[layer.windows.zone.top_right]
+kind = "button"
+rect = [0.67, 0.0, 0.33, 0.33]
+action = { window = "top_right" }
+
+[layer.windows.zone.left]
+kind = "button"
+rect = [0.0, 0.33, 0.33, 0.34]
+action = { window = "left_half" }
+
+[layer.windows.zone.full_size]
+kind = "button"
+rect = [0.33, 0.33, 0.34, 0.34]
+action = { window = "maximise" }
+
+[layer.windows.zone.right]
+kind = "button"
+rect = [0.67, 0.33, 0.33, 0.34]
+action = { window = "right_half" }
+
+[layer.windows.zone.bottom_left]
+kind = "button"
+rect = [0.0, 0.67, 0.33, 0.33]
+action = { window = "bottom_left" }
+
+[layer.windows.zone.bottom]
+kind = "button"
+rect = [0.33, 0.67, 0.34, 0.33]
+action = { window = "bottom_half" }
+
+[layer.windows.zone.bottom_right]
+kind = "button"
+rect = [0.67, 0.67, 0.33, 0.33]
+action = { window = "bottom_right" }

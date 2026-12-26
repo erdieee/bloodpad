@@ -1,0 +1,199 @@
+/// The folder with the user's files: `~/.config/bloodpad`, unless a test says otherwise.
+namespace bloodpad.config
+
+pub const LAYOUT_TOML: str = "layout.toml"
+pub const SETTINGS_TOML: str = "settings.toml"
+pub const SHAPES_TOML: str = "shapes.toml"
+pub const CONFIG_BLOOD: str = "config.blood"
+
+/// Temporary files of saves that never finished are only removed once they are this old, as another save may be going on.
+priv const TEMP_AGE_NS: i64 = 60_000_000_000
+
+pub fn default_folder() -> Option<str> needs { std.sys.Env } { under_home(".config/bloodpad") }
+
+/// Where config.blood is built.
+pub fn default_cache() -> Option<str> needs { std.sys.Env } { under_home("Library/Caches/bloodpad") }
+
+priv fn under_home(path: str) -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME")?
+    if home.starts_with("/") { .Some(std.path.join(home, path)) } else { .None }
+}
+
+@derive(Eq)
+pub struct Folder { pub path: str }
+
+/// Makes the folder and the files that are missing. A file that is there stays as it is, whatever is in it.
+pub fn Folder.open(path: str) -> Folder needs { std.sys.Clock, std.sys.Fs } fails { Refused } {
+    let folder = Folder { path: path.clone() }
+    try {
+        std.sys.Fs.make_dir_all(folder.path)?
+        sweep_temps(folder)
+        add_file(folder, LAYOUT_TOML, default_layout_text())?
+        add_file(folder, SETTINGS_TOML, default_settings_text())?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail Refused.one(LAYOUT_TOML, "the folder of Bloodpad's files can't be made: $at: ${kind.message()}."),
+    }
+    folder
+}
+
+/// Puts the example config.blood there, for users who switch to it. One that is there stays.
+pub fn Folder.add_config_blood(folder: Folder) needs { std.sys.Fs } fails { Refused } {
+    add_file(folder, CONFIG_BLOOD, default_blood_text()) catch { std.sys.IoError { kind, .. } => fail Refused.one(CONFIG_BLOOD, "this can't be written: ${kind.message()}.") }
+}
+
+/// A link that points nowhere counts as there: it isn't ours to replace.
+priv fn add_file(folder: Folder, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder.path, name)
+    if !std.sys.Fs.exists(path)? { std.sys.write_text(path, text)? }
+}
+
+/// A crash or power cut during a save leaves the old file whole, and a temporary one next to it.
+priv fn sweep_temps(folder: Folder) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.wall().ns
+    for name in [LAYOUT_TOML, SETTINGS_TOML, SHAPES_TOML, CONFIG_BLOOD] {
+        // The file may be a link, and then its temporary files are next to where it points.
+        let real = std.sys.Fs.resolve(std.path.join(folder.path, name)) catch { std.sys.IoError { .. } => continue }
+        let dir = std.path.parent(real) catch { std.NotFound { .. } => continue }
+        let leaf = leaf_of(real)
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if !(e.kind is .File) || !e.name.starts_with(".$leaf.blood-tmp-") { continue }
+            let path = std.path.join(dir, e.name)
+            let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+            if now.saturating_sub(s.modified.ns) > TEMP_AGE_NS { let _ = removed(path) }
+        }
+    }
+}
+
+priv fn leaf_of(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Reads one of the files, without the invisible mark (BOM) some Windows editors put first. What can't be a settings file is refused before it's read.
+pub fn Folder.read(folder: Folder, name: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let path = std.path.join(folder.path, name)
+    let bytes = std.bytes.Bytes.new()
+    try {
+        // Opening or reading a pipe or a device could wait for ever.
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let s = std.sys.Fs.stat_fd(fd)?
+        if !(s.kind is .File) { fail Refused.one(name, "this is not a file.") }
+        if s.len > MOST_BYTES { fail too_big(name) }
+        while bytes.len() <= MOST_BYTES && std.sys.Fs.read_some(fd, mut bytes)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused.one(name, if kind is .NotFound { "this file is missing." } else { "this can't be read: ${kind.message()}." }),
+        Refused { problems } => fail Refused { problems },
+    }
+    if bytes.len() > MOST_BYTES { fail too_big(name) }
+    if std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), 0) < bytes.len() { fail Refused.one(name, "this is not a text file.") }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Refused.one(name, "this is not a text file, or not saved as UTF-8.") }
+    if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text }
+}
+
+priv fn too_big(name: str) -> Refused { Refused.one(name, "this file is bigger than ${MOST_BYTES / 1024} kB, so Bloodpad doesn't read it.") }
+
+/// Saves `after` over a file, but only while it still holds `before`, so that an edit made in another program meanwhile isn't lost. That is checked
+/// right before the write; a change in the moment between the two can't be seen. The new text goes to a temporary file first, which then takes
+/// the place of the old one.
+pub fn Folder.save(folder: Folder, name: str, before: str, after: str) needs { std.sys.Fs } fails { Refused } {
+    if after.len() > MOST_BYTES { fail too_big(name) }
+    if folder.read(name)? != before { fail Refused.one(name, "another program changed this file. Load it again first.") }
+    write_through(folder, name, after)?
+}
+
+priv fn write_through(folder: Folder, name: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    try {
+        // Renaming over a link would replace the link, so write where it points.
+        let real = std.sys.Fs.resolve(std.path.join(folder.path, name))?
+        if std.sys.Fs.exists(real)? {
+            check_writable(folder, name)?
+            replace_text(real, text)?
+        } else {
+            std.sys.write_text(real, text)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused.one(name, "this can't be saved: ${kind.message()}."),
+        Refused { problems } => fail Refused { problems },
+    }
+}
+
+/// Renaming works over a read-only file, too, but whoever made it read-only didn't want that. A copy of a file that is locked in the Finder would
+/// be locked as well, and stay for ever.
+priv fn check_writable(folder: Folder, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = std.path.join(folder.path, name)
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if !(s.kind is .File) { fail Refused.one(name, "this is not a file.") }
+    let opened = try std.sys.Fs.open(path, .ReadWrite)
+    let can_open = opened is .Ok(_)
+    if move opened is .Ok(fd) { std.sys.Fs.close(move fd)? }
+    if !can_open || s.mode & 0o200 == 0 { fail Refused.one(name, "this file is read-only or locked, so Bloodpad doesn't change it.") }
+}
+
+/// Puts `text` in place of the file `real`. The temporary file starts as a copy of the old one, which on a Mac's own disk brings its Finder tags
+/// and other attributes along.
+priv fn replace_text(real: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let leaf = leaf_of(real)
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = std.path.join(std.path.parent(real) ?? "/", ".$leaf.blood-tmp-$pid-$nonce")
+    let _ = std.sys.Fs.copy_file_with(real, temp, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    try {
+        overwrite(temp, text)?
+        std.sys.Fs.rename(temp, real)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = removed(temp)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    // The new file is there. This only makes the new name survive a power cut.
+    let _ = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(real) ?? "/"))).is_ok()
+}
+
+priv fn overwrite(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Puts the default back in place of `layout.toml` or `settings.toml`, and gives back the name of the copy made of the old one, or "" when there was none.
+pub fn Folder.reset(folder: Folder, name: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let text = if name == LAYOUT_TOML {
+        default_layout_text()
+    } else if name == SETTINGS_TOML {
+        default_settings_text()
+    } else {
+        fail Refused.one(name, "this file has no default.")
+    }
+    let backup = keep_copy(folder, name)?
+    write_through(folder, name, text)?
+    backup
+}
+
+/// Copies the file next to it, any bytes, also when it can't be read as text. Gives back the name of the copy, or "" when there is no file.
+priv fn keep_copy(folder: Folder, name: str) -> str needs { std.sys.Fs } fails { Refused } {
+    try {
+        let real = std.sys.Fs.resolve(std.path.join(folder.path, name))?
+        if !std.sys.Fs.exists(real)? { return "" }
+        check_writable(folder, name)?
+        let backup = free_name(folder, name)?
+        let _ = std.sys.Fs.copy_file_with(real, std.path.join(folder.path, backup), std.sys.CopyOptions { overwrite: .FailIfExists })?
+        backup
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused.one(name, "the old file can't be copied, so it stays: ${kind.message()}."),
+        Refused { problems } => fail Refused { problems },
+    }
+}
+
+/// `layout.backup-1.toml`, with the first number that is free.
+priv fn free_name(folder: Folder, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = name.replace(".toml", "")
+    let n: u64 = 1
+    while std.sys.Fs.exists(std.path.join(folder.path, "$stem.backup-$n.toml"))? { n += 1 }
+    "$stem.backup-$n.toml"
+}
+
+/// Nothing depends on an old file being gone.
+priv fn removed(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)).is_ok() }

@@ -1,0 +1,50 @@
+/// Written by Bloodpad: runs the user's config.blood and answers Bloodpad's calls.
+namespace helper
+
+/// How long config.blood may go on after Bloodpad closed the pipe, or died.
+priv const GRACE_NS: u64 = 500_000_000
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let calls = std.sync.Channel.new<str>(8)
+    let done = std.sync.WaitFlag.new()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            // config.blood may loop for ever, so another task watches the pipe. It starts first.
+            let reader = fork { read_calls(calls, done) }
+            answer_calls(calls)
+            done.notify_all()
+            std.tasks.Task.join_ok(move reader)
+        }
+    }
+    std.sync.Channel.release(move calls)
+    0
+}
+
+/// Hands each line on, until Bloodpad closes the pipe. A failed `assert` ends the whole program, whatever the other task does.
+priv fn read_calls(calls: std.sync.Channel<str>, done: std.sync.WaitFlag) needs { std.sys.Stdio } {
+    let inbox = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut inbox) ?? 0) > 0 {
+        loop {
+            let end = std.bytes.find_byte(inbox.view_of(), 0, inbox.len(), '\n')
+            if end >= inbox.len() { break }
+            let _ = calls.try_send(std.text.from_utf8_lossy(inbox.view_range(0, end)))
+            inbox.consume(end + 1)
+        }
+    }
+    std.sync.Channel.close(calls)
+    assert done.wait_timeout(GRACE_NS)
+}
+
+priv fn answer_calls(calls: std.sync.Channel<str>) needs { std.sys.Stdio } {
+    let ok = say(std.json.encode(config.hello(config.layout)))
+    while ok {
+        let line = calls.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let back = match try std.json.decode<pad.Call>(line) {
+            .Ok(call) => config.answer(config.layout, call),
+            .Err(e) => pad.Answer { id: 0, actions: [], error: "not a call: ${e.format()}" },
+        }
+        ok = say(std.json.encode(back))
+    }
+}
+
+priv fn say(line: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("$line\n")).is_ok() }
