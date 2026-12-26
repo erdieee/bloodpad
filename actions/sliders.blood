@@ -1,0 +1,294 @@
+/// The tasks behind the sliders.
+namespace bloodpad.actions
+
+/// How far a slide over the whole length of a zone scrolls, in pixels.
+priv const SCROLL_PIXELS: f64 = 2400.0
+/// How much of a zone's length is one press of cmd and plus or minus.
+priv const ZOOM_PART: f64 = 0.1
+/// Some devices only take coarse steps. For this long the value we asked for counts, not the one that is read back.
+priv const TARGET_NS: u64 = 1_000_000_000
+/// A larger difference comes from someone else, such as the volume keys.
+priv const TARGET_SLACK: f64 = 0.05
+/// The same problem is not reported again for this long.
+priv const QUIET_NS: u64 = 5_000_000_000
+
+/// Shift and Option with a volume or brightness key make a quarter step, of which the whole range has 64.
+priv const QUARTERS: f64 = 64.0
+/// The keys alone make 16 steps. Only for `Levels.Whole`.
+priv const WHOLES: f64 = 16.0
+/// Between two keys. The whole range of volume or brightness takes 1 s in quarter steps.
+priv const KEY_GAP_MS: i64 = 16
+/// macOS has handled the last key after this long, so the level that is read counts again.
+priv const SETTLE_NS: u64 = 250_000_000
+
+/// What a slider remembers from one change to the next.
+priv struct Slide {
+    target: f64 = 0.0,
+    /// When `target` was set, or 0.
+    at: u64 = 0,
+    /// What was too little for a pixel or a key press.
+    rest: f64 = 0.0,
+    problem: str = "",
+    problem_at: u64 = 0,
+    /// Volume and brightness keys that were not pressed yet. Less than half a key is kept for the next step.
+    owed: f64 = 0.0,
+    /// When the last of them was pressed, or 0, and the level that should follow.
+    key_at: u64 = 0,
+    expected: Option<f64> = .None,
+}
+
+/// One slider. It ends when the runner stops.
+priv fn run_slider(r: Runner, control: bloodpad.core.Control) needs { System, std.sys.Clock } {
+    defer leave(r)
+    let s = Slide {}
+    let at = slider_index(control)
+    // The level has to be read again once macOS has handled the keys.
+    let unsettled = false
+    while !r.stopping.load(.SeqCst) {
+        if r.take_steps(control, nearest(s.owed) != 0.0) is .Some(p) {
+            let now = std.sys.Clock.now()
+            let problem = try {
+                let level = r.turn(mut s, control, p, now)?
+                if p.wanted && level is .None {
+                    // It was only read to be shown. That is no problem to report: the next step says if there is one.
+                    forget_level(r.levels[at])
+                } else {
+                    s.problem = ""
+                }
+                if level is .Some(v) { write_level(r.levels[at], v) }
+                Option<Trouble>.None
+            } catch {
+                t => Option<Trouble>.Some(t)
+            }
+            r.end_turn(mut s, control, move problem, now)
+            if s.key_at == now {
+                unsettled = s.expected is .Some(_)
+                std.sys.Clock.sleep(std.time.millis(KEY_GAP_MS))
+            }
+        } else if unsettled {
+            if r.slider_bells[at].recv_timeout(SETTLE_NS) is .Err(_) {
+                unsettled = false
+                r.board.with { mut b => b.pending[at].wanted = true }
+            }
+        } else if (try r.slider_bells[at].recv()).is_err() {
+            return
+        }
+    }
+}
+
+/// All sliders that press keys. It has nothing to do with the workers, so no macro holds it up.
+priv fn run_key_slider(r: Runner) needs { System, std.sys.Clock } {
+    defer leave(r)
+    let told: Vec<KeyProblem> = []
+    while !r.stopping.load(.SeqCst) {
+        if r.take_key() is .Some(key) {
+            let problem = try {
+                r.press_key(key.keys)?
+                Option<Trouble>.None
+            } catch {
+                t => Option<Trouble>.Some(t)
+            }
+            // The others may work.
+            if problem is .Some(_) { r.board.with { mut b => b.key_steps.retain({ k => k.zone != key.zone }) } }
+            let now = std.sys.Clock.now()
+            // An older problem would be told again anyway.
+            told.retain({ k => now.saturating_sub(k.last.problem_at) < QUIET_NS })
+            let known = told.find_index({ k => k.zone == key.zone })
+            if known is .None && problem is .Some(_) {
+                known = .Some(told.len())
+                told.push(KeyProblem { zone: key.zone, last: Slide {} })
+            }
+            if known is .Some(i) {
+                r.end_turn(mut told[i].last, .Keys, move problem, now)
+            } else {
+                r.end_turn(mut Slide {}, .Keys, .None, now)
+            }
+            std.sys.Clock.sleep(std.time.millis(KEY_GAP_MS))
+        } else if (try r.slider_bells[slider_index(.Keys)].recv()).is_err() {
+            return
+        }
+    }
+}
+
+/// The last problem of the slider in `zone`. Kept for each one, so that keys of others that work don't make it new.
+priv struct KeyProblem { zone: bloodpad.core.ZoneId, last: Slide }
+
+priv struct NextKey { zone: bloodpad.core.ZoneId, keys: str }
+
+/// The next key to press, or `None` when there is none. Sliders that move at the same time take turns.
+priv fn Runner.take_key(r: Runner) -> Option<NextKey> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(SLIDER_NS)
+    let (key, early) = r.board.with { mut b =>
+        let first: Option<KeySteps> = if r.stopping.load(.SeqCst) { .None } else { try b.key_steps.remove(0) }
+        if move first is .Some(k) {
+            let next = NextKey { zone: k.zone, keys: if k.owed > 0 { k.up.clone() } else { k.down.clone() } }
+            k.owed -= if k.owed > 0 { 1 } else { -1 }
+            if k.owed != 0 { b.key_steps.push(move k) }
+            let me = WORKERS + slider_index(.Keys)
+            (Option<NextKey>.Some(next), begin(mut b, me, r.stops[me], Work { name: slider_name(.Keys), lane: .Slider, until }))
+        } else {
+            (Option<NextKey>.None, false)
+        }
+    }
+    if early { ring(r.clock_bell) }
+    key
+}
+
+/// The flags are those of the text and no others, whatever is held.
+priv fn Runner.press_key(r: Runner, keys: str) needs { System } fails { Trouble } {
+    let stroke = r.board.with({ mut b => try parse_keys(keys, b.desk.keys) })?
+    check_stop(r.stops[WORKERS + slider_index(.Keys)])?
+    System.press(stroke)?
+}
+
+priv fn slider_name(control: bloodpad.core.Control) -> str { "slider ${word_of(control)}" }
+
+/// All steps that came since the last time, or `None` when there is nothing to do. `owes` if older ones are not done.
+priv fn Runner.take_steps(r: Runner, control: bloodpad.core.Control, owes: bool) -> Option<Pending> needs { std.sys.Clock } {
+    let at = slider_index(control)
+    let now = std.sys.Clock.now()
+    let (steps, early) = r.board.with { mut b =>
+        let p = std.mem.replace(mut b.pending[at], Pending {})
+        let idle = p.change == 0.0 && p.leg == 0.0 && !p.turned && !p.ended && !p.wanted && !owes
+        if r.stopping.load(.SeqCst) || idle {
+            (Option<Pending>.None, false)
+        } else {
+            let me = WORKERS + at
+            let only_reads = !has_steps(p) && (!owes || p.ended)
+            let work = Work { name: slider_name(control), lane: .Slider, until: now.saturating_add(SLIDER_NS), only_reads }
+            (Option<Pending>.Some(p), begin(mut b, me, r.stops[me], move work))
+        }
+    }
+    if early { ring(r.clock_bell) }
+    steps
+}
+
+/// Makes the change. The new volume or brightness, if the control has one and it is known.
+priv fn Runner.turn(r: Runner, mut s: Slide, control: bloodpad.core.Control, p: Pending, now: u64) -> Option<f64> needs { System } fails { Trouble } {
+    let recent = s.at != 0 && now.saturating_sub(s.at) < TARGET_NS
+    let change = p.change
+    match control {
+        // Has a task of its own, `run_key_slider`.
+        .Keys => .None
+        .Volume => r.turn_level(mut s, .Volume, p, recent, now)?
+        .Brightness => r.turn_level(mut s, .Brightness, p, recent, now)?
+        .Scroll => {
+            let pixels = take_whole(mut s, change * SCROLL_PIXELS, recent, now)
+            if pixels != 0 { System.scroll(pixels)? }
+            .None
+        }
+        .Zoom => {
+            let presses = take_whole(mut s, change / ZOOM_PART, recent, now)
+            let stroke = r.board.with({ mut b => try parse_keys(if presses > 0 { "cmd+plus" } else { "cmd+minus" }, b.desk.keys) })?
+            for _ in 0..presses.abs() {
+                check_stop(r.stops[WORKERS + slider_index(control)])?
+                System.press(stroke)?
+            }
+            .None
+        }
+    }
+}
+
+/// With the Mac's keys if they can be pressed, otherwise directly.
+priv fn Runner.turn_level(r: Runner, mut s: Slide, dial: Dial, p: Pending, recent: bool, now: u64) -> Option<f64> needs { System } fails { Trouble } {
+    let way = r.board.with { mut b => b.options.levels }
+    let own = way == .Direct || !System.can_press()
+    let control: bloodpad.core.Control = if dial == .Volume { .Volume } else { .Brightness }
+    write_bar(r.bars[slider_index(control)], own)
+    if !own {
+        s.at = 0
+        return turn_by_key(mut s, dial, p, way == .Whole, now)?
+    }
+    s.forget_keys()
+    if p.change == 0.0 { return if p.wanted { try read_dial(dial) } else { .None } }
+    .Some(turn_dial(mut s, dial, p.change, recent, now)?)
+}
+
+/// Presses one key, if at least half a one is owed. The rest waits in `s.owed`, so new steps count before the next key.
+///
+/// The sum of all steps is rounded and never a single one, so a slow and a fast slide press the same number of keys.
+priv fn turn_by_key(mut s: Slide, dial: Dial, p: Pending, whole_only: bool, now: u64) -> Option<f64> needs { System } fails { Trouble } {
+    let range = if whole_only { WHOLES } else { QUARTERS }
+    if p.ended { s.owed = 0.0 }
+    // What still waited for the other direction is dropped, but not the part of a key.
+    if p.turned || nearest(s.owed) * p.leg < 0.0 { s.owed = part_of_key(s.owed + p.before * range) }
+    s.owed = std.num.clamp(s.owed + p.leg * range, -range, range)
+    let keys = nearest(s.owed)
+    if keys == 0.0 { return if p.wanted { try read_dial(dial) } else { .None } }
+    let up = keys > 0.0
+    // Some outputs and displays can't be read. Their keys may still work, and macOS shows it if not.
+    let read: Option<f64> = if s.key_at != 0 && now.saturating_sub(s.key_at) < SETTLE_NS { s.expected } else { try read_dial(dial) }
+    // Many steps take no larger keys: those have no modifier, so if macOS adds the Option key that is held, it opens System
+    // Settings. A quarter step has Option anyway.
+    System.level_key(dial, up, !whole_only)?
+    let pressed = if up { 1.0 } else { -1.0 }
+    s.owed -= pressed
+    s.key_at = now
+    s.expected = .None
+    if read is .Some(v) {
+        let next = std.num.clamp(v + pressed / range, 0.0, 1.0)
+        // At the end of the range more keys would do nothing.
+        if next == (if up { 1.0 } else { 0.0 }) { s.owed = part_of_key(s.owed) }
+        s.expected = .Some(next)
+    }
+    s.expected
+}
+
+priv fn Slide.forget_keys(mut s: Slide) {
+    s.owed = 0.0
+    s.key_at = 0
+    s.expected = .None
+}
+
+/// The nearest whole number. A tie always goes up, so that it doesn't matter in how many parts a sum came.
+priv fn nearest(x: f64) -> f64 { (x + 0.500_000_001).floor() }
+
+priv fn part_of_key(x: f64) -> f64 { x - nearest(x) }
+
+priv fn read_dial(dial: Dial) -> f64 needs { System } fails { Trouble } {
+    let level = System.level(dial)?
+    if !(level >= 0.0 && level <= 1.0) { fail Trouble.failed("macOS gave a value that makes no sense") }
+    level
+}
+
+priv fn turn_dial(mut s: Slide, dial: Dial, change: f64, recent: bool, now: u64) -> f64 needs { System } fails { Trouble } {
+    let level = read_dial(dial)?
+    let from = if recent && (level - s.target).abs() < TARGET_SLACK { s.target } else { level }
+    s.target = std.num.clamp(from + change, 0.0, 1.0)
+    s.at = now
+    System.set_level(dial, s.target)?
+    s.target
+}
+
+/// The whole part of `amount` and what was left before. The rest is kept for a while.
+priv fn take_whole(mut s: Slide, amount: f64, recent: bool, now: u64) -> i32 {
+    let sum = if recent { s.rest + amount } else { amount }
+    let whole = sum.to_i32()
+    s.rest = sum - whole.to_f64()
+    s.at = now
+    whole
+}
+
+/// Reports a problem once, not at every step.
+priv fn Runner.end_turn(r: Runner, mut s: Slide, control: bloodpad.core.Control, move problem: Option<Trouble>, now: u64) {
+    let outcome: Option<Outcome> = .None
+    if problem is .Some(t) {
+        if t.reason != s.problem || now.saturating_sub(s.problem_at) >= QUIET_NS {
+            outcome = .Some(Outcome { action: slider_name(control), how: t.how, reason: t.reason.clone() })
+            s.problem_at = now
+        }
+        s.problem = t.reason.clone()
+        s.at = 0
+        s.forget_keys()
+    }
+    let at = slider_index(control)
+    if !finish(r, WORKERS + at, move outcome) {
+        // What came in while it was stuck would be a jump that nobody expects any more.
+        r.board.with { mut b =>
+            b.pending[at] = Pending {}
+            if control is .Keys { b.key_steps.clear() }
+        }
+        s.at = 0
+        s.forget_keys()
+    }
+}

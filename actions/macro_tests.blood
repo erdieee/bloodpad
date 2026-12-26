@@ -1,0 +1,291 @@
+namespace bloodpad.actions
+
+test "a macro runs its steps in order, waits, and asks for the app in front" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("new_note", 3000, [
+                .Run(.OpenApp("Notes")),
+                .Wait(60),
+                .IfApp { app: "com.apple.finder", action: .Keys("cmd+n") },
+                .IfApp { app: "com.apple.Notes", action: .Keys("cmd+x") },
+                .Run(.Text("hi")),
+            ])])
+            let from = std.sys.Clock.now()
+            assert r.submit(.Macro("new_note")) && ended(r) == "macro \"new_note\": ok"
+            assert std.sys.Clock.now() - from >= 60 * MS
+        })
+    }
+    assert asked(f) == "run /usr/bin/open -a|Notes; front; press 45 1048576; front; type hi"
+    f.release_mutex()
+}
+
+test "a macro stops at the step that fails" {
+    let f = fake()
+    set_world(f, { mut w => w.status = 1 })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 3000, [.Run(.Keys("a")), .Run(.OpenApp("Nots")), .Run(.Text("into the wrong app"))])])
+            assert r.submit(.Macro("m"))
+            assert ended(r) == "macro \"m\": failed, step 2: macOS found no app called \"Nots\", or could not open it"
+        })
+    }
+    assert !asked(f).contains("type")
+    f.release_mutex()
+}
+
+test "a macro with a mistake does nothing" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([
+                new_macro("nested", 3000, [.Run(.Keys("a")), .Run(.Macro("other"))]),
+                new_macro("hidden", 3000, [.Run(.Keys("a")), .IfApp { app: "x", action: .Macro("hidden") }]),
+                new_macro("script", 3000, [.Run(.Keys("a")), .Run(.Shell("private"))]),
+                new_macro("typo", 3000, [.Run(.Keys("a")), .Run(.Keys("cmd+nope"))]),
+            ])
+            for name in ["nested", "hidden"] {
+                assert r.submit(.Macro(name.clone())) && ended(r) == "macro \"$name\": refused, nothing was done, because of step 2: a macro can't run a macro"
+            }
+            assert r.submit(.Macro("script")) && ended(r).contains("scripts are turned off")
+            assert r.submit(.Macro("typo")) && ended(r).contains("there is no key called \"nope\"")
+            assert r.submit(.Macro("gone")) && ended(r) == "macro \"gone\": failed, there is no macro called \"gone\""
+        })
+    }
+    assert asked(f) == ""
+    f.release_mutex()
+}
+
+test "a macro over its time ends in a wait, in a program and in a call that never returns" {
+    let f = fake()
+    set_world(f, { mut w =>
+        w.program_ms = 60_000
+        w.stuck = "press"
+    })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([
+                new_macro("wait", 50, [.Wait(60_000)]),
+                new_macro("program", 50, [.Wait(1), .Run(.Shortcut("Long"))]),
+                new_macro("stuck", 50, [.Run(.Keys("a"))]),
+                new_macro("zero", 0, [.Wait(1000)]),
+            ])
+            assert r.submit(.Macro("wait")) && ended(r) == "macro \"wait\": timed_out, the macro took too long and was stopped at step 1"
+            assert r.submit(.Macro("program")) && ended(r) == "macro \"program\": timed_out, the macro took too long and was stopped at step 2"
+            assert saw(f, "killed")
+            assert r.submit(.Macro("stuck")) && ended(r) == "macro \"stuck\": timed_out, the macro took too long and was stopped at step 1"
+            assert r.submit(.Macro("zero")) && ended(r).starts_with("macro \"zero\": timed_out")
+            set_world(f, { mut w => w.stuck = "" })
+        })
+    }
+    f.release_mutex()
+}
+
+test "one step over its time ends the macro, and frees the keyboard for others" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "press" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 60_000, [.Wait(1), .Run(.Keys("a")), .Run(.Text("never"))])])
+            assert r.submit(.Macro("m")) && saw(f, "press") && r.submit(.Media(.Next))
+            assert ended(r) == "macro \"m\": timed_out, step 2 took too long, so the macro was stopped"
+            assert ended(r) == "media next: ok"
+            set_world(f, { mut w => w.stuck = "" })
+        })
+    }
+    assert !asked(f).contains("type")
+    f.release_mutex()
+}
+
+test "a macro that runs is not started twice, others and later runs are" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("a", 60_000, [.Run(.Callback("7")), .Wait(300)]), new_macro("b", 60_000, [.Wait(1)])])
+            assert r.submit(.Macro("a")) && !r.submit(.Macro("a"))
+            assert ended(r) == "macro \"a\": refused, this macro is still running, so it was not started again"
+            assert saw(f, "call") && !r.submit(.Macro("a")) && ended(r).contains("still running")
+            assert r.submit(.Macro("b")) && ended(r) == "macro \"b\": ok"
+            assert ended(r) == "macro \"a\": ok"
+            assert r.submit(.Macro("a"))
+            r.cancel_all()
+            assert ended(r).starts_with("macro \"a\": failed, cancelled")
+        })
+    }
+    f.release_mutex()
+}
+
+test "a macro in a wait lets others type, and in a step it doesn't" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 60_000, [.Wait(200), .Run(.Text("macro"))])])
+            assert r.submit(.Macro("m")) && r.submit(.Media(.Next)) && ended(r) == "media next: ok"
+            set_world(f, { mut w => w.stuck = "type" })
+            assert saw(f, "type") && r.submit(.Keys("a")) && is_quiet(r)
+            set_world(f, { mut w => w.stuck = "" })
+            let both = "${ended(r)}; ${ended(r)}"
+            assert both.contains("macro \"m\": ok") && both.contains("keys: ok")
+        })
+    }
+    assert asked(f) == "media next; type macro; press 0 0"
+    f.release_mutex()
+}
+
+test "a macro can start again after it was given up, although its call never returned" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "press" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 50, [.Run(.Keys("a")), .Run(.Text("never"))])])
+            assert r.submit(.Macro("m")) && ended(r).starts_with("macro \"m\": timed_out")
+            r.set_macros([new_macro("m", 5000, [.Run(.Media(.Next))])])
+            assert r.submit(.Macro("m")) && ended(r) == "macro \"m\": ok"
+            // The old one does nothing more when it comes back.
+            set_world(f, { mut w => w.stuck = "" })
+            assert is_quiet(r)
+        })
+    }
+    assert !asked(f).contains("type")
+    f.release_mutex()
+}
+
+test "turning scripts off ends a macro before its next script" {
+    let steps: Vec<bloodpad.core.Action> = [.Shell("second"), .Applescript("second"), .OpenFile("/tmp/x.command")]
+    for next in steps {
+        let f = fake()
+        set_world(f, { mut w =>
+            w.stuck = "run"
+            w.file = File { path: "/tmp/x.command", is_folder: false, can_run: false }
+        })
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options { scripts: true }, { r =>
+                r.set_macros([new_macro("m", 5000, [.Run(.Shell("first")), .Run(.Media(.Next)), .Run(next.clone()), .Run(.Text("never"))])])
+                assert r.submit(.Macro("m")) && saw(f, "run")
+                r.set_options(Options {})
+                set_world(f, { mut w => w.stuck = "" })
+                let said = ended(r)
+                assert said.starts_with("macro \"m\": refused, step 3: ") && said.contains("turn on \"scripts\"")
+            })
+        }
+        let all = asked(f)
+        assert all.contains("first") && all.contains("media next") && !all.contains("second") && !all.contains("open") && !all.contains("never")
+        f.release_mutex()
+    }
+}
+
+priv const NOTES: str = "com.apple.Notes"
+
+/// Runs `steps` as a macro. At its callback, `front` comes to the front. Gives the outcome and what macOS was asked.
+priv fn with_change(front: str, move steps: Vec<bloodpad.core.Step>) -> (str, str) needs { std.sys.Clock, std.tasks.Tasks } {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "call" })
+    let said = ""
+    assert with_runner(f, Options {}, { r =>
+        r.set_macros([new_macro("m", 5000, move steps)])
+        assert r.submit(.Macro("m")) && saw(f, "call")
+        set_world(f, { mut w =>
+            w.front = front.clone()
+            w.stuck = ""
+        })
+        said = ended(r)
+    })
+    let all = asked(f)
+    f.release_mutex()
+    (said, all)
+}
+
+test "once an app came too late, no later step of the macro is for it" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // cmd+v without cmd+n would go into whatever note is open.
+        let (said, all) = with_change(NOTES, [.IfApp { app: NOTES, action: .Keys("cmd+n") }, .Run(.Callback("7")), .IfApp { app: NOTES, action: .Keys("cmd+v") }])
+        assert said == "macro \"m\": ok" && all == "front; call 7"
+    }
+}
+
+test "an app that came too late doesn't hold up the steps for another one" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Side by side, and Safari was too slow.
+        let (said, all) = with_change(NOTES, [
+            .IfApp { app: "com.apple.Safari", action: .Window("left_half") },
+            .Run(.Callback("7")),
+            .IfApp { app: NOTES, action: .Window("right_half") },
+            .IfApp { app: NOTES, action: .Keys("a") },
+        ])
+        assert said == "macro \"m\": ok" && all == "front; call 7; front; place ${Place.parse("right_half") ?? Place.Close} 0; front; press 0 0"
+        // The Finder is in front first, then Notes.
+        let (_, all) = with_change(NOTES, [
+            .IfApp { app: NOTES, action: .Keys("cmd+n") },
+            .IfApp { app: "com.apple.finder", action: .Keys("a") },
+            .Run(.Callback("7")),
+            .IfApp { app: NOTES, action: .Keys("cmd+v") },
+            .IfApp { app: "com.apple.finder", action: .Keys("a") },
+        ])
+        assert all == "front; front; press 0 0; call 7; front"
+    }
+}
+
+test "the app in front is looked at after the wait for others, not before" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "media" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 5000, [.Run(.Callback("7")), .IfApp { app: "com.apple.finder", action: .Keys("cmd+v") }])])
+            assert r.submit(.Media(.Next)) && saw(f, "media") && r.submit(.Macro("m")) && saw(f, "call") && is_quiet(r)
+            // It waits for the media key now. Meanwhile the user goes to another app.
+            set_world(f, { mut w =>
+                w.front = NOTES
+                w.stuck = ""
+            })
+            let both = "${ended(r)}; ${ended(r)}"
+            assert both.contains("media next: ok") && both.contains("macro \"m\": ok")
+            // The step that was left out holds nothing up.
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+        })
+    }
+    assert asked(f) == "media next; call 7; front; press 0 0"
+    f.release_mutex()
+}
+
+test "a macro that ends while it looks at the app in front does nothing more and frees the keyboard" {
+    // Off or the panic shortcut, and the time limit.
+    for is_off in [true, false] {
+        let f = fake()
+        set_world(f, { mut w => w.stuck = "front" })
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options {}, { r =>
+                r.set_macros([new_macro("m", if is_off { 5000 } else { 200 }, [.IfApp { app: "com.apple.finder", action: .Keys("cmd+v") }, .Run(.Text("never"))])])
+                assert r.submit(.Macro("m")) && saw(f, "front")
+                if is_off { r.cancel_all() }
+                assert ended(r).starts_with(if is_off { "macro \"m\": failed, cancelled" } else { "macro \"m\": timed_out" })
+                assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+                set_world(f, { mut w => w.stuck = "" })
+                assert is_quiet(r)
+            })
+        }
+        assert asked(f) == "front; press 0 0"
+        f.release_mutex()
+    }
+}
+
+test "a macro that ends while it waits for the keyboard does nothing more" {
+    for is_off in [true, false] {
+        let f = fake()
+        set_world(f, { mut w => w.stuck = "type" })
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options {}, { r =>
+                r.set_macros([new_macro("m", if is_off { 5000 } else { 200 }, [.Run(.Callback("7")), .IfApp { app: "com.apple.finder", action: .Keys("cmd+v") }])])
+                assert r.submit(.Text("x")) && saw(f, "type") && r.submit(.Macro("m")) && saw(f, "call")
+                if is_off { r.cancel_all() }
+                let said = ended(r)
+                if is_off { said = "$said; ${ended(r)}" }
+                assert said.contains(if is_off { "macro \"m\": failed, cancelled" } else { "macro \"m\": timed_out" })
+                set_world(f, { mut w => w.stuck = "" })
+                if !is_off { assert ended(r) == "text: ok" }
+                assert r.submit(.Keys("a")) && ended(r) == "keys: ok" && is_quiet(r)
+            })
+        }
+        assert !asked(f).contains("press 9")
+        f.release_mutex()
+    }
+}

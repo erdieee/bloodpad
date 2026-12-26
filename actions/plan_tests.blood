@@ -1,0 +1,224 @@
+/// Checks of single actions, without a runner.
+namespace bloodpad.actions
+
+priv fn keys_of(text: str) -> str {
+    try {
+        let s = parse_keys(text, KeyMap.us())?
+        "${s.code} ${s.flags}"
+    } catch {
+        Trouble { how, reason } => "${word_of(how)}: $reason"
+    }
+}
+
+test "every named key" {
+    let named: Vec<(str, u16)> = [
+        ("return", 36), ("enter", 36), ("tab", 48), ("space", 49), ("delete", 51), ("backspace", 51), ("escape", 53), ("esc", 53),
+        ("forward_delete", 117), ("home", 115), ("end", 119), ("page_up", 116), ("page_down", 121), ("left", 123), ("right", 124),
+        ("down", 125), ("up", 126), ("f1", 122), ("f2", 120), ("f3", 99), ("f4", 118), ("f5", 96), ("f6", 97), ("f7", 98), ("f8", 100),
+        ("f9", 101), ("f10", 109), ("f11", 103), ("f12", 111), ("f13", 105), ("f14", 107), ("f15", 113), ("f16", 106), ("f17", 64),
+        ("f18", 79), ("f19", 80), ("f20", 90),
+    ]
+    for (name, code) in named {
+        let s = parse_keys(name, KeyMap.us())?
+        assert s.code == code && s.flags & (CMD | SHIFT | CTRL | OPTION) == 0
+        assert parse_keys("cmd+shift+$name", KeyMap.us())? == Stroke { code, flags: s.flags | CMD | SHIFT }
+    }
+    // Real arrow keys and F keys come with fn, and some shortcuts of macOS ask for it.
+    assert keys_of("ctrl+left") == "123 ${CTRL | 0xa0_0000}" && keys_of("f3") == "99 ${FN}"
+}
+
+test "every character of the US layout" {
+    let codes: Vec<(str, u16)> = [
+        ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8), ("v", 9), ("b", 11), ("q", 12), ("w", 13),
+        ("e", 14), ("r", 15), ("y", 16), ("t", 17), ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("6", 22), ("5", 23), ("=", 24), ("9", 25),
+        ("7", 26), ("-", 27), ("8", 28), ("0", 29), ("]", 30), ("o", 31), ("u", 32), ("[", 33), ("i", 34), ("p", 35), ("l", 37), ("j", 38),
+        ("'", 39), ("k", 40), (";", 41), ("\\", 42), (",", 43), ("/", 44), ("n", 45), ("m", 46), (".", 47), ("`", 50),
+    ]
+    for (char, code) in codes { assert parse_keys(char, KeyMap.us())? == Stroke { code, flags: 0 } }
+    let shifted: Vec<(str, u16)> = [
+        ("!", 18), ("@", 19), ("#", 20), ("$", 21), ("^", 22), ("%", 23), ("+", 24), ("(", 25), ("&", 26), ("_", 27), ("*", 28), (")", 29),
+        ("}", 30), ("{", 33), ("\"", 39), (":", 41), ("|", 42), ("<", 43), ("?", 44), (">", 47), ("~", 50),
+    ]
+    for (char, code) in shifted { assert parse_keys(char, KeyMap.us())? == Stroke { code, flags: SHIFT } }
+}
+
+test "modifiers, spelling and mistakes" {
+    assert keys_of("cmd+shift+t") == "17 ${CMD | SHIFT}" && keys_of(" Command + SHIFT + T ") == keys_of("cmd+shift+t")
+    assert keys_of("ctrl+opt+fn+a") == "0 ${CTRL | OPTION | FN}" && keys_of("control+alt+a") == keys_of("ctrl+option+a")
+    assert keys_of("cmd++") == "24 ${CMD | SHIFT}" && keys_of("cmd+plus") == keys_of("cmd++") && keys_of("+") == keys_of("plus")
+    assert keys_of("cmd+minus") == "27 ${CMD}" && keys_of("cmd+,") == keys_of("cmd+comma") && keys_of("shift+equal") == keys_of("plus")
+    for bad in ["", " ", "cmd", "cmd+", "cmd+shift", "a+b", "cmd+tt", "f21", "cmd+\u{1f600}", "hyper+a", "cmd a", "++", "a+", "+a", "+++"] {
+        assert keys_of(bad).starts_with("refused: ")
+    }
+}
+
+test "letters are found on other layouts" {
+    // German: z and y swapped, plus without Shift, "?" on another key. "[" needs Option there.
+    let german = KeyMap {
+        plain: [
+            KeyChar { char: 'z', code: 16, shift: false }, KeyChar { char: 'y', code: 6, shift: false },
+            KeyChar { char: '+', code: 30, shift: false }, KeyChar { char: '?', code: 27, shift: true },
+        ],
+        with_cmd: [],
+    }
+    assert parse_keys("cmd+z", german)? == Stroke { code: 16, flags: CMD } && parse_keys("cmd+plus", german)? == Stroke { code: 30, flags: CMD }
+    assert parse_keys("?", german)? == Stroke { code: 27, flags: SHIFT } && parse_keys("cmd+[", german)? == Stroke { code: 33, flags: CMD }
+    // Dvorak that turns into QWERTY with Cmd.
+    let dvorak = KeyMap { plain: [KeyChar { char: 'c', code: 34, shift: false }], with_cmd: [KeyChar { char: 'c', code: 8, shift: false }] }
+    assert parse_keys("cmd+c", dvorak)?.code == 8 && parse_keys("ctrl+c", dvorak)?.code == 34
+}
+
+test "text is cut into events without cutting characters" {
+    assert typed_parts("") == [] && typed_parts("hello") == [Typed.Chunk("hello")]
+    assert typed_parts("a\nb\tc\r\nd") == [Typed.Chunk("a"), .Return, .Chunk("b"), .Tab, .Chunk("c"), .Return, .Chunk("d")]
+    // An escape sequence loses what makes it one.
+    assert typed_parts("a\u{1b}[31m\u{0}b") == [Typed.Chunk("a[31mb")]
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    let long = "$family$family$family z\u{e9}ro"
+    let all = ""
+    for p in typed_parts(long) {
+        let .Chunk(c) = p else { assert false; return }
+        assert units_in(c) <= CHUNK_UNITS && !c.is_empty()
+        all.push(c)
+    }
+    assert all == long && typed_parts(long).len() == 2
+    // One character with so many accents that it doesn't fit.
+    let tower = "e"
+    for _ in 0..50 { tower.push("\u{301}") }
+    assert typed_parts(tower).len() == 3
+}
+
+priv fn url_problem(url: str) -> str {
+    try {
+        check_url(url)?
+        ""
+    } catch {
+        Trouble { reason, .. } => reason
+    }
+}
+
+test "only known kinds of address are opened" {
+    for good in ["https://example.com/a?b=c&d=$$e;f'g\"", "HTTP://x", "mailto:a@b.c", "maps://?q=x", "x-apple.systempreferences:com.apple.Sound"] {
+        assert url_problem(good) == ""
+    }
+    for bad in [
+        "", ":", "example.com", "//example.com", "file:///etc/passwd", "javascript:alert(1)", "applescript://x", "shortcuts://run-shortcut?name=x",
+        "ssh://host", "-a", "--args", "-a:https://x", " https://x", "https://x y", "https://x\n--args", "https\u{0}://x", "data:text/html,x", "httpsx://a",
+        "tel:123", "sms:123", "facetime:a@b.c", "facetime-audio:a@b.c", "TEL:123",
+    ] {
+        assert url_problem(bad) != ""
+    }
+}
+
+priv fn setup(scripts: bool) -> Setup {
+    Setup { options: Options { scripts }, home: "/Users/me", desk: Desk { keys: KeyMap.us(), screens: [] } }
+}
+
+/// The programs an action starts, or why not.
+priv fn starts(action: bloodpad.core.Action, scripts: bool) -> str {
+    try {
+        match plan_for(action, setup(scripts))? {
+            .Start { first, second, .. } => {
+                let out = "${first.path} ${std.text.join(first.args, "|")}"
+                if !first.input.is_empty() { out.push(" < ${first.input}") }
+                if second is .Some(p) { out.push(" or ${std.text.join(p.args, "|")}") }
+                out
+            }
+            .OpenFile { path, .. } => path.clone()
+            _ => "something else"
+        }
+    } catch {
+        Trouble { how, reason } => "${word_of(how)}: $reason"
+    }
+}
+
+test "names, paths and addresses stay one argument, whatever is in them" {
+    let nasty = "x\"; rm -rf ~; $$(reboot) `reboot` & 'y' | z > /tmp/a \\"
+    let app = nasty.replace("/", "")
+    assert starts(.OpenApp(app.clone()), false) == "/usr/bin/open -a|$app"
+    assert starts(.Shortcut(nasty.clone()), false) == "/usr/bin/shortcuts run|$nasty"
+    assert starts(.OpenFile("/$nasty"), false) == "/$nasty" && starts(.OpenFile("~/$nasty"), false) == "/Users/me/$nasty"
+    assert starts(.OpenApp("com.apple.Safari"), false) == "/usr/bin/open -b|com.apple.Safari or -a|com.apple.Safari"
+    assert starts(.OpenUrl("https://x/;reboot"), false) == "/usr/bin/open -u|https://x/;reboot"
+    for bad in ["", "  ", "-n", "--args", "a\nb", "a\u{0}b", "a\u{7f}"] {
+        assert starts(.OpenApp(bad.clone()), true).starts_with("refused: ") && starts(.Shortcut(bad.clone()), true).starts_with("refused: ")
+    }
+    for bad in ["", "notes.txt", "../x", "-R", "~other/x", "/a\u{0}b", "/a\nb"] { assert starts(.OpenFile(bad.clone()), true).starts_with("refused: ") }
+}
+
+test "scripts are refused unless they are allowed" {
+    assert starts(.Applescript("beep"), false) == "refused: $SCRIPTS_OFF" && starts(.Shell("say hi"), false) == "refused: $SCRIPTS_OFF"
+    assert starts(.Applescript("beep"), true) == "/usr/bin/osascript - < beep" && starts(.Shell("say \"hi\""), true) == "/bin/sh -c|eval \"$$(/bin/cat)\" < say \"hi\""
+    assert starts(.Shell("true\u{0}; reboot"), true) == "refused: the shell command contains a NUL character, so it was not run"
+    assert !Options {}.scripts
+}
+
+priv fn plain(path: str) -> File { File { path: path.clone(), is_folder: false, can_run: false } }
+
+priv fn folder(path: str) -> File { File { path: path.clone(), is_folder: true, can_run: true } }
+
+priv fn may_open(f: File) -> bool { (try check_file(f, "/Users/me")) is .Ok(_) }
+
+test "without scripts only files that are just shown are opened" {
+    for name in ["a.txt", "B.PDF", "archive.tar.png", "command.md", ".x.csv", "song.mp3", "film.mov", "report.docx"] { assert may_open(plain("/tmp/$name")) }
+    for name in [
+        "a.command", "A.COMMAND", "a.tool", "tool.", "a.txt.", "tool", "sh", ".zshrc", ".txt.sh", "a.txt ", "a.txt\u{200b}", "a.sh", "a.pl", "a.py", "a.rb",
+        "a.webloc", "a.url", "a.ftploc", "a.afploc", "a.vncloc", "a.mailloc", "a.fileloc", "a.inetloc", "a.pkg", "a.dmg", "a.zip", "a.mobileconfig",
+        "a.shortcut", "a.prefpane", "a.workflow", "a.terminal", "a.scpt", "a.applescript", "a.jar", "a.html", "a.htm", "a.xhtml", "a.svg", "a.xml",
+        "a.webarchive", "a.docm", "a.doc", "a.m3u", "a.app", "a.ics",
+    ] {
+        assert !may_open(plain("/tmp/$name"))
+    }
+    // Drives without permissions mark every file as a program. Only the ending counts, and ".txt" has none.
+    assert may_open(File { path: "/tmp/a.txt", is_folder: false, can_run: true })
+    for name in [".txt", "txt", "tool", "a.sh", "a."] { assert !may_open(File { path: "/tmp/$name", is_folder: false, can_run: true }) }
+    // The ending doesn't help an alias or a file that names its own app.
+    assert !may_open(File { path: "/tmp/a.txt", is_folder: false, redirects: true, can_run: false })
+    // The dot of a folder is none of the file.
+    assert !may_open(plain("/tmp/x.txt/tool"))
+}
+
+test "without scripts only plain folders and installed apps are opened" {
+    assert may_open(folder("/Users/me/Downloads")) && may_open(folder("/")) && may_open(folder("/tmp/v1.2/notes"))
+    for name in ["v1.2", "my.project", ".config"] { assert may_open(folder("/tmp/$name")) }
+    for name in ["a.workflow", "a.prefpane"] { assert !may_open(File { path: "/tmp/$name", is_folder: true, is_package: true, can_run: true }) }
+    assert !may_open(File { path: "/tmp/a", is_folder: true, is_package: true, can_run: true })
+    assert !may_open(File { path: "/tmp/a", is_folder: true, redirects: true, can_run: true })
+    for path in ["/Applications/A.app", "/Applications/Utilities/A.APP", "/System/Applications/A.app", "/System/Cryptexes/App/System/Applications/Safari.app",
+        "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", "/Users/me/Applications/A.app"] {
+        assert may_open(File { path: path.clone(), is_folder: true, is_package: true, can_run: true })
+    }
+    for path in [
+        "/tmp/A.app", "/Users/me/Downloads/A.app", "/Users/you/Applications/A.app", "/ApplicationsX/A.app", "/tmp/Applications/A.app",
+        "/Volumes/X/Applications/A.app", "/A.app", "/System/Cryptexes/A.app",
+    ] {
+        assert !may_open(File { path: path.clone(), is_folder: true, is_package: true, can_run: true })
+    }
+}
+
+test "open_app takes no path, with or without scripts" {
+    for bad in ["/tmp/Evil.app", "Evil.app/", "../Evil", "~/Evil.app", "./x", "/bin/ls", "file:///tmp/Evil.app", "Macintosh HD:tmp:Evil.app"] {
+        assert starts(.OpenApp(bad.clone()), false).starts_with("refused: open_app takes") && starts(.OpenApp(bad.clone()), true).starts_with("refused: open_app takes")
+    }
+}
+
+test "long mistakes are cut in messages" {
+    let long = "x".repeat(5000)
+    for keys in [long.clone(), "cmd+$long", "$long+a", "cmd+$long+", "\u{e9}".repeat(5000)] { assert keys_of(keys).starts_with("refused: ") && keys_of(keys).len() < 300 }
+    assert quote("cmd+nope") == "cmd+nope" && quote(long) == "${"x".repeat(LONGEST_QUOTE)}..."
+}
+
+test "names of actions say nothing private" {
+    let secret = "hunter2"
+    let all: Vec<bloodpad.core.Action> = [.Text(secret.clone()), .Keys(secret.clone()), .Shell(secret.clone()), .Applescript(secret.clone()), .OpenUrl(secret.clone()), .OpenFile(secret.clone()), .Callback(secret.clone())]
+    for a in all { assert !name_of(a).contains(secret) }
+    assert name_of(.Window("centre")) == "window \"centre\"" && name_of(.Media(.VolumeUp)) == "media volume_up"
+}
+
+test "window places that don't exist or don't fit are refused before anything moves" {
+    let setup = Setup { options: Options {}, home: "/", desk: Desk { keys: KeyMap.us(), screens: [] } }
+    assert (try plan_for(.Window("center_third"), setup)) is .Ok(.Arrange(p)) && Place.parse("centre_third") == .Some(p)
+    assert (try plan_for(.WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 }, setup)) is .Ok(.Arrange(p)) && p == Place.own(0.0, 0.0, 60.0, 100.0)
+    assert (try plan_for(.Window("first_thrid"), setup)) is .Err(t) && t.how == .Refused && t.reason == "there is no window place called \"first_thrid\""
+    assert (try plan_for(.WindowAt { x: 50.0, y: 0.0, width: 60.0, height: 100.0 }, setup)) is .Err(t) && t.how == .Refused && t.reason.contains("more than 100")
+}

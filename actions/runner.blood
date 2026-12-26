@@ -1,0 +1,552 @@
+/// Takes actions and slider steps, and says how they ended.
+///
+/// Nothing that calls `Runner.submit` or `Runner.slide` waits for macOS: they only write into a short list under a lock.
+/// `Runner.run` has the tasks that do the work:
+///
+///     8 workers   actions and macros, one each
+///     5 sliders   one for each control, so that a stuck one only stops itself
+///     1 clock     ends what takes too long
+///
+/// An action that is over its limit is reported at once, and others go on without it. The worker that has it comes back
+/// when macOS answers. If macOS never does, `Runner.stop` says so and the app has to exit without waiting for it.
+namespace bloodpad.actions
+
+/// How many actions can wait. A new one is dropped when there is no room.
+pub const MOST_WAITING: u64 = 16
+/// An action that waited longer than this is no longer wanted.
+pub const LONGEST_WAIT_NS: u64 = 5_000_000_000
+
+priv const SECOND: u64 = 1_000_000_000
+priv const WORKERS: u64 = 8
+priv const SLIDERS: u64 = 5
+priv const SLOTS: u64 = WORKERS + SLIDERS
+priv const TASKS: u64 = SLOTS + 1
+/// Scripts, shortcuts, callbacks and macros at the same time.
+priv const MOST_FREE: u64 = 4
+priv const LONGEST_MACRO_MS: u64 = 60_000
+priv const SLIDER_NS: u64 = 2 * SECOND
+/// Outcomes that nobody has read yet.
+priv const MOST_OUTCOMES: u64 = 64
+
+/// How one action ended. Never has typed text or the contents of a script.
+@derive(Eq, std.Show)
+pub struct Outcome {
+    /// What it was, such as `open_app "Safari"`.
+    pub action: str,
+    pub how: How,
+    /// In plain English, for the user. Empty when it worked.
+    pub reason: str,
+}
+
+@derive(Copy)
+pub struct Options {
+    /// From `settings.toml`, never from a layout: AppleScript and shell commands may run.
+    pub scripts: bool = false,
+    /// How long a shortcut, an AppleScript or a shell command may take: 60 s at most.
+    pub script_ms: u64 = 60_000,
+    /// Anything but `Auto` is for comparing by hand with `system-check`.
+    pub levels: Levels = .Auto,
+}
+
+/// How the volume and brightness sliders work.
+@derive(Copy, Eq, std.Show)
+pub enum Levels {
+    /// Presses the Mac's keys, or sets the level if that isn't allowed.
+    Auto
+    /// The same with steps of 1/16 only.
+    Whole
+    /// Always sets the level.
+    Direct
+}
+
+/// Whose bar shows the level of a slider.
+@derive(Copy, Eq, std.Show)
+pub enum Bar {
+    /// Keys are pressed, so macOS shows its own.
+    Mac
+    /// The level is set directly, and macOS shows nothing.
+    Own
+}
+
+/// Actions of the same lane run one after the other, in their order. Any number of `Free` ones run side by side.
+@derive(Copy, Eq)
+priv enum Lane {
+    /// Keys, text, media keys and windows.
+    Input
+    Open
+    Free
+    Slider
+}
+
+priv struct Job { action: bloodpad.core.Action, at: u64 }
+
+/// What a worker or a slider does now.
+priv struct Work {
+    name: str,
+    /// The macro that runs, or "".
+    macro_name: str = "",
+    lane: Lane,
+    /// The lane of the macro's current step.
+    step_lane: Option<Lane> = .None,
+    step: u64 = 0,
+    /// When the whole and when the step has to be over.
+    until: u64,
+    step_until: u64 = std.u64.MAX,
+    /// It was reported while it still ran, so its lane is free and nobody waits for it.
+    given_up: bool = false,
+    /// It only reads a level to show it, so nobody has to know when that takes too long.
+    only_reads: bool = false,
+    /// That happened. The next step of the slider says it, because nothing comes of that step.
+    unsaid: bool = false,
+}
+
+/// Slider steps that were not done yet.
+@derive(Copy)
+priv struct Pending {
+    /// All of them, added up.
+    change: f64 = 0.0,
+    /// For keys: what came since the last change of direction, and what came before it.
+    leg: f64 = 0.0,
+    before: f64 = 0.0,
+    turned: bool = false,
+    /// The hold ended before `leg`, so older steps get no more keys.
+    ended: bool = false,
+    /// The level has to be read.
+    wanted: bool = false,
+}
+
+/// Steps of one slider that presses keys. Opposite ones never wait together.
+priv struct KeySteps {
+    zone: bloodpad.core.ZoneId,
+    up: str,
+    down: str,
+    /// How many keys are to be pressed, `down` if less than 0. Never 0, and at most `MOST_KEYS` either way.
+    owed: i64,
+}
+
+/// How many steps of a slider can wait for their key. More are dropped, so it never presses keys for long after the finger.
+priv const MOST_KEYS: i64 = 10
+
+priv struct Board {
+    options: Options,
+    home: str,
+    desk: Desk,
+    macros: Vec<bloodpad.core.Macro> = [],
+    waiting: Vec<Job> = [],
+    /// First the workers, then the sliders.
+    now: Vec<Option<Work>>,
+    pending: Vec<Pending>,
+    /// One for each slider with steps that wait. The first is next, then it goes to the end.
+    key_steps: Vec<KeySteps> = [],
+    /// When the clock looks again.
+    clock_at: u64 = std.u64.MAX,
+}
+
+/// Has to be closed with `Runner.close`, unless the process exits.
+pub struct Runner {
+    priv board: Mutex<Board>,
+    /// One for each slot, as in `Board.now`.
+    priv stops: Vec<Stop>,
+    /// The last known volume and brightness as bits, or `NO_LEVEL`.
+    priv levels: Vec<Level>,
+    /// `NO_LEVEL`, `MAC_BAR` or `OWN_BAR` for each slider.
+    priv bars: Vec<Level>,
+    /// Ringing a bell wakes one task that waits for it.
+    priv work_bell: std.sync.Channel<u8>,
+    priv clock_bell: std.sync.Channel<u8>,
+    priv slider_bells: Vec<std.sync.Channel<u8>>,
+    priv outcomes: std.sync.Channel<Outcome>,
+    priv lost: Atomic<u64>,
+    priv stopping: Atomic<bool>,
+    priv alive: Atomic<u64>,
+    priv gone: std.sync.WaitFlag,
+}
+
+priv const NO_LEVEL: u64 = std.u64.MAX
+priv const MAC_BAR: u64 = 0
+priv const OWN_BAR: u64 = 1
+priv struct Level { bits: Atomic<u64> }
+
+priv fn read_level(l: Level) -> u64 { l.bits.load(.SeqCst) }
+priv fn write_level(l: Level, v: f64) { l.bits.store(v.to_bits(), .SeqCst) }
+priv fn forget_level(l: Level) { l.bits.store(NO_LEVEL, .SeqCst) }
+priv fn write_bar(l: Level, own: bool) { l.bits.store(if own { OWN_BAR } else { MAC_BAR }, .SeqCst) }
+
+/// `home` is the user's home folder, for "~/" in paths.
+pub fn Runner.new(options: Options, home: str) -> Runner {
+    let stops: Vec<Stop> = []
+    let now: Vec<Option<Work>> = []
+    for _ in 0..SLOTS {
+        stops.push(Stop.new())
+        now.push(.None)
+    }
+    let levels: Vec<Level> = []
+    let bars: Vec<Level> = []
+    let pending: Vec<Pending> = []
+    let slider_bells: Vec<std.sync.Channel<u8>> = Vec.new_linear<std.sync.Channel<u8>>()
+    for _ in 0..SLIDERS {
+        levels.push(Level { bits: Atomic.new<u64>(NO_LEVEL) })
+        bars.push(Level { bits: Atomic.new<u64>(NO_LEVEL) })
+        pending.push(Pending {})
+        slider_bells.push_linear(std.sync.Channel.new<u8>(1))
+    }
+    Runner {
+        board: Mutex.new(Board { options, home: home.clone(), desk: Desk { keys: KeyMap.us(), screens: [] }, now, pending }),
+        stops,
+        levels,
+        bars,
+        work_bell: std.sync.Channel.new<u8>(MOST_WAITING + SLOTS),
+        clock_bell: std.sync.Channel.new<u8>(1),
+        slider_bells,
+        outcomes: std.sync.Channel.new<Outcome>(MOST_OUTCOMES),
+        lost: Atomic.new<u64>(0),
+        stopping: Atomic.new<bool>(false),
+        alive: Atomic.new<u64>(0),
+        gone: std.sync.WaitFlag.new(),
+    }
+}
+
+/// Only after `Runner.run` has returned, or if it was never called.
+pub fn Runner.close(move r: Runner) {
+    let Runner { board, stops: _, levels: _, bars: _, work_bell, clock_bell, slider_bells, outcomes, lost: _, stopping: _, alive: _, gone } = move r
+    let _ = Mutex.into_inner(move board)
+    std.sync.Channel.release(move work_bell)
+    std.sync.Channel.release(move clock_bell)
+    slider_bells.drain_with({ move b => std.sync.Channel.release(move b) })
+    std.sync.Channel.release(move outcomes)
+    std.sync.WaitFlag.close(move gone)
+}
+
+/// A full bell has enough rings waiting already.
+priv fn ring(bell: std.sync.Channel<u8>) { let _ = bell.try_send(1) }
+
+/// Without scripts, a macro that already runs ends before its next script.
+pub fn Runner.set_options(r: Runner, options: Options) { r.board.with { mut b => b.options = options } }
+
+priv fn allows_scripts(r: Runner) -> bool { r.board.with { mut b => b.options.scripts } }
+
+/// Has to be called at the start and when the keyboard layout, the displays or the Dock change.
+pub fn Runner.set_desk(r: Runner, move desk: Desk) { r.board.with { mut b => b.desk = move desk } }
+
+/// The macros of the layout in use. One that already runs goes on as it was.
+pub fn Runner.set_macros(r: Runner, move macros: Vec<bloodpad.core.Macro>) { r.board.with { mut b => b.macros = move macros } }
+
+/// Puts `action` at the end of the list. When that isn't possible it says why with an `Outcome`, and returns false.
+pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action) -> bool needs { std.sys.Clock } {
+    let name = name_of(action)
+    if r.stopping.load(.SeqCst) { return false }
+    let at = std.sys.Clock.now()
+    let (problem, early) = r.board.with { mut b =>
+        let problem = if b.waiting.len() >= MOST_WAITING {
+            "too many actions are waiting, so this one was dropped"
+        } else if action is .Macro(m) && is_running(b, m) {
+            "this macro is still running, so it was not started again"
+        } else {
+            b.waiting.push(Job { action: action.clone(), at })
+            ""
+        }
+        (problem, problem.is_empty() && at.saturating_add(LONGEST_WAIT_NS) < b.clock_at)
+    }
+    // The clock ends what no worker takes.
+    if early { ring(r.clock_bell) }
+    if problem.is_empty() {
+        ring(r.work_bell)
+        return true
+    }
+    report(r, Outcome { action: name, how: .Refused, reason: problem })
+    false
+}
+
+priv fn is_running(b: Board, macro_name: str) -> bool {
+    for j in b.waiting {
+        if j.action is .Macro(m) && m == macro_name { return true }
+    }
+    for w in b.now {
+        // One that was given up has ended for the user. It does nothing more when macOS lets it go on.
+        if w is .Some(w) && !w.given_up && !macro_name.is_empty() && w.macro_name == macro_name { return true }
+    }
+    false
+}
+
+/// Adds slider steps, as `Slid` of the engine has them. Steps that come faster than macOS takes them become one change.
+/// For `Control.Keys` there is `Runner.slide_keys`; here it does nothing.
+pub fn Runner.slide(r: Runner, control: bloodpad.core.Control, steps: i64, step: f64) {
+    if control is .Keys { return }
+    let change = steps.to_f64() * step
+    if r.stopping.load(.SeqCst) || !change.is_finite() { return }
+    let at = slider_index(control)
+    let late = r.board.with { mut b =>
+        let p = b.pending[at]
+        p.change = one_way(p.change + change)
+        if p.leg * change < 0.0 {
+            p.before += p.leg
+            p.turned = true
+            p.leg = one_way(change)
+        } else {
+            p.leg = one_way(p.leg + change)
+        }
+        b.pending[at] = p
+        let late = b.now[WORKERS + at] is .Some(w) && w.unsaid
+        if late { change_work(mut b, WORKERS + at, { mut w => w.unsaid = false }) }
+        late
+    }
+    if late { report(r, Outcome { action: slider_name(control), how: .TimedOut, reason: TOO_LONG }) }
+    ring(r.slider_bells[at])
+}
+
+/// Adds steps of a slider that presses keys: `up` for each step more than 0, `down` for each one less. Both are written as in
+/// `Action.Keys`. The steps of each `zone` are kept apart. Turning around drops what still waits.
+pub fn Runner.slide_keys(r: Runner, zone: bloodpad.core.ZoneId, up: str, down: str, steps: i64) {
+    let more = std.num.clamp(steps, -MOST_KEYS, MOST_KEYS)
+    if more == 0 { return }
+    r.board.with { mut b =>
+        // Asked under the lock, so that nothing comes in after `Runner.stop` has dropped the rest.
+        if r.stopping.load(.SeqCst) { return }
+        for i in 0..b.key_steps.len() {
+            let k = b.key_steps[i]
+            if k.zone == zone && k.up == up && k.down == down {
+                let turned = (k.owed > 0) != (more > 0)
+                b.key_steps[i].owed = if turned { more } else { std.num.clamp(k.owed + more, -MOST_KEYS, MOST_KEYS) }
+                return
+            }
+        }
+        b.key_steps.push(KeySteps { zone, up: up.clone(), down: down.clone(), owed: more })
+    }
+    ring(r.slider_bells[slider_index(.Keys)])
+}
+
+/// Whether there is something to do, and not only something to read.
+priv fn has_steps(p: Pending) -> bool { p.change != 0.0 || p.leg != 0.0 }
+
+/// Nothing needs more than the whole range at once.
+priv fn one_way(change: f64) -> f64 { std.num.clamp(change, -1.0, 1.0) }
+
+/// Call it when the hold ends, after the last slide of it. Keys that still wait are not pressed any more, and the next slide
+/// starts anew.
+pub fn Runner.end_slides(r: Runner) {
+    r.board.with { mut b => b.key_steps.clear() }
+    for control in [bloodpad.core.Control.Volume, .Brightness] {
+        let at = slider_index(control)
+        r.board.with { mut b => b.pending[at] = Pending { change: b.pending[at].change, wanted: b.pending[at].wanted, ended: true } }
+        ring(r.slider_bells[at])
+    }
+}
+
+/// Whose bar shows the volume or brightness. Only `Own` needs one from the app. `None` until the slider was used or
+/// `Runner.ask_level` was answered, and always for the other sliders. It changes when the user gives or takes the permission.
+pub fn Runner.bar(r: Runner, control: bloodpad.core.Control) -> Option<Bar> {
+    match read_level(r.bars[slider_index(control)]) {
+        MAC_BAR => .Some(.Mac)
+        OWN_BAR => .Some(.Own)
+        _ => .None
+    }
+}
+
+/// Reads the volume or brightness again, for the overlay. `Runner.level` has it shortly after.
+pub fn Runner.ask_level(r: Runner, control: bloodpad.core.Control) {
+    if control is .Keys { return }
+    let at = slider_index(control)
+    r.board.with { mut b => b.pending[at].wanted = true }
+    ring(r.slider_bells[at])
+}
+
+/// The last known volume or brightness, from 0 to 1. `None` when it isn't known, and always for the other sliders.
+pub fn Runner.level(r: Runner, control: bloodpad.core.Control) -> Option<f64> {
+    let bits = read_level(r.levels[slider_index(control)])
+    if bits == NO_LEVEL { .None } else { .Some(std.f64.from_bits(bits)) }
+}
+
+priv fn slider_index(control: bloodpad.core.Control) -> u64 {
+    match control {
+        .Volume => 0
+        .Brightness => 1
+        .Scroll => 2
+        .Zoom => 3
+        .Keys => 4
+    }
+}
+
+/// Waits for the next outcome. `None` after `timeout_ns`, and when the runner has stopped and all were read.
+pub fn Runner.next_outcome(r: Runner, timeout_ns: u64) -> Option<Outcome> {
+    if r.outcomes.recv_timeout(timeout_ns) is .Ok(o) { .Some(o.clone()) } else { .None }
+}
+
+/// How many outcomes were thrown away because nobody read them.
+pub fn Runner.lost_outcomes(r: Runner) -> u64 { r.lost.load(.SeqCst) }
+
+priv fn report(r: Runner, move o: Outcome) {
+    if r.outcomes.try_send(move o) is .Err(_) { let _ = r.lost.fetch_add(1, .SeqCst) }
+}
+
+/// Ends everything that runs or waits, sliders included. Each action is reported as failed.
+pub fn Runner.cancel_all(r: Runner) {
+    let dropped = r.board.with { mut b =>
+        let out: Vec<Outcome> = []
+        for j in b.waiting { out.push(Outcome { action: name_of(j.action), how: .Failed, reason: "cancelled before it started" }) }
+        b.waiting.clear()
+        for i in 0..SLIDERS { b.pending[i] = Pending { ended: true } }
+        b.key_steps.clear()
+        for i in 0..SLOTS {
+            if give_up(mut b, i) is .Some(name) {
+                Stop.set(r.stops[i], true)
+                if i < WORKERS { out.push(Outcome { action: name, how: .Failed, reason: "cancelled" }) }
+            }
+        }
+        out
+    }
+    for o in move dropped { report(r, move o) }
+    ring(r.work_bell)
+}
+
+/// Nobody waits for what slot `at` does from now on. Its name, or `None` when it does nothing or was given up before.
+priv fn give_up(mut b: Board, at: u64) -> Option<str> {
+    let name: Option<str> = .None
+    if b.now[at] is .Some(w) && !w.given_up { name = .Some(w.name.clone()) }
+    if name is .Some(_) { change_work(mut b, at, { mut w => w.given_up = true }) }
+    name
+}
+
+priv fn change_work(mut b: Board, at: u64, change: (mut Work) -> ()) {
+    let taken = std.mem.replace(mut b.now[at], .None)
+    if move taken is .Some(w) {
+        change(mut w)
+        b.now[at] = .Some(move w)
+    }
+}
+
+/// Takes nothing new, ends what runs, and waits at most `within_ns` for all tasks to leave. False if macOS doesn't answer
+/// one of them: then `Runner.run` doesn't return, and the app has to exit without it.
+pub fn Runner.stop(r: Runner, within_ns: u64) -> bool {
+    r.stopping.store(true, .SeqCst)
+    r.cancel_all()
+    std.sync.Channel.close(r.work_bell)
+    std.sync.Channel.close(r.clock_bell)
+    for i in 0..SLIDERS { std.sync.Channel.close(r.slider_bells[i]) }
+    if r.alive.load(.SeqCst) == 0 { return true }
+    r.gone.wait_timeout(within_ns)
+}
+
+/// Does the work until `Runner.stop`. Call it once, from a task of its own.
+pub fn Runner.run(r: Runner) needs { Callbacks, System, std.sys.Clock, std.tasks.Tasks } {
+    r.alive.store(TASKS, .SeqCst)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..WORKERS { tasks.push_linear(fork { run_worker(r, i) }) }
+        tasks.push_linear(fork { run_slider(r, .Volume) })
+        tasks.push_linear(fork { run_slider(r, .Brightness) })
+        tasks.push_linear(fork { run_slider(r, .Scroll) })
+        tasks.push_linear(fork { run_slider(r, .Zoom) })
+        tasks.push_linear(fork { run_key_slider(r) })
+        r.watch()
+        tasks.drain_with({ move t => t.join_ok() })
+    }
+}
+
+/// The last thing each task does.
+priv fn leave(r: Runner) {
+    if r.alive.fetch_sub(1, .SeqCst) == 1 { r.gone.notify_all() }
+}
+
+/// Gives up what is late and reports it. Returns when to look again.
+priv fn Runner.give_up_late(r: Runner, now: u64) -> u64 {
+    let (late, next) = r.board.with { mut b =>
+        let late: Vec<Outcome> = []
+        let next: u64 = std.u64.MAX
+        for i in 0..SLOTS {
+            let reason = ""
+            let is_silent = false
+            if b.now[i] is .Some(w) && !w.given_up {
+                let until = std.num.min(w.until, w.step_until)
+                if now < until {
+                    next = std.num.min(next, until)
+                    continue
+                }
+                reason = late_reason(w, now)
+                is_silent = w.only_reads && i >= WORKERS && !has_steps(b.pending[i - WORKERS])
+            }
+            if give_up(mut b, i) is .Some(name) {
+                Stop.set(r.stops[i], true)
+                if is_silent {
+                    change_work(mut b, i, { mut w => w.unsaid = true })
+                } else {
+                    late.push(Outcome { action: name, how: .TimedOut, reason })
+                }
+            }
+        }
+        let i: u64 = 0
+        while i < b.waiting.len() {
+            let until = wanted_until(b.waiting[i])
+            if now < until {
+                next = std.num.min(next, until)
+                i += 1
+            } else if drop_waiting(mut b, i) is .Some(o) {
+                late.push(o.clone())
+            }
+        }
+        b.clock_at = next
+        (late, next)
+    }
+    let any = !late.is_empty()
+    for o in move late { report(r, move o) }
+    // A lane is free again.
+    if any { ring(r.work_bell) }
+    next
+}
+
+priv const TOO_LONG: str = "it took too long, so it was stopped"
+
+priv fn late_reason(w: Work, now: u64) -> str {
+    if w.step == 0 { return TOO_LONG }
+    if now >= w.until { "the macro took too long and was stopped at step ${w.step}" } else { "step ${w.step} took too long, so the macro was stopped" }
+}
+
+/// The clock.
+priv fn Runner.watch(r: Runner) needs { std.sys.Clock } {
+    defer leave(r)
+    while !r.stopping.load(.SeqCst) {
+        let now = std.sys.Clock.now()
+        let next = r.give_up_late(now)
+        let left = if next > now { next - now } else { 0 }
+        let _ = r.clock_bell.recv_timeout(std.num.min(left, 3600 * SECOND))
+    }
+}
+
+/// Notes what slot `at` starts to do. True if the clock has to be woken, because it would come too late.
+priv fn begin(mut b: Board, at: u64, stop: Stop, move w: Work) -> bool {
+    Stop.set(stop, false)
+    let early = w.until < b.clock_at
+    b.now[at] = .Some(move w)
+    early
+}
+
+/// Slot `at` is done. Reports `how`, unless it was given up meanwhile; then the result is false.
+priv fn finish(r: Runner, at: u64, move outcome: Option<Outcome>) -> bool {
+    let counts = r.board.with { mut b =>
+        let w = std.mem.replace(mut b.now[at], .None)
+        w is .Some(w) && !w.given_up
+    }
+    if counts && move outcome is .Some(o) { report(r, move o) }
+    counts
+}
+
+/// What an action is called in an `Outcome`. Text, keys, scripts, addresses and paths can be private.
+pub fn name_of(action: bloodpad.core.Action) -> str {
+    match action {
+        .OpenApp(name) => "open_app \"$name\""
+        .OpenUrl(_) => "open_url"
+        .OpenFile(_) => "open_file"
+        .Keys(_) => "keys"
+        .Text(_) => "text"
+        .Media(key) => "media ${word_of(key)}"
+        .Window(place) => "window \"$place\""
+        .WindowAt { .. } => "window at an own place"
+        .Shortcut(name) => "shortcut \"$name\""
+        .Applescript(_) => "applescript"
+        .Shell(_) => "shell"
+        .Macro(name) => "macro \"$name\""
+        .Callback(_) => "callback"
+    }
+}
+
+/// How a layout spells `x`, such as "play_pause".
+priv fn word_of<T: std.Json>(x: T) -> str { std.text.trim_matches(std.json.encode(x), "\"") }

@@ -1,0 +1,192 @@
+/// What the runner tests share: a fake macOS that writes down what it was asked, and can get stuck.
+namespace bloodpad.actions
+
+priv const MS: u64 = 1_000_000
+
+priv struct World {
+    log: Vec<str> = [],
+    /// The first word of the call that never returns while this is set, or "".
+    stuck: str = "",
+    /// The call that fails, in the same way.
+    broken: str = "",
+    /// How often a level was asked for.
+    reads: u64 = 0,
+    /// How long a program runs. It then ends with `status`.
+    program_ms: u64 = 0,
+    status: i32 = 0,
+    volume: f64 = 0.5,
+    brightness: f64 = 0.5,
+    /// The device rounds the volume to a multiple of this.
+    volume_grid: f64 = 0.0,
+    /// Whether volume and brightness keys can be pressed.
+    keys: bool = false,
+    muted: bool = false,
+    front: str = "com.apple.finder",
+    file: File = File { path: "/tmp/notes.txt", is_folder: false, can_run: false },
+}
+
+priv fn fake() -> Shared<Mutex<World>> { Shared.new_mutex(World {}) }
+
+priv fn set_world(f: Shared<Mutex<World>>, change: (mut World) -> ()) { f.with_mutex { mut w => change(mut w) } }
+
+/// Writes `call` down. Then it gets stuck or fails, if the world says so.
+priv fn note_call(f: Shared<Mutex<World>>, call: str) needs { std.sys.Clock } fails { Trouble } {
+    let word = call.split(" ")[0].clone()
+    set_world(f, { mut w => w.log.push(call.clone()) })
+    let broken = false
+    let stuck = true
+    while stuck {
+        set_world(f, { mut w =>
+            broken = w.broken == word
+            stuck = w.stuck == word
+        })
+        if stuck { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    if broken { fail Trouble.failed("$word is broken") }
+}
+
+priv fn front_of(f: Shared<Mutex<World>>) -> str {
+    let front = ""
+    set_world(f, { mut w => front = w.front.clone() })
+    front
+}
+
+priv fn file_of(f: Shared<Mutex<World>>) -> File {
+    let file = File { path: "", is_folder: false, can_run: false }
+    set_world(f, { mut w => file = w.file.clone() })
+    file
+}
+
+priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Clock } {
+    fn press(stroke: Stroke) fails { Trouble } { note_call(f, "press ${stroke.code} ${stroke.flags}")? }
+    fn type_text(chunk: str) fails { Trouble } { note_call(f, "type $chunk")? }
+    fn media(key: bloodpad.core.MediaKey) fails { Trouble } { note_call(f, "media ${word_of(key)}")? }
+    fn scroll(pixels: i32) fails { Trouble } { note_call(f, "scroll $pixels")? }
+    fn place(place: Place, screens: Vec<Screen>) fails { Trouble } { note_call(f, "place $place ${screens.len()}")? }
+    fn level(dial: Dial) -> f64 fails { Trouble } {
+        let level: f64 = 0.0
+        let broken = false
+        set_world(f, { mut w => w.reads += 1 })
+        let stuck = true
+        while stuck {
+            set_world(f, { mut w => stuck = w.stuck == "level" })
+            if stuck { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        set_world(f, { mut w =>
+            level = if dial == .Volume { w.volume } else { w.brightness }
+            broken = w.broken == "level"
+        })
+        if broken { fail Trouble.failed("level is broken") }
+        level
+    }
+    fn set_level(dial: Dial, to: f64) fails { Trouble } {
+        note_call(f, "set_$dial $to")?
+        set_world(f, { mut w =>
+            if dial == .Brightness {
+                w.brightness = to
+            } else {
+                w.volume = if w.volume_grid > 0.0 { (to / w.volume_grid + 0.5).floor() * w.volume_grid } else { to }
+            }
+        })
+    }
+    fn can_press() -> bool {
+        let keys = false
+        set_world(f, { mut w => keys = w.keys })
+        keys
+    }
+    fn level_key(dial: Dial, up: bool, quarter: bool) fails { Trouble } {
+        note_call(f, "key_$dial ${if up { "up" } else { "down" }} ${if quarter { "1" } else { "4" }}")?
+        let by = (if quarter { 1.0 } else { 4.0 }) / (if up { 64.0 } else { -64.0 })
+        set_world(f, { mut w =>
+            if dial == .Brightness {
+                w.brightness = std.num.clamp(w.brightness + by, 0.0, 1.0)
+            } else {
+                w.volume = std.num.clamp(w.volume + by, 0.0, 1.0)
+                if up { w.muted = false }
+            }
+        })
+    }
+    fn front_app() -> str fails { Trouble } {
+        note_call(f, "front")?
+        front_of(f)
+    }
+    fn find_file(path: str) -> File fails { Trouble } {
+        note_call(f, "find $path")?
+        file_of(f)
+    }
+    fn run(program: Program, stop: Stop) -> Ended fails { Trouble } {
+        note_call(f, "run ${program.path} ${std.text.join(program.args, "|")}${if program.input.is_empty() { "" } else { " < " }}${program.input}")?
+        let ms: u64 = 0
+        let status: i32 = 0
+        set_world(f, { mut w =>
+            ms = w.program_ms
+            status = w.status
+        })
+        for _ in 0..ms {
+            if stop.is_on() {
+                set_world(f, { mut w => w.log.push("killed") })
+                return .Stopped
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        .Exited(status)
+    }
+}
+
+priv layer FakeCallbacks(move f: Shared<Mutex<World>>): Callbacks needs { std.sys.Clock } {
+    fn call(id: str) fails { Trouble } { note_call(f, "call $id")? }
+}
+
+/// Everything macOS was asked since the last time.
+priv fn asked(f: Shared<Mutex<World>>) -> str {
+    let all = ""
+    set_world(f, { mut w => all = std.text.join(std.mem.replace(mut w.log, []), "; ") })
+    all
+}
+
+/// Waits until macOS was asked for something that starts with `call`. False after 5 s.
+priv fn saw(f: Shared<Mutex<World>>, call: str) -> bool needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        let found = false
+        set_world(f, { mut w =>
+            for l in w.log {
+                if l.starts_with(call) { found = true }
+            }
+        })
+        if found { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// The next outcome, or "nothing" after 5 s.
+priv fn ended(r: Runner) -> str {
+    let .Some(o) = r.next_outcome(5000 * MS) else { return "nothing" }
+    if o.reason.is_empty() { "${o.action}: ${word_of(o.how)}" } else { "${o.action}: ${word_of(o.how)}, ${o.reason}" }
+}
+
+/// Whether nothing more ends within 50 ms.
+priv fn is_quiet(r: Runner) -> bool { r.next_outcome(50 * MS) is .None }
+
+priv fn runner(options: Options) -> Runner { Runner.new(options, "/Users/me") }
+
+priv fn new_macro(name: str, timeout_ms: u64, move steps: Vec<bloodpad.core.Step>) -> bloodpad.core.Macro {
+    bloodpad.core.Macro { name: name.clone(), timeout_ms, steps }
+}
+
+/// Runs `body` while the runner works, then stops it. False if it doesn't stop within 5 s.
+@inline
+priv fn with_runner(f: Shared<Mutex<World>>, options: Options, body: (Runner) -> () from {}) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let r = runner(options)
+    let stopped = provide { FakeSystem(f.share()), FakeCallbacks(f.share()) } {
+        scope {
+            let t = fork { r.run() }
+            body(r)
+            let stopped = r.stop(5000 * MS)
+            t.join_ok()
+            stopped
+        }
+    }
+    Runner.close(move r)
+    stopped
+}

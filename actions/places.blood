@@ -1,0 +1,233 @@
+/// Where windows go.
+namespace bloodpad.actions
+
+@derive(Copy, Eq, std.Show)
+pub enum Place {
+    /// A part of the screen without the menu bar and the Dock, as fractions. `tall` is for one that is higher than wide.
+    Part { area: bloodpad.core.Rect, tall: bloodpad.core.Rect }
+    MaximiseHeight
+    Larger
+    Smaller
+    /// To where the window was before Bloodpad moved it.
+    Restore
+    Centre
+    MoveLeft
+    MoveRight
+    MoveUp
+    MoveDown
+    NextDisplay
+    PreviousDisplay
+    Minimise
+    Close
+    NextTab
+    PreviousTab
+    MissionControl
+    AppExpose
+    ShowDesktop
+}
+
+/// `name` is one of `core.WINDOW_PLACES`, in British or American spelling.
+pub fn Place.parse(name: str) -> Option<Place> {
+    let p = bloodpad.core.WINDOW_PLACES[bloodpad.core.window_place_at(name)?]
+    if p.area is .Some(area) { return .Some(.Part { area, tall: p.tall ?? area }) }
+    match p.name {
+        "maximise_height" => .Some(.MaximiseHeight)
+        "larger" => .Some(.Larger)
+        "smaller" => .Some(.Smaller)
+        "restore" => .Some(.Restore)
+        "centre" => .Some(.Centre)
+        "move_left" => .Some(.MoveLeft)
+        "move_right" => .Some(.MoveRight)
+        "move_up" => .Some(.MoveUp)
+        "move_down" => .Some(.MoveDown)
+        "next_display" => .Some(.NextDisplay)
+        "previous_display" => .Some(.PreviousDisplay)
+        "minimise" => .Some(.Minimise)
+        "close" => .Some(.Close)
+        "next_tab" => .Some(.NextTab)
+        "previous_tab" => .Some(.PreviousTab)
+        "mission_control" => .Some(.MissionControl)
+        "app_expose" => .Some(.AppExpose)
+        "show_desktop" => .Some(.ShowDesktop)
+        _ => .None
+    }
+}
+
+/// A place of the user's own, in percent.
+pub fn Place.own(x: f64, y: f64, width: f64, height: f64) -> Place {
+    let area = bloodpad.core.Rect { x: x / 100.0, y: y / 100.0, w: width / 100.0, h: height / 100.0 }
+    .Part { area, tall: area }
+}
+
+/// Tabs have no call of their own. ctrl+tab changes them in nearly every app.
+pub fn Place.keys(p: Place) -> Option<Stroke> {
+    match p {
+        .NextTab => .Some(Stroke { code: 0x30, flags: CTRL })
+        .PreviousTab => .Some(Stroke { code: 0x30, flags: CTRL | SHIFT })
+        _ => .None
+    }
+}
+
+priv fn part_of(r: bloodpad.core.Rect, part: bloodpad.core.Rect) -> bloodpad.core.Rect {
+    bloodpad.core.Rect { x: r.x + r.w * part.x, y: r.y + r.h * part.y, w: r.w * part.w, h: r.h * part.h }
+}
+
+priv fn overlap(a: bloodpad.core.Rect, b: bloodpad.core.Rect) -> f64 {
+    let w = std.num.min(a.x + a.w, b.x + b.w) - std.num.max(a.x, b.x)
+    let h = std.num.min(a.y + a.h, b.y + b.h) - std.num.max(a.y, b.y)
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
+/// The display that shows most of `window`, or the first one.
+priv fn screen_of(window: bloodpad.core.Rect, screens: Vec<Screen>) -> u64 {
+    let best: u64 = 0
+    let most: f64 = 0.0
+    for i in 0..screens.len() {
+        let area = overlap(window, screens[i].full)
+        if area > most {
+            most = area
+            best = i
+        }
+    }
+    best
+}
+
+/// Where a window on `from` goes on `to`: at the same place in proportion, no larger than the display.
+priv fn carried(window: bloodpad.core.Rect, from: bloodpad.core.Rect, to: bloodpad.core.Rect) -> bloodpad.core.Rect {
+    let w = std.num.min(window.w, to.w)
+    let h = std.num.min(window.h, to.h)
+    let x = share(window.x - from.x, from.w - window.w) * (to.w - w)
+    let y = share(window.y - from.y, from.h - window.h) * (to.h - h)
+    bloodpad.core.Rect { x: to.x + x, y: to.y + y, w, h }
+}
+
+/// `part` of `whole`, from 0 to 1.
+priv fn share(part: f64, whole: f64) -> f64 { if whole > 0.0 { std.num.clamp(part / whole, 0.0, 1.0) } else { 0.0 } }
+
+/// `Larger` and `Smaller` change width and height by this part of the screen.
+priv const SIZE_STEP: f64 = 0.1
+/// `Smaller` stops at this part of the screen.
+priv const SMALLEST: f64 = 0.2
+/// Points. Closer than this is the same.
+priv const SAME: f64 = 1.0
+/// Points. An app that takes sizes in steps, such as a terminal, may differ by less than this from what was asked.
+priv const SIZE_GRID: f64 = 40.0
+
+/// `window` with another size around the same middle, but inside `free`.
+priv fn sized(window: bloodpad.core.Rect, w: f64, h: f64, free: bloodpad.core.Rect) -> bloodpad.core.Rect {
+    inside(bloodpad.core.Rect { x: window.x + (window.w - w) / 2.0, y: window.y + (window.h - h) / 2.0, w, h }, free)
+}
+
+/// One side of a window after one step. It doesn't jump to a limit that it is beyond already.
+priv fn stepped(side: f64, whole: f64, by: f64) -> f64 {
+    if by > 0.0 { std.num.max(side, std.num.min(side + whole * by, whole)) } else { std.num.min(side, std.num.max(side + whole * by, whole * SMALLEST)) }
+}
+
+/// `r` moved, and made smaller if it has to be, so that all of it is in `free`.
+priv fn inside(r: bloodpad.core.Rect, free: bloodpad.core.Rect) -> bloodpad.core.Rect {
+    let w = std.num.min(r.w, free.w)
+    let h = std.num.min(r.h, free.h)
+    bloodpad.core.Rect { x: kept_in(r.x, w, free.x, free.w), y: kept_in(r.y, h, free.y, free.h), w, h }
+}
+
+/// Where a side of length `side` starts, so that it is between `from` and `from + room`. If it is too long, the start counts.
+priv fn kept_in(at: f64, side: f64, from: f64, room: f64) -> f64 { std.num.max(from, std.num.min(at, from + room - side)) }
+
+/// Where `window` goes, or `None` when this place doesn't move it or there is nowhere to move it. Always inside a screen.
+/// `Restore` depends on more than this, see `back_to`.
+pub fn Place.target(p: Place, window: bloodpad.core.Rect, screens: Vec<Screen>) -> Option<bloodpad.core.Rect> {
+    if screens.is_empty() { return .None }
+    let at = screen_of(window, screens)
+    let free = screens[at].free
+    match p {
+        .Part { area, tall } => .Some(inside(part_of(free, if free.h > free.w { tall } else { area }), free))
+        .MaximiseHeight => .Some(inside(bloodpad.core.Rect { y: free.y, h: free.h, ..window }, free))
+        .Larger => .Some(sized(window, stepped(window.w, free.w, SIZE_STEP), stepped(window.h, free.h, SIZE_STEP), free))
+        .Smaller => .Some(sized(window, stepped(window.w, free.w, -SIZE_STEP), stepped(window.h, free.h, -SIZE_STEP), free))
+        .MoveLeft => .Some(inside(bloodpad.core.Rect { x: free.x, ..window }, free))
+        .MoveRight => .Some(inside(bloodpad.core.Rect { x: free.x + free.w - window.w, ..window }, free))
+        .MoveUp => .Some(inside(bloodpad.core.Rect { y: free.y, ..window }, free))
+        .MoveDown => .Some(inside(bloodpad.core.Rect { y: free.y + free.h - window.h, ..window }, free))
+        .Centre => {
+            let w = std.num.min(window.w, free.w)
+            let h = std.num.min(window.h, free.h)
+            .Some(bloodpad.core.Rect { x: free.x + (free.w - w) / 2.0, y: free.y + (free.h - h) / 2.0, w, h })
+        }
+        .NextDisplay => carried_by(1, window, at, screens)
+        .PreviousDisplay => carried_by(screens.len() - 1, window, at, screens)
+        _ => .None
+    }
+}
+
+/// To the display that is `by` after the one at `at`.
+priv fn carried_by(by: u64, window: bloodpad.core.Rect, at: u64, screens: Vec<Screen>) -> Option<bloodpad.core.Rect> {
+    if screens.len() < 2 { return .None }
+    .Some(carried(window, screens[at].free, screens[(at + by) % screens.len()].free))
+}
+
+/// Where a window belongs that was to go to `to` but got the size of `got`, because its app has a smallest or a fixed size. Where
+/// `to` lies at an edge of the screen it stays there, otherwise its middle counts. All of the window is on the screen, if it fits.
+pub fn fitted(to: bloodpad.core.Rect, got: bloodpad.core.Rect, screens: Vec<Screen>) -> bloodpad.core.Rect {
+    if screens.is_empty() { return got }
+    let free = screens[screen_of(to, screens)].free
+    bloodpad.core.Rect { x: fitted_side(to.x, to.w, got.w, free.x, free.w), y: fitted_side(to.y, to.h, got.h, free.y, free.h), w: got.w, h: got.h }
+}
+
+priv fn fitted_side(at: f64, wanted: f64, side: f64, from: f64, room: f64) -> f64 {
+    let is_free = at - from >= SAME && from + room - at - wanted >= SAME
+    kept_in(if is_free { at + (wanted - side) / 2.0 } else { at }, side, from, room)
+}
+
+/// Points. The mouse can take hold of a window if so much of its title bar can be seen.
+priv const TITLE_W: f64 = 100.0
+priv const TITLE_H: f64 = 28.0
+
+/// Where a window goes back to: exactly `before`, even if that sticks out, as long as it can be moved by hand there. Otherwise into the
+/// screen it was on, or into the first one if that is gone.
+pub fn back_to(before: bloodpad.core.Rect, screens: Vec<Screen>) -> Option<bloodpad.core.Rect> {
+    if screens.is_empty() { return .None }
+    let seen: f64 = 0.0
+    for s in screens {
+        // A title bar can lie on two displays.
+        if before.y >= s.free.y - SAME && before.y + TITLE_H <= s.free.y + s.free.h {
+            seen += std.num.max(0.0, std.num.min(before.x + before.w, s.free.x + s.free.w) - std.num.max(before.x, s.free.x))
+        }
+    }
+    if seen > 0.0 && seen >= std.num.min(before.w, TITLE_W) { return .Some(before) }
+    .Some(inside(before, screens[screen_of(before, screens)].free))
+}
+
+/// Whether all of `window` is on one screen, but for rounding.
+pub fn is_on_screen(window: bloodpad.core.Rect, screens: Vec<Screen>) -> bool { screens.any({ s => is_same_place(inside(window, s.free), window) }) }
+
+/// Whether two places of a window are the same, but for rounding.
+pub fn is_same_place(a: bloodpad.core.Rect, b: bloodpad.core.Rect) -> bool {
+    is_near(a.x, b.x) && is_near(a.y, b.y) && is_near(a.w, b.w) && is_near(a.h, b.h)
+}
+priv fn is_near(a: f64, b: f64) -> bool { (a - b).abs() <= 2.0 * SAME }
+
+/// What is remembered about one window that Bloodpad moved, for `Restore`. Never its title.
+@derive(Eq, std.Show)
+pub struct Moved {
+    /// Where the user had it.
+    pub before: bloodpad.core.Rect,
+    /// Where Bloodpad put it, and where it then was. An app that rounds sizes makes a difference, now or a little later.
+    pub asked: bloodpad.core.Rect,
+    pub got: bloodpad.core.Rect,
+}
+
+/// Whether the window is still where Bloodpad left it. If not, the user moved it, and `before` no longer counts.
+pub fn Moved.still_counts(m: Moved, now: bloodpad.core.Rect) -> bool { is_same_place(now, m.got) || is_same_place(now, m.asked) }
+
+/// The size that a window at `now` gets when it is asked for the one of `to`. A side that the app refused the last time stays as it is,
+/// unless the new wish goes the other way. A small difference may only be rounding, so then only the same wish counts as refused. Only
+/// width and height count.
+pub fn Moved.likely_size(m: Moved, now: bloodpad.core.Rect, to: bloodpad.core.Rect) -> bloodpad.core.Rect {
+    bloodpad.core.Rect { w: likely_side(m.asked.w, m.got.w, now.w, to.w), h: likely_side(m.asked.h, m.got.h, now.h, to.h), ..to }
+}
+
+priv fn likely_side(asked: f64, got: f64, now: f64, to: f64) -> f64 {
+    let is_refused = !is_near(asked, got) && is_near(now, got) && (to - got) * (asked - got) >= 0.0
+        && ((asked - got).abs() >= SIZE_GRID || is_near(to, asked))
+    if is_refused { now } else { to }
+}

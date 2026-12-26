@@ -1,0 +1,175 @@
+/// Checks what an action opens or types before anything sees it.
+namespace bloodpad.actions
+
+/// The kinds of address that `open_url` opens. Others could start any app with any request, or a call.
+pub const URL_SCHEMES: [str; 5] = ["https", "http", "mailto", "maps", "x-apple.systempreferences"]
+
+/// What `open_file` opens while scripts are off, because these are only shown or played. Left out on purpose: web pages,
+/// XML and SVG (a browser runs the scripts in them), older Office files (macros), archives, and files that name another
+/// place, such as .webloc and .m3u.
+pub const SAFE_ENDINGS: [str; 47] = [
+    "txt", "text", "md", "markdown", "rtf", "log", "csv", "tsv", "json", "yaml", "yml", "toml",
+    "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "pages", "numbers", "key",
+    "png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "avif", "tif", "tiff", "bmp",
+    "mp3", "m4a", "aac", "wav", "aif", "aiff", "flac",
+    "mp4", "m4v", "mov", "avi", "mkv", "mpg", "mpeg",
+]
+
+priv const SCRIPTS_SWITCH: str = "turn on \"scripts\" in the settings of Bloodpad"
+priv const SCRIPTS_OFF: str = "scripts are turned off: $SCRIPTS_SWITCH to allow this"
+/// Longer texts are cut when a message quotes them.
+priv const LONGEST_QUOTE: u64 = 40
+
+priv const LONGEST_NAME: u64 = 1024
+priv const LONGEST_URL: u64 = 8192
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        let n = c
+        if n < 32 || (n >= 127 && n < 160) { return true }
+    }
+    false
+}
+
+/// A name that is handed to a program as one argument. One that starts with "-" could pass for an option.
+priv fn check_name(what: str, name: str) fails { Trouble } {
+    if name.trim().is_empty() { fail Trouble.refused("$what has no name") }
+    if name.len() > LONGEST_NAME || has_control(name) || name.starts_with("-") { fail Trouble.refused("this can't be the name of $what") }
+}
+
+/// Fails unless `url` has one of URL_SCHEMES.
+pub fn check_url(url: str) fails { Trouble } {
+    if url.len() > LONGEST_URL || has_control(url) || url.contains(" ") {
+        fail Trouble.refused("this is not a complete web address: it has spaces or is too long")
+    }
+    let colon = url.find(":") ?? 0
+    if colon == 0 { fail Trouble.refused("this is not a complete web address: it has to start with https://") }
+    let scheme = std.text.lower(url[..colon])
+    for s in URL_SCHEMES {
+        if s == scheme { return }
+    }
+    fail Trouble.refused("Bloodpad doesn't open addresses of this kind, only ${std.text.join(URL_SCHEMES.to_vec(), ", ")}")
+}
+
+/// The full path for a path of a layout, which starts with "/" or "~/".
+pub fn full_path(path: str, home: str) -> str fails { Trouble } {
+    if has_control(path) || path.len() > LONGEST_NAME { fail Trouble.refused("this can't be the path of a file") }
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return "$home${path[1..]}" }
+    if !path.starts_with("/") { fail Trouble.refused("the path of a file has to start with / or ~/") }
+    path.clone()
+}
+
+/// Where Safari is. /System/Cryptexes/App is a link, so a resolved path has the second form.
+priv const APPLE_APPS: [str; 2] = ["/System/Cryptexes/App/System/Applications/", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/"]
+
+/// Fails unless opening `f` can only show it. For use while scripts are off.
+pub fn check_file(f: File, home: str) fails { Trouble } {
+    let name = std.text.lower(f.path[(last_slash(f.path))..])
+    let dot = last_byte(name, '.')
+    let ending = if dot is .Some(at) { name[at + 1..].clone() } else { "" }
+    if f.redirects { fail Trouble.refused("this file decides itself what opens. To open it anyway, $SCRIPTS_SWITCH") }
+    if f.is_folder {
+        if ending == "app" {
+            for place in ["/Applications/", "/System/Applications/", "$home/Applications/", APPLE_APPS[0], APPLE_APPS[1]] {
+                if f.path.starts_with(place) { return }
+            }
+            fail Trouble.refused("this app is not in an Applications folder. Use open_app with its name, or $SCRIPTS_SWITCH")
+        }
+        if f.is_package { fail Trouble.refused("this is more than a folder. To open it anyway, $SCRIPTS_SWITCH") }
+        return
+    }
+    // Terminal runs a program called ".txt", because that name has no ending. With a real one the bit means nothing:
+    // every file on an exFAT or SMB drive has it.
+    if f.can_run && (dot ?? 0) == 0 { fail Trouble.refused("this file is a program. To open it anyway, $SCRIPTS_SWITCH") }
+    for e in SAFE_ENDINGS {
+        if e == ending { return }
+    }
+    fail Trouble.refused("files of this kind could run something. To open it anyway, $SCRIPTS_SWITCH")
+}
+
+/// `text` for a message, cut if it is long.
+priv fn quote(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == LONGEST_QUOTE { return "$out..." }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+priv fn last_slash(path: str) -> u64 { if last_byte(path, '/') is .Some(at) { at + 1 } else { 0 } }
+
+priv fn last_byte(text: str, byte: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == byte { found = .Some(i) }
+    }
+    found
+}
+
+/// Whether `name` could be a bundle id such as "com.apple.Safari". "zoom.us" could be one too, but is a name.
+pub fn may_be_bundle_id(name: str) -> bool {
+    if !name.contains(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b == '.' || b == '-' || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+    }
+    true
+}
+
+/// A keyboard event holds at most this much text, in UTF-16 units.
+pub const CHUNK_UNITS: u64 = 20
+
+/// One part of a typed text.
+@derive(Eq, std.Show)
+pub enum Typed { Chunk(str), Return, Tab }
+
+/// Cuts `text` into parts that fit one event each. A character is only cut if it alone is too long, such as an emoji
+/// of many parts. Lines end with the Return key. Other control characters are left out.
+pub fn typed_parts(text: str) -> Vec<Typed> {
+    let out: Vec<Typed> = []
+    let chunk = ""
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let piece: view str = text[at..end]
+        at = end
+        if piece == "\n" || piece == "\r\n" || piece == "\r" || piece == "\t" {
+            push_chunk(mut out, mut chunk, mut units)
+            out.push(if piece == "\t" { .Tab } else { .Return })
+            continue
+        }
+        if has_control(piece) { continue }
+        let more = units_in(piece)
+        if units + more > CHUNK_UNITS { push_chunk(mut out, mut chunk, mut units) }
+        if more <= CHUNK_UNITS {
+            chunk.push(piece)
+            units += more
+            continue
+        }
+        for c in piece.chars() {
+            let wide: u64 = if c > 0xffff { 2 } else { 1 }
+            if units + wide > CHUNK_UNITS { push_chunk(mut out, mut chunk, mut units) }
+            std.text.push_char(mut chunk, c)
+            units += wide
+        }
+    }
+    push_chunk(mut out, mut chunk, mut units)
+    out
+}
+
+priv fn push_chunk(mut out: Vec<Typed>, mut chunk: str, mut units: u64) {
+    if !chunk.is_empty() { out.push(.Chunk(std.mem.replace(mut chunk, ""))) }
+    units = 0
+}
+
+/// How many UTF-16 units `text` takes.
+pub fn units_in(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}

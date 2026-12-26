@@ -1,0 +1,248 @@
+namespace bloodpad.actions
+
+test "keys, text, media keys and windows keep their order" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Keys("cmd+c")) && r.submit(.Text("hello")) && r.submit(.Media(.PlayPause))
+            assert r.submit(.Window("next_tab")) && r.submit(.Window("left_half"))
+            assert ended(r) == "keys: ok" && ended(r) == "text: ok" && ended(r) == "media play_pause: ok"
+            assert ended(r) == "window \"next_tab\": ok" && ended(r) == "window \"left_half\": ok"
+        })
+    }
+    assert asked(f) == "press 8 1048576; type hello; media play_pause; press 48 262144; place ${Place.parse("left_half") ?? Place.Close} 0"
+    f.release_mutex()
+}
+
+test "a stuck action holds up only its own kind" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "place" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Window("left_half")) && saw(f, "place")
+            assert r.submit(.Keys("a")) && r.submit(.OpenApp("Safari")) && r.submit(.Callback("7"))
+            r.slide(.Volume, 1, 0.1)
+            let first = ended(r)
+            let second = ended(r)
+            assert first == "open_app \"Safari\": ok" || second == "open_app \"Safari\": ok"
+            assert first == "callback: ok" || second == "callback: ok"
+            assert saw(f, "set_Dial.Volume 0.6") && !asked(f).contains("press")
+            set_world(f, { mut w => w.stuck = "" })
+            assert ended(r) == "window \"left_half\": ok" && ended(r) == "keys: ok"
+        })
+    }
+    f.release_mutex()
+}
+
+test "an action over its time is reported, and others go on although it never returns" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "press" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Keys("a")) && r.submit(.Media(.Next))
+            assert ended(r) == "keys: timed_out, it took too long, so it was stopped"
+            assert ended(r) == "media next: ok"
+            // The late one is not reported a second time.
+            set_world(f, { mut w => w.stuck = "" })
+            assert is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}
+
+test "programs over their time are stopped" {
+    let f = fake()
+    set_world(f, { mut w => w.program_ms = 60_000 })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options { scripts: true, script_ms: 100 }, { r =>
+            assert r.submit(.Shell("sleep 60")) && r.submit(.Shortcut("Lights"))
+            let both = "${ended(r)}; ${ended(r)}"
+            assert both.contains("shell: timed_out") && both.contains("shortcut \"Lights\": timed_out")
+            assert saw(f, "killed")
+        })
+    }
+    f.release_mutex()
+}
+
+test "a full list drops the newest and says so" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "type" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Text("secret")) && saw(f, "type")
+            for _ in 0..MOST_WAITING { assert r.submit(.Media(.Next)) }
+            assert !r.submit(.Keys("a"))
+            assert ended(r) == "keys: refused, too many actions are waiting, so this one was dropped"
+            set_world(f, { mut w => w.stuck = "" })
+            assert ended(r) == "text: ok"
+            for _ in 0..MOST_WAITING { assert ended(r) == "media next: ok" }
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+        })
+    }
+    f.release_mutex()
+}
+
+test "outcomes that nobody reads are counted, not kept" {
+    let r = runner(Options {})
+    provide { std.sys.Clock.Live } {
+        for _ in 0..MOST_WAITING { assert r.submit(.Keys("a")) }
+        for _ in 0..MOST_OUTCOMES + 3 { assert !r.submit(.Keys("a")) }
+    }
+    assert r.lost_outcomes() == 3
+    Runner.close(move r)
+}
+
+test "what waited too long is not started" {
+    let f = fake()
+    let r = runner(Options {})
+    provide { std.sys.Clock.Test, FakeSystem(f.share()), FakeCallbacks(f.share()) } {
+        assert r.submit(.Keys("a"))
+        std.sys.Clock.Test.advance(std.time.nanos(LONGEST_WAIT_NS + 1))
+        assert r.submit(.Keys("b"))
+        let .Some(job) = take_job(r, 0) else { assert false; return }
+        assert job.action == .Keys("b") && ended(r) == "keys: timed_out, it waited too long for others, so it was not started"
+    }
+    Runner.close(move r)
+    f.release_mutex()
+}
+
+test "cancel in every state" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            // Nothing to cancel.
+            r.cancel_all()
+            assert is_quiet(r)
+            // One that is stuck and one that waits for it. The new one runs, although the old one never returned.
+            set_world(f, { mut w => w.stuck = "press" })
+            assert r.submit(.Keys("a")) && saw(f, "press") && r.submit(.Keys("b"))
+            r.cancel_all()
+            let both = "${ended(r)}; ${ended(r)}"
+            assert both.contains("keys: failed, cancelled before it started") && both.contains("keys: failed, cancelled;") || both.ends_with("keys: failed, cancelled")
+            assert r.submit(.Media(.Next)) && ended(r) == "media next: ok"
+            // Cancelling again reports nothing again.
+            r.cancel_all()
+            assert is_quiet(r)
+            set_world(f, { mut w => w.stuck = "" })
+            assert is_quiet(r)
+            // A program is killed.
+            set_world(f, { mut w => w.program_ms = 60_000 })
+            assert r.submit(.OpenApp("Safari")) && saw(f, "run")
+            r.cancel_all()
+            assert ended(r) == "open_app \"Safari\": failed, cancelled" && saw(f, "killed")
+        })
+    }
+    f.release_mutex()
+}
+
+test "stopping while busy ends programs and macros, and reports each once" {
+    let f = fake()
+    set_world(f, { mut w => w.program_ms = 60_000 })
+    let r = runner(Options { scripts: true })
+    r.set_macros([new_macro("slow", 60_000, [.Wait(60_000)])])
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeSystem(f.share()), FakeCallbacks(f.share()) } {
+        scope {
+            let t = fork { r.run() }
+            assert r.submit(.Shell("sleep 60")) && r.submit(.Macro("slow")) && saw(f, "run")
+            assert r.stop(5000 * MS)
+            t.join_ok()
+        }
+        assert !r.submit(.Keys("a"))
+    }
+    let both = "${ended(r)}; ${ended(r)}"
+    assert both.contains("shell: failed, cancelled") && both.contains("macro \"slow\": failed, cancelled") && is_quiet(r)
+    assert asked(f).ends_with("killed")
+    Runner.close(move r)
+    f.release_mutex()
+}
+
+test "stopping doesn't wait for a call that never returns" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "press" })
+    let r = runner(Options {})
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeSystem(f.share()), FakeCallbacks(f.share()) } {
+        scope {
+            let t = fork { r.run() }
+            assert r.submit(.Keys("a")) && saw(f, "press")
+            let from = std.sys.Clock.now()
+            assert !r.stop(100 * MS)
+            assert std.sys.Clock.now() - from < 3000 * MS
+            assert ended(r) == "keys: failed, cancelled"
+            // Only so that the test can end.
+            set_world(f, { mut w => w.stuck = "" })
+            t.join_ok()
+        }
+    }
+    Runner.close(move r)
+    f.release_mutex()
+}
+
+test "a runner that never ran, or was stopped first, closes" {
+    let r = runner(Options {})
+    assert r.stop(0)
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeSystem(f.share()), FakeCallbacks(f.share()) } { r.run() }
+    f.release_mutex()
+    Runner.close(move r)
+}
+
+test "stop and cancel at any moment lose nothing" {
+    for round in 0..40 {
+        let f = fake()
+        let r = runner(Options {})
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeSystem(f.share()), FakeCallbacks(f.share()) } {
+            scope {
+                let t = fork { r.run() }
+                let sent: u64 = 0
+                let told: u64 = 0
+                for i in 0..10 {
+                    if r.submit(if i % 2 == 0 { .Media(.Next) } else { .OpenApp("Safari") }) { sent += 1 }
+                    r.slide(.Volume, 1, 0.01)
+                    if i == round % 10 { r.cancel_all() }
+                }
+                // Some rounds let the workers go on for a moment first.
+                if round % 3 == 0 && r.next_outcome(1 * MS) is .Some(_) { told += 1 }
+                assert r.stop(5000 * MS)
+                t.join_ok()
+                while r.next_outcome(0) is .Some(_) { told += 1 }
+                assert told == sent
+            }
+        }
+        Runner.close(move r)
+        f.release_mutex()
+    }
+}
+
+test "a file is judged by where it leads, and only while scripts are off" {
+    let f = fake()
+    set_world(f, { mut w => w.file = File { path: "/tmp/real.command", is_folder: false, can_run: false } })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.OpenFile("/tmp/link.txt"))
+            let said = ended(r)
+            assert said.starts_with("open_file: refused") && said.contains("turn on \"scripts\" in the settings") && !said.contains("real")
+            assert asked(f) == "find /tmp/link.txt"
+            r.set_options(Options { scripts: true })
+            assert r.submit(.OpenFile("/tmp/link.txt")) && ended(r) == "open_file: ok"
+            assert asked(f) == "find /tmp/link.txt; run /usr/bin/open /tmp/real.command"
+        })
+    }
+    f.release_mutex()
+}
+
+test "when no worker comes back, what waits is reported" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "run" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options { script_ms: 30 }, { r =>
+            for _ in 0..WORKERS { assert r.submit(.Shortcut("x")) }
+            for _ in 0..WORKERS { assert ended(r).starts_with("shortcut \"x\": timed_out") }
+            assert r.submit(.Keys("a")) && is_quiet(r)
+            let .Some(o) = r.next_outcome(LONGEST_WAIT_NS + 2 * SECOND) else { assert false; return }
+            assert o.action == "keys" && o.how == .TimedOut && o.reason.contains("open it again")
+            set_world(f, { mut w => w.stuck = "" })
+        })
+    }
+    assert !asked(f).contains("press")
+    f.release_mutex()
+}

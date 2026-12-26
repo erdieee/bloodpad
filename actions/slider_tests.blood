@@ -1,0 +1,211 @@
+namespace bloodpad.actions
+
+priv fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(v) { (v - b).abs() < 0.000001 } else { false } }
+
+/// Waits until `control` is at `level`.
+priv fn reaches(r: Runner, control: bloodpad.core.Control, level: f64) -> bool needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        if near(r.level(control), level) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "volume and brightness follow the steps, and can be read" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.level(.Volume) is .None
+            r.ask_level(.Volume)
+            assert reaches(r, .Volume, 0.5) && asked(f) == ""
+            r.slide(.Volume, 3, 0.02)
+            r.slide(.Brightness, -5, 0.02)
+            assert reaches(r, .Volume, 0.56) && reaches(r, .Brightness, 0.4)
+            r.slide(.Volume, 1000, 1.0)
+            r.slide(.Brightness, -1000, 1.0)
+            assert reaches(r, .Volume, 1.0) && reaches(r, .Brightness, 0.0) && is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}
+
+test "steps that come while macOS is busy become one change" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "set_Dial.Volume" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 1, 0.01)
+            assert saw(f, "set_Dial.Volume")
+            for _ in 0..200 { r.slide(.Volume, 1, 0.001) }
+            // The others don't wait for it.
+            r.slide(.Brightness, 1, 0.1)
+            assert reaches(r, .Brightness, 0.6)
+            set_world(f, { mut w => w.stuck = "" })
+            assert reaches(r, .Volume, 0.71)
+        })
+    }
+    assert asked(f).split("set_Dial.Volume").len() == 3
+    f.release_mutex()
+}
+
+test "a stuck slider is reported once, and what came meanwhile is forgotten" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "set_Dial.Volume" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 1, 0.1)
+            assert ended(r) == "slider volume: timed_out, it took too long, so it was stopped"
+            r.slide(.Volume, 1, 0.3)
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+            set_world(f, { mut w => w.stuck = "" })
+            assert is_quiet(r)
+            r.ask_level(.Volume)
+            assert reaches(r, .Volume, 0.6) && is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}
+
+test "small steps add up on a device with coarse ones, and a change by others counts" {
+    let f = fake()
+    set_world(f, { mut w => w.volume_grid = 0.0625 })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            for i in 1..=10 {
+                r.slide(.Volume, 1, 0.01)
+                assert reaches(r, .Volume, 0.5 + i.to_f64() * 0.01)
+            }
+            set_world(f, { mut w => w.volume = 0.0 })
+            r.slide(.Volume, 1, 0.01)
+            assert reaches(r, .Volume, 0.01)
+        })
+    }
+    f.release_mutex()
+}
+
+test "scroll and zoom keep what is too little" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Scroll, -2, 0.02)
+            assert saw(f, "scroll -96") && asked(f) == "scroll -96"
+            r.slide(.Zoom, 4, 0.02)
+            assert is_quiet(r) && asked(f) == ""
+            r.slide(.Zoom, 4, 0.02)
+            // cmd+shift+= is cmd+plus on the US layout.
+            assert saw(f, "press 24 1179648")
+            r.slide(.Zoom, -20, 0.02)
+            assert saw(f, "press 27 1048576") && r.level(.Zoom) is .None && r.level(.Scroll) is .None && is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}
+
+test "the same slider problem is reported once, bad steps are ignored" {
+    let f = fake()
+    set_world(f, { mut w => w.broken = "level" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            for bad in [std.f64.NAN, std.f64.INFINITY] { r.slide(.Brightness, 1, bad) }
+            r.slide(.Brightness, std.i64.MIN, 1.0e200)
+            r.slide(.Volume, 1, 0.1)
+            let both = "${ended(r)}; ${ended(r)}"
+            assert both.contains("slider volume: failed, level is broken") && both.contains("slider brightness: failed, level is broken")
+            for _ in 0..3 {
+                r.slide(.Volume, 1, 0.1)
+                assert is_quiet(r)
+            }
+            set_world(f, { mut w => w.volume = std.f64.NAN; w.broken = "" })
+            r.slide(.Volume, 1, 0.1)
+            assert ended(r).contains("makes no sense")
+        })
+    }
+    assert asked(f) == ""
+    f.release_mutex()
+}
+
+/// Waits until the volume isn't known.
+priv fn forgets(r: Runner) -> bool needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        if r.level(.Volume) is .None { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a level that is only read to be shown never makes a problem" {
+    for keys in [false, true] {
+        let f = fake()
+        set_world(f, { mut w => w.keys = keys })
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options {}, { r =>
+                r.ask_level(.Volume)
+                assert reaches(r, .Volume, 0.5)
+                // The sound moves to a display that can't be read, and every hold asks for the level.
+                set_world(f, { mut w => w.broken = "level" })
+                for _ in 0..3 {
+                    r.ask_level(.Volume)
+                    r.ask_level(.Brightness)
+                    assert forgets(r) && is_quiet(r)
+                }
+                if !keys {
+                    // A real step still says it, but not again after the next hold.
+                    r.slide(.Volume, 1, 0.1)
+                    assert ended(r) == "slider volume: failed, level is broken"
+                    r.ask_level(.Volume)
+                    assert is_quiet(r)
+                    r.slide(.Volume, 1, 0.1)
+                    assert is_quiet(r)
+                }
+                set_world(f, { mut w =>
+                    w.volume = std.f64.NAN
+                    w.broken = ""
+                })
+                r.ask_level(.Volume)
+                assert is_quiet(r) && r.level(.Volume) is .None
+                set_world(f, { mut w => w.volume = 0.25 })
+                r.ask_level(.Volume)
+                assert reaches(r, .Volume, 0.25)
+            })
+        }
+        assert asked(f) == ""
+        f.release_mutex()
+    }
+}
+
+/// Waits until macOS was asked for a level since the last time.
+priv fn has_read(f: Shared<Mutex<World>>) -> bool needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        let reads: u64 = 0
+        set_world(f, { mut w => reads = std.mem.replace(mut w.reads, 0) })
+        if reads != 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a level that is only read to be shown can hang without a report, but not a step" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "level" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.ask_level(.Volume)
+            assert has_read(f) && r.next_outcome(SLIDER_NS + 500 * MS) is .None
+            // Nothing comes of this step, so now it is said, once.
+            r.slide(.Volume, 1, 0.1)
+            assert ended(r) == "slider volume: timed_out, it took too long, so it was stopped"
+            r.slide(.Volume, 1, 0.1)
+            assert is_quiet(r)
+            // Here the step comes while the read is not late yet.
+            r.ask_level(.Brightness)
+            assert has_read(f)
+            r.slide(.Brightness, 1, 0.1)
+            assert is_quiet(r) && ended(r) == "slider brightness: timed_out, it took too long, so it was stopped"
+            set_world(f, { mut w => w.stuck = "" })
+            assert is_quiet(r) && asked(f) == ""
+            r.slide(.Volume, 1, 0.1)
+            assert reaches(r, .Volume, 0.6) && is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}

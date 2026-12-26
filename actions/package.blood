@@ -1,0 +1,6 @@
+/// Runs actions, macros and sliders on their own tasks, each with a time limit. No macOS calls: those are behind `System`.
+Package {
+    name: "bloodpad.actions"
+    caps: [.Clock, .Scheduler]
+    deps: [Dep { name: "bloodpad.core" }]
+}

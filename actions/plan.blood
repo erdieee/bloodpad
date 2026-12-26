@@ -1,0 +1,162 @@
+/// Turns an action into what has to be done, or says what is wrong with it. Nothing is done here.
+namespace bloodpad.actions
+
+priv enum Plan {
+    Press(Stroke)
+    Type(Vec<Typed>)
+    Media(bloodpad.core.MediaKey)
+    Arrange(Place)
+    /// Runs `first`, and `second` if that fails. `problem` is for the user if both do.
+    Start { first: Program, second: Option<Program> = .None, problem: str, script: bool = false }
+    /// Without scripts, only what `check_file` lets through. `home` is for that.
+    OpenFile { path: str, home: str }
+    Call(str)
+}
+
+/// A step of a macro: a wait, or a plan that may depend on the app in front.
+priv struct MacroStep {
+    wait_ms: u64 = 0,
+    app: str = "",
+    plan: Option<Plan> = .None,
+    lane: Lane = .Free,
+    limit: u64 = 0,
+}
+
+/// A copy of what a plan depends on, so that nobody waits for the lock while it is made.
+priv struct Setup { options: Options, home: str, desk: Desk }
+
+/// The text of a shell command comes from standard input, so that other users can't see it in the list of processes. It
+/// is read to its end first, so the command itself finds nothing left there.
+priv const RUN_INPUT: str = "eval \"$$(/bin/cat)\""
+
+priv fn plan_for(action: bloodpad.core.Action, b: Setup) -> Plan fails { Trouble } {
+    match action {
+        .Keys(keys) => .Press(parse_keys(keys, b.desk.keys)?)
+        .Text(text) => .Type(typed_parts(text))
+        .Media(key) => .Media(key)
+        .Window(name) => {
+            let .Some(place) = Place.parse(name) else {
+                fail Trouble.refused("there is no window place called \"${quote(name)}\"")
+            }
+            if place.keys() is .Some(stroke) { .Press(stroke) } else { .Arrange(place) }
+        }
+        .WindowAt { x, y, width, height } => {
+            let wrong = bloodpad.core.own_place_problems(x, y, width, height)
+            if !wrong.is_empty() { fail Trouble.refused("${wrong[0].path} of this window place: ${wrong[0].reason}") }
+            .Arrange(Place.own(x, y, width, height))
+        }
+        .OpenApp(name) => plan_app(name)?
+        .OpenUrl(url) => {
+            check_url(url)?
+            .Start { first: open_with(["-u", url.clone()]), problem: "macOS could not open this address" }
+        }
+        .OpenFile(path) => .OpenFile { path: full_path(path, b.home)?, home: b.home.clone() }
+        .Shortcut(name) => {
+            check_name("a shortcut", name)?
+            .Start {
+                first: Program { path: "/usr/bin/shortcuts", args: ["run", name.clone()] },
+                problem: "the shortcut ended with an error, or there is none with this name",
+            }
+        }
+        .Applescript(source) => {
+            if !b.options.scripts { fail Trouble.refused(SCRIPTS_OFF) }
+            // From standard input, so that other users can't see it in the list of processes.
+            .Start {
+                first: Program { path: "/usr/bin/osascript", args: ["-"], input: source.clone(), folder: b.home.clone() },
+                problem: "the AppleScript ended with an error",
+                script: true,
+            }
+        }
+        .Shell(command) => {
+            if !b.options.scripts { fail Trouble.refused(SCRIPTS_OFF) }
+            // The shell would leave it out and run something else.
+            if command.contains("\u{0}") { fail Trouble.refused("the shell command contains a NUL character, so it was not run") }
+            .Start {
+                first: Program { path: "/bin/sh", args: ["-c", RUN_INPUT], input: command.clone(), folder: b.home.clone() },
+                problem: "the shell command ended with an error",
+                script: true,
+            }
+        }
+        .Macro(_) => fail Trouble.refused("a macro can't run a macro")
+        .Callback(id) => .Call(id.clone())
+    }
+}
+
+priv fn open_with(args: [str]) -> Program { Program { path: "/usr/bin/open", args: args.to_vec(), folder: "/" } }
+
+/// Whether `open_app` takes this as the name or the bundle id of an app. Not whether there is one.
+pub fn may_be_app(name: str) -> bool { (try plan_app(name)) is .Ok(_) }
+
+priv fn plan_app(name: str) -> Plan fails { Trouble } {
+    check_name("an app", name)?
+    // A path could name an app that nobody installed, and an app can be a shell script. ":" separates folders in old paths.
+    if name.contains("/") || name.contains(":") { fail Trouble.refused("open_app takes the name or the bundle id of an app, not a path") }
+    let by_name = open_with(["-a", name.clone()])
+    let problem = "macOS found no app called \"$name\", or could not open it"
+    if may_be_bundle_id(name) { return .Start { first: open_with(["-b", name.clone()]), second: .Some(by_name), problem } }
+    .Start { first: by_name, problem }
+}
+
+priv fn plan_macro(m: bloodpad.core.Macro, b: Setup) -> Vec<MacroStep> fails { Trouble } {
+    let out: Vec<MacroStep> = []
+    for step in m.steps {
+        try {
+            out.push(match step {
+                .Wait(ms) => MacroStep { wait_ms: std.num.clamp(ms, 1, LONGEST_MACRO_MS) }
+                .Run(action) => plan_step("", action, b)?
+                .IfApp { app, action } => plan_step(app, action, b)?
+            })
+        } catch {
+            Trouble { how, reason } => fail Trouble { how, reason: "nothing was done, because of step ${out.len() + 1}: $reason" }
+        }
+    }
+    out
+}
+
+priv fn plan_step(app: str, action: bloodpad.core.Action, b: Setup) -> MacroStep fails { Trouble } {
+    MacroStep { app: app.clone(), plan: .Some(plan_for(action, b)?), lane: lane_of(action), limit: limit_of(action, b.options) }
+}
+
+/// Does it. Looks at `stop` wherever it can. Whether scripts are allowed is asked again right before one would start.
+priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+    check_stop(stop)?
+    match plan {
+        .Press(stroke) => System.press(stroke)?
+        .Type(parts) => {
+            for part in parts {
+                check_stop(stop)?
+                match part {
+                    .Chunk(text) => System.type_text(text)?
+                    .Return => System.press(Stroke { code: 0x24, flags: 0 })?
+                    .Tab => System.press(Stroke { code: 0x30, flags: 0 })?
+                }
+                std.sys.Clock.sleep(std.time.millis(TYPING_MS))
+            }
+        }
+        .Media(key) => System.media(key)?
+        .Arrange(place) => System.place(place, screens)?
+        .Start { first, second, problem, script } => {
+            if script && !allows_scripts(r) { fail Trouble.refused(SCRIPTS_OFF) }
+            if run_well(first, stop)? { return }
+            if second is .Some(p) && run_well(p, stop)? { return }
+            fail Trouble.failed(problem)
+        }
+        .OpenFile { path, home } => {
+            let file = System.find_file(path)?
+            if !allows_scripts(r) { check_file(file, home)? }
+            if !run_well(open_with([file.path.clone()]), stop)? { fail Trouble.failed("macOS could not open this file") }
+        }
+        .Call(id) => Callbacks.call(id)?
+    }
+}
+
+/// Whether the program ended without an error.
+priv fn run_well(p: Program, stop: Stop) -> bool needs { System } fails { Trouble } {
+    match System.run(p, stop)? {
+        .Exited(code) => code == 0
+        .Killed => false
+        .Stopped => fail Trouble.failed("stopped")
+    }
+}
+
+priv fn check_stop(stop: Stop) fails { Trouble } { if stop.is_on() { fail Trouble.failed("stopped") } }

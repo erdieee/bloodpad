@@ -1,0 +1,184 @@
+/// Turns "cmd+shift+t" into a key code and flags.
+namespace bloodpad.actions
+
+/// CGEventFlags. `ARROW` and `EXTRA` are what real keyboards add for arrow keys, and for F keys, Home and the like.
+/// Some shortcuts of macOS, such as ctrl+left, only answer to them.
+pub const SHIFT: u64 = 0x2_0000
+pub const CTRL: u64 = 0x4_0000
+pub const OPTION: u64 = 0x8_0000
+pub const CMD: u64 = 0x10_0000
+pub const FN: u64 = 0x80_0000
+priv const ARROW: u64 = 0xa0_0000
+priv const EXTRA: u64 = 0x80_0000
+
+/// A key that types `char` when `shift` is as given.
+@derive(Copy, Eq, std.Show)
+pub struct KeyChar { pub char: u32, pub code: u16, pub shift: bool }
+
+/// Where the characters are on the keyboard layout in use. Characters are in lower case.
+@derive(Eq)
+pub struct KeyMap {
+    pub plain: Vec<KeyChar>,
+    /// The same with Cmd held: some layouts change then, and Russian or Greek ones give Latin letters.
+    pub with_cmd: Vec<KeyChar>,
+}
+
+/// The key codes of the US layout in their order: Events.h, kVK_ANSI_*. A space means that the code is something else.
+priv const US_PLAIN: str = "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `"
+priv const US_SHIFTED: str = "ASDFHGZXCV BQWERYT!@#$^%+(&_*)}OU{IP LJ\"K:|<?NM>  ~"
+
+/// The US layout, which is also used for characters that the layout in use doesn't have.
+pub fn KeyMap.us() -> KeyMap {
+    let plain: Vec<KeyChar> = []
+    push_row(mut plain, US_PLAIN, false)
+    push_row(mut plain, US_SHIFTED, true)
+    KeyMap { with_cmd: plain.clone(), plain }
+}
+
+priv fn push_row(mut out: Vec<KeyChar>, row: str, shift: bool) {
+    let code: u16 = 0
+    for c in row.chars() {
+        let low = std.text.lower_char(c)
+        // Letters are in both rows and need no Shift.
+        if low != ' ' && !out.any({ k => k.char == low }) { out.push(KeyChar { char: low, code, shift }) }
+        code += 1
+    }
+}
+
+priv fn find_char(keys: Vec<KeyChar>, char: u32) -> Option<KeyChar> {
+    for k in keys {
+        if k.char == char && !k.shift { return .Some(k) }
+    }
+    for k in keys {
+        if k.char == char { return .Some(k) }
+    }
+    .None
+}
+
+/// The key that gives `char`, if possible without Shift.
+pub fn KeyMap.find(m: KeyMap, char: u32, cmd: bool) -> Option<KeyChar> {
+    if cmd && find_char(m.with_cmd, char) is .Some(k) { return .Some(k) }
+    if find_char(m.plain, char) is .Some(k) { return .Some(k) }
+    find_char(KeyMap.us().plain, char)
+}
+
+/// Events.h, kVK_*. These are at the same place on every layout.
+priv fn named_key(name: str) -> Option<Stroke> {
+    let (code, flags): (u16, u64) = match name {
+        "return" | "enter" => (0x24, 0)
+        "tab" => (0x30, 0)
+        "space" => (0x31, 0)
+        "delete" | "backspace" => (0x33, 0)
+        "escape" | "esc" => (0x35, 0)
+        "forward_delete" => (0x75, EXTRA)
+        "home" => (0x73, EXTRA)
+        "end" => (0x77, EXTRA)
+        "page_up" => (0x74, EXTRA)
+        "page_down" => (0x79, EXTRA)
+        "left" => (0x7b, ARROW)
+        "right" => (0x7c, ARROW)
+        "down" => (0x7d, ARROW)
+        "up" => (0x7e, ARROW)
+        "f1" => (0x7a, EXTRA)
+        "f2" => (0x78, EXTRA)
+        "f3" => (0x63, EXTRA)
+        "f4" => (0x76, EXTRA)
+        "f5" => (0x60, EXTRA)
+        "f6" => (0x61, EXTRA)
+        "f7" => (0x62, EXTRA)
+        "f8" => (0x64, EXTRA)
+        "f9" => (0x65, EXTRA)
+        "f10" => (0x6d, EXTRA)
+        "f11" => (0x67, EXTRA)
+        "f12" => (0x6f, EXTRA)
+        "f13" => (0x69, EXTRA)
+        "f14" => (0x6b, EXTRA)
+        "f15" => (0x71, EXTRA)
+        "f16" => (0x6a, EXTRA)
+        "f17" => (0x40, EXTRA)
+        "f18" => (0x4f, EXTRA)
+        "f19" => (0x50, EXTRA)
+        "f20" => (0x5a, EXTRA)
+        _ => return .None
+    }
+    .Some(Stroke { code, flags })
+}
+
+/// Names for characters that are hard to read in "cmd++".
+priv fn named_char(name: str) -> Option<u32> {
+    match name {
+        "plus" => .Some('+')
+        "minus" => .Some('-')
+        "equal" => .Some('=')
+        "comma" => .Some(',')
+        "period" => .Some('.')
+        "slash" => .Some('/')
+        _ => .None
+    }
+}
+
+priv fn modifier_flag(name: str) -> Option<u64> {
+    match name {
+        "cmd" | "command" => .Some(CMD)
+        "option" | "opt" | "alt" => .Some(OPTION)
+        "shift" => .Some(SHIFT)
+        "ctrl" | "control" => .Some(CTRL)
+        "fn" => .Some(FN)
+        _ => .None
+    }
+}
+
+/// Any number of modifiers and one key, joined with "+". Upper and lower case mean the same.
+///
+/// Limits: a character that needs Option on the layout in use, such as "[" on a German keyboard, is pressed where the
+/// US layout has it. Keys that only exist on some keyboards, the number pad and lone modifiers have no name.
+pub fn parse_keys(text: str, map: KeyMap) -> Stroke fails { Trouble } {
+    let (flags, key) = split_keys(text)?
+    if named_key(key) is .Some(k) { return Stroke { code: k.code, flags: k.flags | flags } }
+    let char = named_char(key) ?? only_char(key) ?? 0
+    let .Some(k) = map.find(char, flags & CMD != 0) else { fail no_key(key) }
+    Stroke { code: k.code, flags: if k.shift { flags | SHIFT } else { flags } }
+}
+
+/// Why `text` can't be pressed on any keyboard. A character may only be missing on the layout in use, so each one passes here.
+pub fn keys_problem(text: str) -> Option<str> {
+    match try split_keys(text) {
+        .Err(t) => .Some(t.reason.clone()),
+        .Ok((_, key)) => if named_key(key) is .Some(_) || named_char(key) is .Some(_) || only_char(key) is .Some(_) { .None } else { .Some(no_key(key).reason) },
+    }
+}
+
+priv fn no_key(name: str) -> Trouble { Trouble.refused("there is no key called \"${quote(name)}\"") }
+
+/// The flags of the modifiers, and the name of the key after them.
+priv fn split_keys(text: str) -> (u64, str) fails { Trouble } {
+    let low = std.text.lower(text.trim())
+    let parts: Vec<str> = []
+    for p in low.split("+") { parts.push(p.trim()) }
+    // "cmd++" and "+" end in the plus key, which leaves two empty parts.
+    if parts.len() >= 2 && parts[parts.len() - 1].is_empty() && parts[parts.len() - 2].is_empty() {
+        parts.truncate(parts.len() - 2)
+        parts.push("plus")
+    }
+    let flags: u64 = 0
+    let key = parts[parts.len() - 1].clone()
+    for i in 0..parts.len() - 1 {
+        let .Some(flag) = modifier_flag(parts[i]) else {
+            fail Trouble.refused("\"${quote(text)}\" has one key too many, or \"${quote(parts[i])}\" is misspelled: use cmd, option, shift, ctrl or fn, then one key")
+        }
+        flags |= flag
+    }
+    if key.is_empty() { fail Trouble.refused("\"${quote(text)}\" names no key") }
+    if modifier_flag(key) is .Some(_) { fail Trouble.refused("\"${quote(text)}\" needs a key after the modifiers") }
+    (flags, key)
+}
+
+/// The character of a text that has just one.
+priv fn only_char(text: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for c in text.chars() {
+        if found is .Some(_) { return .None }
+        found = .Some(c)
+    }
+    found
+}

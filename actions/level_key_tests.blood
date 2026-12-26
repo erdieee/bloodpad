@@ -1,0 +1,282 @@
+/// Volume and brightness by the Mac's own keys, on a pretend Mac.
+namespace bloodpad.actions
+
+priv fn with_keys() -> Shared<Mutex<World>> {
+    let f = fake()
+    set_world(f, { mut w => w.keys = true })
+    f
+}
+
+/// Waits until no key was pressed for a while, and gives the volume in 1/64.
+priv fn settled(f: Shared<Mutex<World>>) -> f64 needs { std.sys.Clock } {
+    let seen: u64 = 0
+    let same: u64 = 0
+    let volume: f64 = 0.0
+    for _ in 0..2000 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let now: u64 = 0
+        set_world(f, { mut w =>
+            now = w.log.len()
+            volume = w.volume
+        })
+        same = if now == seen { same + 1 } else { 0 }
+        seen = now
+        if same == 8 { break }
+    }
+    volume * 64.0
+}
+
+/// How many of `call` macOS was asked for since the last time.
+priv fn count_of(all: str, call: str) -> u64 { all.split(call).len() - 1 }
+
+test "steps become quarter keys, and macOS shows its bar" {
+    let f = with_keys()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.bar(.Volume) is .None
+            r.ask_level(.Volume)
+            assert reaches(r, .Volume, 0.5) && r.bar(.Volume) == .Some(.Mac) && asked(f) == ""
+            // 3 steps of 2 % are 3.84 keys, 5 are 6.4.
+            r.slide(.Volume, 3, 0.02)
+            r.slide(.Brightness, -5, 0.02)
+            assert reaches(r, .Volume, 0.5 + 4.0 / 64.0) && reaches(r, .Brightness, 0.5 - 6.0 / 64.0)
+            let all = asked(f)
+            assert count_of(all, "key_Dial.Volume up 1") == 4 && count_of(all, "key_Dial.Brightness down 1") == 6
+            assert !all.contains("set_") && !all.contains(" 4") && is_quiet(r)
+            assert r.bar(.Brightness) == .Some(.Mac) && r.bar(.Scroll) is .None && r.bar(.Zoom) is .None
+        })
+    }
+    f.release_mutex()
+}
+
+/// Slides without tasks: each part is done with all its keys before the next one comes. Gives the keys that were pressed.
+priv fn keys_for(f: Shared<Mutex<World>>, parts: Vec<f64>) -> f64 needs { System } {
+    let s = Slide {}
+    for part in parts {
+        let p = Pending { change: part, leg: part }
+        for _ in 0..200 {
+            if (try turn_by_key(mut s, .Volume, p, false, 1)) is .Err(_) { break }
+            p = Pending {}
+            if nearest(s.owed) == 0.0 { break }
+        }
+    }
+    let all = asked(f)
+    count_of(all, "up 1").to_f64() - count_of(all, "down 1").to_f64()
+}
+
+test "a slow and a fast slide over the same way end at the same level" {
+    let f = with_keys()
+    let ways: Vec<(u64, f64)> = [(7, 0.02), (9, 0.01), (20, 0.003), (11, 0.0125), (5, 0.0078125), (30, 0.001), (3, 0.1)]
+    provide { std.sys.Clock.Live, FakeSystem(f.share()) } {
+        for (steps, step) in ways {
+            for way in [1.0f64, -1.0] {
+                // Far from both ends.
+                set_world(f, { mut w => w.volume = 0.5 })
+                let all = steps.to_f64() * step * way
+                let fast = keys_for(f, [all])
+                assert (fast - all * 64.0).abs() <= 0.500_001
+                for part in 1..=steps {
+                    set_world(f, { mut w => w.volume = 0.5 })
+                    let parts: Vec<f64> = []
+                    let left = steps
+                    while left > 0 {
+                        let now = std.num.min(left, part)
+                        parts.push(now.to_f64() * step * way)
+                        left -= now
+                    }
+                    assert keys_for(f, parts) == fast
+                }
+            }
+        }
+    }
+    f.release_mutex()
+}
+
+test "slowly there and back ends where it began" {
+    let f = with_keys()
+    provide { std.sys.Clock.Live, FakeSystem(f.share()) } {
+        for step in [0.02f64, 0.003, 0.0078125] {
+            let parts: Vec<f64> = []
+            for way in [1.0f64, -1.0, -1.0, 1.0] {
+                for _ in 0..9 { parts.push(step * way) }
+            }
+            assert keys_for(f, parts) == 0.0
+        }
+    }
+    f.release_mutex()
+}
+
+test "a long slide takes its time" {
+    let f = with_keys()
+    set_world(f, { mut w => w.volume = 0.0 })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            let from = std.sys.Clock.now()
+            for _ in 0..500 { r.slide(.Volume, 1, 0.02) }
+            assert reaches(r, .Volume, 1.0)
+            assert std.sys.Clock.now() - from >= 63 * KEY_GAP_MS.to_u64() * MS
+            // At the end of the range nothing is left over that would have to be slid back first.
+            assert is_quiet(r) && count_of(asked(f), "key_Dial.Volume up 1") == 64
+            r.slide(.Volume, 5, 0.02)
+            // One key still shows the bar.
+            assert settled(f) == 64.0 && asked(f) == "key_Dial.Volume up 1"
+            r.slide(.Volume, -1, 0.02)
+            assert settled(f) == 63.0
+        })
+    }
+    f.release_mutex()
+}
+
+test "turning around drops the keys that wait" {
+    let f = with_keys()
+    set_world(f, { mut w => w.stuck = "key_Dial.Volume" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 10, 1.0 / 64.0)
+            assert saw(f, "key_Dial.Volume up")
+            // Also what came while the first key was on its way.
+            r.slide(.Volume, 10, 1.0 / 64.0)
+            r.slide(.Volume, -3, 1.0 / 64.0)
+            set_world(f, { mut w => w.stuck = "" })
+            assert settled(f) == 30.0
+            assert asked(f) == "key_Dial.Volume up 1; key_Dial.Volume down 1; key_Dial.Volume down 1; key_Dial.Volume down 1"
+        })
+    }
+    f.release_mutex()
+}
+
+test "the end of the hold drops the keys that wait and the part of a key" {
+    let f = with_keys()
+    set_world(f, { mut w => w.stuck = "key_Dial.Volume" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 21, 0.5 / 64.0)
+            assert saw(f, "key_Dial.Volume up")
+            r.slide(.Volume, 4, 1.0 / 64.0)
+            r.end_slides()
+            set_world(f, { mut w => w.stuck = "" })
+            assert settled(f) == 33.0
+            // Less than half a key, twice. Without the end between them it would be one.
+            r.slide(.Volume, 1, 0.4 / 64.0)
+            r.end_slides()
+            r.slide(.Volume, 1, 0.4 / 64.0)
+            assert settled(f) == 33.0
+            // The next hold can begin before the slider has noticed the end.
+            r.slide(.Volume, 1, 0.4 / 64.0)
+            assert settled(f) == 34.0
+        })
+    }
+    f.release_mutex()
+}
+
+test "cancel and stop drop the keys that wait" {
+    let f = with_keys()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 30, 1.0 / 64.0)
+            assert saw(f, "key_Dial.Volume up")
+            r.cancel_all()
+            assert settled(f) < 45.0
+            let _ = asked(f)
+            r.slide(.Volume, -30, 1.0 / 64.0)
+            assert saw(f, "key_Dial.Volume down")
+        })
+    }
+    assert count_of(asked(f), "key_") < 15
+    f.release_mutex()
+}
+
+/// Waits until this bar shows the volume.
+priv fn shown_by(r: Runner, bar: Bar) -> bool needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        if r.bar(.Volume) == .Some(bar) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "without the permission the level is set, and the app has to show it" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 1, 0.02)
+            assert reaches(r, .Volume, 0.52) && r.bar(.Volume) == .Some(.Own) && asked(f).starts_with("set_Dial.Volume 0.52")
+            // The user gives it, and takes it away again.
+            set_world(f, { mut w => w.keys = true })
+            r.slide(.Volume, 1, 1.0 / 64.0)
+            assert saw(f, "key_Dial.Volume up 1") && r.bar(.Volume) == .Some(.Mac)
+            set_world(f, { mut w => w.keys = false })
+            r.ask_level(.Volume)
+            assert shown_by(r, .Own) && reaches(r, .Volume, 0.52 + 1.0 / 64.0) && is_quiet(r)
+            // The end of the hold doesn't take back what is set directly.
+            r.slide(.Brightness, 1, 0.1)
+            r.end_slides()
+            assert reaches(r, .Brightness, 0.6)
+        })
+    }
+    f.release_mutex()
+}
+
+test "mute ends as with the real keys" {
+    let f = with_keys()
+    set_world(f, { mut w => w.muted = true })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 1, 1.0 / 64.0)
+            assert settled(f) == 33.0 && asked(f) == "key_Dial.Volume up 1"
+        })
+    }
+    let muted = true
+    set_world(f, { mut w => muted = w.muted })
+    assert !muted
+    f.release_mutex()
+}
+
+test "an output that can't be read still gets its keys" {
+    let f = with_keys()
+    set_world(f, { mut w => w.broken = "level" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 2, 1.0 / 64.0)
+            assert settled(f) == 34.0 && is_quiet(r) && r.level(.Volume) is .None
+        })
+    }
+    f.release_mutex()
+}
+
+test "a key that fails or never returns is reported once" {
+    let f = with_keys()
+    set_world(f, { mut w => w.broken = "key_Dial.Volume" })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.slide(.Volume, 20, 0.02)
+            assert ended(r) == "slider volume: failed, key_Dial.Volume is broken" && is_quiet(r)
+            assert asked(f) == "key_Dial.Volume up 1"
+            set_world(f, { mut w =>
+                w.broken = ""
+                w.stuck = "key_Dial.Volume"
+            })
+            r.slide(.Volume, 20, 0.02)
+            assert ended(r) == "slider volume: timed_out, it took too long, so it was stopped"
+            set_world(f, { mut w => w.stuck = "" })
+            assert is_quiet(r) && settled(f) == 33.0
+        })
+    }
+    f.release_mutex()
+}
+
+test "the other ways, for comparing by hand" {
+    let f = with_keys()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options { levels: .Whole }, { r =>
+            // 10 % are 1.6 keys.
+            r.slide(.Volume, 5, 0.02)
+            assert settled(f) == 40.0 && asked(f) == "key_Dial.Volume up 4; key_Dial.Volume up 4" && r.bar(.Volume) == .Some(.Mac)
+        })
+        assert with_runner(f, Options { levels: .Direct }, { r =>
+            r.slide(.Volume, -1, 0.125)
+            assert saw(f, "set_Dial.Volume 0.5") && r.bar(.Volume) == .Some(.Own) && !asked(f).contains("key_")
+        })
+    }
+    f.release_mutex()
+}
