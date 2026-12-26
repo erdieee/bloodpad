@@ -1,0 +1,323 @@
+/// Garbage with fixed seeds: whatever goes in, nothing traps and what comes out makes sense.
+namespace bloodpad.core
+
+/// Splitmix64, so that a seed always gives the same inputs.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice) -> u64 {
+    d.state += 0x9e37_79b9_7f4a_7c15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// From 0 up to but not including `n`.
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+priv fn Dice.part(mut d: Dice) -> f64 { d.below(1_000_001).to_f64() / 1_000_000.0 }
+
+priv fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+priv const HOSTILE: [f64; 12] = [
+    std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.MAX, std.f64.MIN, std.f64.MIN_POSITIVE, -0.0, 0.0, -1.0, 1.05, 2.0, 1.0e18,
+]
+
+/// Mostly from 0 to 1, now and then anything.
+priv fn Dice.number(mut d: Dice, bad_percent: u64) -> f64 {
+    if d.chance(bad_percent) { HOSTILE[d.below(12)] } else { d.part() }
+}
+
+priv fn random_zone(mut d: Dice, bad: u64) -> Zone {
+    let kinds = [Kind.Slider, .Button, .Draw]
+    let presses = [Press.Any, .Any, .Light, .Firm]
+    Zone {
+        name: "z",
+        kind: kinds[d.below(3)],
+        rect: Rect { x: d.number(bad) * 0.3, y: d.number(bad) * 0.3, w: 0.3 + d.number(bad) * 0.7, h: 0.3 + d.number(bad) * 0.7 },
+        fingers: if d.chance(bad) { 0 } else if d.chance(70) { 1 } else { 2 + d.below(2) },
+        press: presses[d.below(4)],
+        controls: if d.chance(bad) { .None } else if d.chance(30) { .Some(.Keys) } else { .Some(.Scroll) },
+        step: d.number(bad) * 0.1,
+        sensitivity: d.number(bad) * 4.0,
+        fine: d.chance(50),
+        reverse: d.chance(50),
+        ticks: d.chance(50),
+        action: if d.chance(bad) { .None } else { .Some(.Media(.Next)) },
+        // No file has them together with a firm press or without a button, but the engine takes everything.
+        double: if d.chance(30) { .Some(.Media(.Previous)) } else { .None },
+        long: if d.chance(30) { .Some(.Media(.Mute)) } else { .None },
+    }
+}
+
+priv fn random_layout(mut d: Dice, bad: u64) -> Layout {
+    let one = [random_zone(mut d, bad) for _ in 0..d.below(8)]
+    let two = [random_zone(mut d, bad) for _ in 0..8u64]
+    let l = layout([layer("one", [.Fn], move one), layer("two", [.Fn, .LeftOption], move two)])
+    let change = LayerChange { name: "one", remove: [], zones: [ZoneChange { name: "z", kind: .Some(.Draw) }], shapes: [] }
+    l.apps.push(App { name: "a", bundle_id: "a", layers: [change] })
+    l
+}
+
+priv fn random_settings(mut d: Dice, bad: u64) -> Settings {
+    if !d.chance(bad) { return Settings {} }
+    Settings {
+        pad_width_mm: d.number(50) * 100.0,
+        pad_height_mm: d.number(50) * 100.0,
+        landing_ns: if d.chance(50) { 0 } else { std.u64.MAX },
+        move_mm: d.number(50),
+        share_mm: d.number(50) * 5.0,
+        share_ns: d.roll() >> d.below(64),
+        tap_mm: d.number(50) * 10.0,
+        tap_ns: d.roll() >> d.below(64),
+        double_gap_ns: d.roll() >> d.below(64),
+        double_ns: d.roll() >> d.below(64),
+        long_ns: d.roll() >> d.below(64),
+        jump_mm: d.number(50) * 100.0,
+        lost_ns: d.roll() >> d.below(64),
+        palm_size: d.number(50) * 5.0,
+        palm_width: d.number(50) * 50.0,
+        firm: FirmLevel { on: d.number(50), off: d.number(50) },
+        fine_mm_per_s: d.number(50),
+        fine_least: d.number(50),
+        speed_weight: d.number(50),
+        tick_gap_ns: d.roll() >> d.below(64),
+        point_mm: d.number(50),
+        stroke_points: d.below(20),
+    }
+}
+
+/// The contacts wander, come and go. `bad` is the share of garbage in percent.
+priv fn random_frame(mut d: Dice, mut contacts: Vec<Contact>, turn: u64, bad: u64) {
+    if d.chance(2) { contacts.clear() }
+    if d.chance(3) && !contacts.is_empty() { contacts.truncate(contacts.len() - 1) }
+    for c in mut contacts {
+        // One finger in eight rests, the others go in circles.
+        let pace = if c.id % 8 == 0 { 0.0 } else { 0.02 }
+        let way = c.id.to_f64() + turn.to_f64() * 0.2
+        c.at = Point {
+            x: limited(c.at.x + std.f64.sin(way) * pace + d.part() * 0.002, 0.0, 1.0),
+            y: limited(c.at.y + std.f64.cos(way) * pace + d.part() * 0.002, 0.0, 1.0),
+        }
+        if d.chance(5) { c.pressure = d.part() * 2.0 }
+        c.size = 1.0
+        if d.chance(1) { c.size = 9.0 }
+        if d.chance(bad) { c.at.x = d.number(100) }
+        if d.chance(bad) { c.pressure = d.number(100) }
+        if d.chance(bad) { c.width = d.number(100) }
+        if d.chance(bad) { c.id = d.below(5).to_i32() }
+    }
+    let most: u64 = if d.chance(bad) { 20 } else if d.chance(3) { 3 } else { 1 }
+    while contacts.len() < most && d.chance(60) {
+        contacts.push(finger(d.below(if d.chance(bad * 4) { 6 } else { 1_000_000 }).to_i32(), d.part(), d.part()))
+    }
+}
+
+priv fn random_keys(mut d: Dice) -> Mods {
+    match d.below(6) {
+        0 | 1 => Mods.none(),
+        2 | 3 => Mods.of([.Fn]),
+        4 => Mods.of([.Fn, .LeftOption]),
+        _ => Mods.of([MODIFIERS[d.below(9)], MODIFIERS[d.below(9)]]),
+    }
+}
+
+/// What has to be true after every step.
+@derive(Copy)
+priv struct Watcher { open: Option<u64>, drawing: Option<ZoneId>, points: u64, seen: u64 }
+
+priv fn Watcher.check(mut w: Watcher, e: Engine, box: Outbox, most_points: u64) {
+    assert box.events.len() <= 128 && box.live.touches.len() <= 16
+    for o in box.events {
+        w.seen += 1
+        match o {
+            .LayerOpened(layer) => {
+                assert w.open is .None && w.drawing is .None && e.layer(layer) is .Some(_)
+                w.open = .Some(layer)
+            },
+            .LayerClosed { layer, .. } => {
+                assert w.open == .Some(layer) && w.drawing is .None
+                w.open = .None
+            },
+            .Slid { zone, steps, .. } => assert w.open == .Some(zone.layer) && e.zone(zone) is .Some(_) && steps != 0 && steps.abs() <= 1000,
+            .HapticTick => assert w.open is .Some(_),
+            .Pressed { zone, action, how } => {
+                assert w.open == .Some(zone.layer)
+                let want: Option<Action> = if e.zone(zone) is .Some(z) {
+                    match how {
+                        .Single => z.action.clone(),
+                        .Double => z.double.clone(),
+                        .Long => z.long.clone(),
+                    }
+                } else {
+                    .None
+                }
+                assert want == .Some(action.clone())
+            },
+            .StrokeStarted { zone, at } => {
+                assert w.open == .Some(zone.layer) && w.drawing is .None && at.on_pad() == .Some(at)
+                w.drawing = .Some(zone)
+                w.points = 1
+            },
+            .StrokePoint(at) => {
+                assert w.drawing is .Some(_) && at.on_pad() == .Some(at)
+                w.points += 1
+                assert w.points <= std.num.max(most_points, 1)
+            },
+            .StrokeEnded { zone, .. } => {
+                assert w.drawing == .Some(zone)
+                w.drawing = .None
+            },
+        }
+    }
+    assert box.live.layer == w.open
+    // No tap waits for longer than its layer.
+    if w.open is .None { assert e.pad.waiting is .None }
+}
+
+priv fn random_time(mut d: Dice, now: u64, bad: u64) -> u64 {
+    if d.chance(bad) { return d.roll() >> d.below(64) }
+    now.saturating_add(d.below(16) * TEST_MS)
+}
+
+/// Runs `count` random inputs, checks every step, and answers how much came out.
+priv fn check_garbage(seed: u64, bad: u64, count: u64) -> u64 {
+    let d = Dice { state: seed }
+    let settings = random_settings(mut d, bad * 4)
+    let most_points = settings.stroke_points
+    let e = Engine.new(random_layout(mut d, bad), move settings)
+    let box = Outbox.new()
+    let w = Watcher { open: .None, drawing: .None, points: 0, seen: 0 }
+    let contacts: Vec<Contact> = []
+    let now: u64 = 1000 * TEST_MS
+    for turn in 0..count {
+        now = random_time(mut d, now, bad)
+        let event: Event = .Tick
+        let roll = d.below(400)
+        if roll < 380 {
+            random_frame(mut d, mut contacts, turn, bad)
+            event = .Frame(contacts.clone())
+        } else if roll < 390 {
+            event = .Keys(random_keys(mut d))
+        } else if roll < 392 {
+            event = if d.chance(50) { .OtherKey } else { .HoldRevoked }
+        } else if roll < 394 {
+            event = .FrontApp(if d.chance(50) { "a" } else { "b" })
+        } else if roll < 395 {
+            e.replace_layout(random_layout(mut d, bad))
+        }
+        let is_all_up = if event is .Keys(held) { held.is_empty() } else { false }
+        e.step(Input { at_ns: now, event }, mut box)
+        w.check(e, box, most_points)
+        if is_all_up { assert w.open is .None }
+    }
+    e.step(Input { at_ns: now, event: .Keys(Mods.none()) }, mut box)
+    w.check(e, box, most_points)
+    assert w.open is .None && w.drawing is .None
+    w.seen
+}
+
+test "sane fingers with random layouts" (seed: u64) {
+    let seen: u64 = 0
+    for i in 0..40u64 { seen += check_garbage(seed * 1000 + i, 0, 2000) }
+    // Nearly nothing would mean that the test is blind.
+    assert seen > 2000
+}
+
+test "garbage with random layouts and settings" (seed: u64) {
+    let seen: u64 = 0
+    for i in 0..40u64 { seen += check_garbage(seed * 1000 + 500 + i, 5, 2000) }
+    assert seen > 500
+}
+
+test "pure garbage" (seed: u64) {
+    for i in 0..40u64 { let _ = check_garbage(seed * 1000 + 900 + i, 60, 1000) }
+}
+
+test "touches do nothing once their layer closed" (seed: u64) {
+    let d = Dice { state: seed + 77 }
+    let before: u64 = 0
+    for _ in 0..100u64 {
+        let r = rig(random_layout(mut d, 0))
+        hold(mut r, [.Fn])
+        let contacts: Vec<Contact> = []
+        for turn in 0..40u64 {
+            random_frame(mut d, mut contacts, turn, 0)
+            frame(mut r, contacts.view_of())
+        }
+        before += count_of(said(mut r), "")
+        // Often a tap still waits.
+        let is_forced = d.chance(50)
+        if is_forced { send(mut r, if d.chance(50) { .OtherKey } else { .HoldRevoked }) }
+        if is_forced { assert !said(mut r).contains("press ") }
+        hold(mut r, [])
+        hold(mut r, [.Fn])
+        assert said(mut r).ends_with("open one")
+        // The same fingers go on, some lift, none is new.
+        for _ in 0..40u64 {
+            for c in mut contacts {
+                c.at = Point { x: d.part(), y: d.part() }
+                c.pressure = d.part() * 2.0
+            }
+            if d.chance(5) { contacts.truncate(contacts.len().saturating_sub(1)) }
+            frame(mut r, contacts.view_of())
+        }
+        frame(mut r, [])
+        for _ in 0..40u64 {
+            r.now += 50 * TEST_MS
+            send(mut r, .Tick)
+        }
+        assert said(mut r) == ""
+    }
+    assert before > 200
+}
+
+test "a recording plays like the real thing" (seed: u64) {
+    let d = Dice { state: seed + 5 }
+    for _ in 0..20u64 {
+        let l = random_layout(mut d, 5)
+        let contacts: Vec<Contact> = []
+        let inputs: Vec<Input> = []
+        let now: u64 = 0
+        for i in 0..300u64 {
+            now = random_time(mut d, now, 3)
+            random_frame(mut d, mut contacts, i, 5)
+            inputs.push(Input { at_ns: now, event: if i % 50 == 0 { .Keys(random_keys(mut d)) } else { .Frame(contacts.clone()) } })
+        }
+        let text = write_recording(inputs)
+        let back = read_recording(text) catch { e => fail e }
+        assert write_recording(back) == text
+        assert replay(l.clone(), Settings {}, back) == replay(l.clone(), Settings {}, inputs)
+    }
+}
+
+/// Keeps drawing and sliding, as someone who never lets go of the key.
+priv fn busy_frames() -> Vec<Input> {
+    let out: Vec<Input> = []
+    for i in 0..10_000u64 {
+        let part = (i % 100).to_f64() / 100.0
+        let contacts: Vec<Contact> = if i % 100 == 99 { [] } else { [finger(1, 0.95, part), finger(2, 0.3 + part * 0.4, 0.5), palm(3, 0.5, 0.9)] }
+        // The slider lands first, so that both gestures have one finger.
+        if i % 100 < 12 { contacts.truncate(1) }
+        out.push(Input { at_ns: 1_000_000_000 + i * 8 * TEST_MS, event: .Frame(contacts) })
+    }
+    out
+}
+
+test "frames take no memory" {
+    let e = Engine.new(media_layout(), Settings {})
+    let box = Outbox.new()
+    let frames = busy_frames()
+    e.step(Input { at_ns: 0, event: .Keys(Mods.of([.RightCmd])) }, mut box)
+    let events: u64 = 0
+    for i in 0..200u64 { e.step(frames[i], mut box) }
+    let allocs = std.perf.heap_allocs()
+    for i in 200..frames.len() {
+        e.step(frames[i], mut box)
+        events += box.events.len()
+    }
+    assert std.perf.heap_allocs() == allocs
+    assert events > 5000
+}

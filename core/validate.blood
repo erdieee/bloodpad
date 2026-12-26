@@ -1,0 +1,288 @@
+/// Finds what is wrong with a layout, wherever it came from.
+namespace bloodpad.core
+
+/// `path` names the setting as `layout.toml` does, such as `layer.media.zone.volume.step`.
+@derive(Eq, std.Show)
+pub struct Problem { pub path: str, pub reason: str }
+
+/// The only layout version there is.
+pub const LAYOUT_VERSION: u64 = 1
+/// The most fingers a zone can ask for.
+pub const MOST_FINGERS: u64 = 5
+
+/// The longest name of a shape.
+pub const LONGEST_SHAPE_NAME: u64 = 32
+
+priv const LONGEST_MS: u64 = 60_000
+
+/// Every problem in `l`, in the order of the layout. An empty list means the layout can be used.
+/// Overlapping zones are no problem, see `Layer`. Shapes that don't exist: see `Layout.unknown_shapes`.
+pub fn Layout.problems(l: Layout) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if l.version != LAYOUT_VERSION { note_problem(mut out, "version", "this must be $LAYOUT_VERSION") }
+    for i in 0..l.layers.len() { check_layer(mut out, l, i) }
+    for i in 0..l.apps.len() { check_app(mut out, l, i) }
+    for i in 0..l.macros.len() { check_macro(mut out, l, i) }
+    out
+}
+
+priv fn note_problem(mut out: Vec<Problem>, path: str, reason: str) {
+    out.push(Problem { path: path.clone(), reason: reason.clone() })
+}
+
+/// A name that is empty or was already used by one of the `before`.
+priv fn check_name(mut out: Vec<Problem>, path: str, name: str, taken: bool) {
+    if name.is_empty() { note_problem(mut out, path, "this needs a name") }
+    if taken { note_problem(mut out, path, "this name is there twice") }
+}
+
+priv fn check_layer(mut out: Vec<Problem>, l: Layout, at: u64) {
+    let layer = l.layers[at]
+    let path = "layer.${layer.name}"
+    let taken = false
+    let hold = Mods.of(layer.hold.view_of())
+    for i in 0..at {
+        if l.layers[i].name == layer.name { taken = true }
+        if !hold.is_empty() && Mods.of(l.layers[i].hold.view_of()) == hold {
+            note_problem(mut out, "$path.hold", "layer \"${l.layers[i].name}\" already uses $hold")
+        }
+    }
+    check_name(mut out, path, layer.name, taken)
+    if hold.is_empty() { note_problem(mut out, "$path.hold", "a layer needs at least one key to hold") }
+    for i in 0..layer.hold.len() {
+        for k in 0..i {
+            if layer.hold[k] == layer.hold[i] { note_problem(mut out, "$path.hold", "${layer.hold[i].name()} is there twice") }
+        }
+    }
+    for i in 0..layer.zones.len() {
+        let zone = layer.zones[i]
+        let zone_path = "$path.zone.${zone.name}"
+        let zone_taken = false
+        for k in 0..i {
+            if layer.zones[k].name == zone.name { zone_taken = true }
+        }
+        check_name(mut out, zone_path, zone.name, zone_taken)
+        check_zone(mut out, zone_path, zone, l.macros)
+    }
+    check_shapes(mut out, path, layer.shapes, l.macros)
+}
+
+priv const NEEDS_BOTH: str = "a slider that presses keys needs both, \"up\" and \"down\""
+
+priv fn is_blank(keys: Option<str>) -> bool { if keys is .Some(k) { k.trim().is_empty() } else { true } }
+
+priv fn check_zone(mut out: Vec<Problem>, path: str, z: Zone, macros: Vec<Macro>) {
+    let r = z.rect
+    if !(r.x >= 0.0 && r.y >= 0.0 && r.x <= 1.0 && r.y <= 1.0 && r.w <= 1.0 && r.h <= 1.0) {
+        note_problem(mut out, "$path.rect", "a rect uses fractions of the trackpad from 0 to 1")
+    } else if !(r.w > 0.0 && r.h > 0.0) {
+        note_problem(mut out, "$path.rect", "width and height must be more than 0")
+    } else {
+        if r.x + r.w > 1.0 + EDGE_SLACK { note_problem(mut out, "$path.rect", "this zone runs off the right side") }
+        if r.y + r.h > 1.0 + EDGE_SLACK { note_problem(mut out, "$path.rect", "this zone runs off the bottom") }
+    }
+    if z.fingers < 1 || z.fingers > MOST_FINGERS { note_problem(mut out, "$path.fingers", "this must be from 1 to $MOST_FINGERS") }
+    match z.kind {
+        .Slider => {
+            if z.controls is .None { note_problem(mut out, "$path.controls", "a slider needs something to control") }
+            if z.controls is .Some(.Keys) {
+                if is_blank(z.up) { note_problem(mut out, "$path.up", NEEDS_BOTH) }
+                if is_blank(z.down) { note_problem(mut out, "$path.down", NEEDS_BOTH) }
+            }
+            if !(z.step >= 0.001 && z.step <= 1.0) { note_problem(mut out, "$path.step", "this must be from 0.001 to 1") }
+            if !(z.sensitivity >= 0.01 && z.sensitivity <= 100.0) {
+                note_problem(mut out, "$path.sensitivity", "this must be from 0.01 to 100")
+            }
+        },
+        .Button => {
+            if z.action is .None { note_problem(mut out, "$path.action", "a button needs an action") }
+            if z.press is .Firm && z.double is .Some(_) { note_problem(mut out, "$path.double", "a button with press = \"firm\" can't have this") }
+            if z.press is .Firm && z.long is .Some(_) { note_problem(mut out, "$path.long", "a button with press = \"firm\" can't have this") }
+        },
+        .Draw => {},
+    }
+    if z.action is .Some(a) { check_action(mut out, "$path.action", a, macros) }
+    if z.double is .Some(a) { check_action(mut out, "$path.double", a, macros) }
+    if z.long is .Some(a) { check_action(mut out, "$path.long", a, macros) }
+}
+
+priv fn check_shapes(mut out: Vec<Problem>, path: str, shapes: Vec<Shape>, macros: Vec<Macro>) {
+    for i in 0..shapes.len() {
+        let shape_path = "$path.shapes.${shapes[i].shape}"
+        if !is_shape_name(shapes[i].shape) {
+            note_problem(mut out, shape_path, "a shape name has 1 to $LONGEST_SHAPE_NAME letters, digits, _ or -")
+        }
+        for k in 0..i {
+            if shapes[k].shape == shapes[i].shape { note_problem(mut out, shape_path, "this shape is there twice") }
+        }
+        check_action(mut out, shape_path, shapes[i].action, macros)
+    }
+}
+
+/// Whether a shape may be called `name`: short, and only letters from a to z, digits, `_` and `-`.
+pub fn is_shape_name(name: str) -> bool {
+    if name.is_empty() || name.len() > LONGEST_SHAPE_NAME { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let is_letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if !(is_letter || b >= '0' && b <= '9' || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// A shape name in a layout that no shape has. `path` is as in `Problem`, `closest` is what may have been meant.
+@derive(Eq, std.Show)
+pub struct UnknownShape { pub path: str, pub name: str, pub closest: Option<str> }
+
+/// The shapes `l` uses that aren't in `known`, see `ShapeSet.names`. Names that break the rules are left to `Layout.problems`.
+pub fn Layout.unknown_shapes(l: Layout, known: [str]) -> Vec<UnknownShape> {
+    let out: Vec<UnknownShape> = []
+    for layer in l.layers { note_unknown(mut out, "layer.${layer.name}", layer.shapes, known) }
+    for app in l.apps {
+        for change in app.layers { note_unknown(mut out, "app.${app.name}.layer.${change.name}", change.shapes, known) }
+    }
+    out
+}
+
+priv fn note_unknown(mut out: Vec<UnknownShape>, path: str, shapes: Vec<Shape>, known: [str]) {
+    for s in shapes {
+        if !is_shape_name(s.shape) || known.any({ k => k == s.shape }) { continue }
+        // About one slip in every three letters still looks like the same word.
+        let slips = std.num.max(s.shape.len() / 3, 1)
+        let closest: Option<str> = .None
+        for k in known {
+            let .Some(n) = std.text.damerau_levenshtein(s.shape, k, slips) else { continue }
+            if closest is .None || n < slips {
+                closest = .Some(k.clone())
+                slips = n
+            }
+        }
+        out.push(UnknownShape { path: "$path.shapes.${s.shape}", name: s.shape.clone(), closest })
+    }
+}
+
+priv fn check_action(mut out: Vec<Problem>, path: str, action: Action, macros: Vec<Macro>) {
+    let is_empty = match action {
+        .OpenApp(s) | .OpenUrl(s) | .OpenFile(s) | .Keys(s) | .Text(s) | .Window(s) | .Shortcut(s) | .Applescript(s) | .Shell(s) => s.is_empty(),
+        .Media(_) => false,
+        .Macro(s) => s.is_empty(),
+        .Callback(s) => s.is_empty(),
+        .WindowAt { x, y, width, height } => {
+            for p in own_place_problems(x, y, width, height) { note_problem(mut out, "$path.window.${p.path}", p.reason) }
+            false
+        },
+    }
+    if is_empty { note_problem(mut out, path, "this action is empty") }
+    if action is .Macro(name) && !name.is_empty() && !macros.any({ m => m.name == name }) {
+        note_problem(mut out, path, "there is no macro called \"$name\"")
+    }
+}
+
+priv fn check_app(mut out: Vec<Problem>, l: Layout, at: u64) {
+    let app = l.apps[at]
+    let path = "app.${app.name}"
+    let taken = false
+    for i in 0..at {
+        if l.apps[i].name == app.name { taken = true }
+        if !app.bundle_id.is_empty() && l.apps[i].bundle_id == app.bundle_id {
+            note_problem(mut out, "$path.bundle_id", "app \"${l.apps[i].name}\" already uses this")
+        }
+    }
+    check_name(mut out, path, app.name, taken)
+    if app.bundle_id.is_empty() { note_problem(mut out, "$path.bundle_id", "an app needs its bundle id") }
+    for i in 0..app.layers.len() {
+        let change = app.layers[i]
+        let change_path = "$path.layer.${change.name}"
+        for k in 0..i {
+            if app.layers[k].name == change.name { note_problem(mut out, change_path, "this name is there twice") }
+        }
+        if l.layers.find_index({ b => b.name == change.name }) is .Some(base) {
+            check_change(mut out, change_path, change, l.layers[base], l.macros)
+        } else {
+            note_problem(mut out, change_path, "there is no layer \"${change.name}\" to change")
+        }
+    }
+}
+
+priv fn check_change(mut out: Vec<Problem>, path: str, change: LayerChange, base: Layer, macros: Vec<Macro>) {
+    for name in change.remove {
+        if !base.zones.any({ z => z.name == name }) { note_problem(mut out, "$path.remove", "there is no zone \"$name\" to remove") }
+    }
+    for i in 0..change.zones.len() {
+        let c = change.zones[i]
+        let zone_path = "$path.zone.${c.name}"
+        let taken = false
+        for k in 0..i {
+            if change.zones[k].name == c.name { taken = true }
+        }
+        check_name(mut out, zone_path, c.name, taken)
+        if change.remove.contains(c.name) { note_problem(mut out, zone_path, "this zone is both changed and removed") }
+        if base.zones.find_index({ z => z.name == c.name }) is .Some(old) {
+            // What was wrong before is already in the list, under the layer's own zone.
+            let before: Vec<Problem> = []
+            check_zone(mut before, zone_path, base.zones[old], macros)
+            let after: Vec<Problem> = []
+            check_zone(mut after, zone_path, c.over(base.zones[old]), macros)
+            for p in after {
+                if !before.contains(p) { out.push(p.clone()) }
+            }
+        } else if c.full() is .Some(z) {
+            check_zone(mut out, zone_path, z, macros)
+        } else {
+            note_problem(mut out, zone_path, "a new zone needs a kind and a rect")
+        }
+    }
+    check_shapes(mut out, path, change.shapes, macros)
+}
+
+priv fn check_macro(mut out: Vec<Problem>, l: Layout, at: u64) {
+    let m = l.macros[at]
+    let path = "macro.${m.name}"
+    let taken = false
+    for i in 0..at {
+        if l.macros[i].name == m.name { taken = true }
+    }
+    check_name(mut out, path, m.name, taken)
+    if m.timeout_ms < 1 || m.timeout_ms > LONGEST_MS { note_problem(mut out, "$path.timeout_ms", "this must be from 1 to $LONGEST_MS") }
+    if m.steps.is_empty() { note_problem(mut out, "$path.steps", "a macro needs at least one step") }
+    for i in 0..m.steps.len() {
+        let step_path = "$path.steps.${i + 1}"
+        match m.steps[i] {
+            .Wait(ms) => if ms < 1 || ms > LONGEST_MS { note_problem(mut out, step_path, "a wait must be from 1 to $LONGEST_MS") },
+            .Run(action) => check_step(mut out, step_path, action),
+            .IfApp { app, action } => {
+                if app.is_empty() { note_problem(mut out, step_path, "this needs a bundle id") }
+                check_step(mut out, step_path, action)
+            },
+        }
+    }
+}
+
+/// The smallest width and height of a place of one's own, in percent.
+priv const LEAST_PERCENT: f64 = 1.0
+/// So that 33.34 and 66.67 fit beside each other.
+priv const PERCENT_SLACK: f64 = 0.05
+
+/// What is wrong with the numbers of an `Action.WindowAt`. The paths are "x", "y", "width" and "height".
+pub fn own_place_problems(x: f64, y: f64, width: f64, height: f64) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for (name, n) in [("x", x), ("y", y)] {
+        if !(n >= 0.0 && n <= 100.0) { out.push(Problem { path: name.clone(), reason: "this is a percentage from 0 to 100" }) }
+    }
+    for (name, n) in [("width", width), ("height", height)] {
+        if !(n >= LEAST_PERCENT && n <= 100.0) { out.push(Problem { path: name.clone(), reason: "this is a percentage from 1 to 100" }) }
+    }
+    if !out.is_empty() { return out }
+    if x + width > 100.0 + PERCENT_SLACK { out.push(Problem { path: "width", reason: "x and width together are more than 100, so the window would go off the right side" }) }
+    if y + height > 100.0 + PERCENT_SLACK { out.push(Problem { path: "height", reason: "y and height together are more than 100, so the window would go off the bottom" }) }
+    out
+}
+
+/// A macro can't run another one, so none can run forever.
+priv fn check_step(mut out: Vec<Problem>, path: str, action: Action) {
+    if action is .Macro(_) {
+        note_problem(mut out, path, "a macro can't run a macro")
+    } else {
+        check_action(mut out, path, action, [])
+    }
+}

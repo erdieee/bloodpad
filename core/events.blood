@@ -1,0 +1,83 @@
+/// What goes into the engine and what comes out.
+namespace bloodpad.core
+
+/// One finger or palm on the trackpad. `platform` says what stands for pressure; bigger is firmer.
+@derive(Copy, Eq, std.Show)
+pub struct Contact {
+    /// Stays the same from landing to lifting.
+    pub id: i32,
+    pub at: Point,
+    pub pressure: f64,
+    pub size: f64,
+    /// The longer side of the contact.
+    pub width: f64,
+}
+
+@derive(Eq, std.Show)
+pub enum Event {
+    /// Everything that touches the trackpad now. A contact that is missing has lifted, so an empty frame has to follow
+    /// the last lift. Frames are needed while no layer is open too: they show which touches began earlier.
+    Frame { contacts: Vec<Contact> },
+    /// All modifiers that are held now.
+    Keys { held: Mods },
+    /// A key that is no modifier was pressed. Which one is not said on purpose.
+    OtherKey,
+    /// The pointer was let go although the keys may still be down. No layer opens until they are up.
+    HoldRevoked,
+    /// The bundle id of the app in front.
+    FrontApp { bundle_id: str },
+    Tick,
+}
+
+/// `at_ns` can start anywhere, but every input has to use the same clock.
+@derive(Eq, std.Show)
+pub struct Input { pub at_ns: u64, pub event: Event }
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CloseReason { KeyUp, OtherModifier, OtherKey, Revoked }
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StrokeEnd { Lifted, Cancelled, TooLong }
+
+/// Which of a button's actions it is: `action`, `double` or `long`. A firm press counts as `Single`.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TapKind { Single, Double, Long }
+
+/// A zone of a layer, for `Engine.zone`.
+@derive(Copy, Eq, std.Show)
+pub struct ZoneId { pub layer: u64, pub zone: u64 }
+
+/// A `layer` is for `Engine.layer`. Like a `ZoneId` it is good until the next step.
+@derive(Eq, std.Show)
+pub enum Output {
+    LayerOpened { layer: u64 },
+    LayerClosed { layer: u64, reason: CloseReason },
+    /// `steps` steps of size `step`; more than 0 is up or right. For `Control.Keys` the zone says which key each step presses.
+    Slid { zone: ZoneId, control: Control, steps: i64, step: f64 },
+    HapticTick,
+    /// A `Single` of a button with `double` comes later than its tap: when no second one came, or when the key goes up.
+    Pressed { zone: ZoneId, action: Action, how: TapKind },
+    /// One stroke at a time. It always ends, and only `Lifted` means that it is whole.
+    StrokeStarted { zone: ZoneId, at: Point },
+    StrokePoint { at: Point },
+    StrokeEnded { zone: ZoneId, how: StrokeEnd },
+}
+
+/// `zone` is a place in the open layer's `zones`: the button as long as it may be a tap, then the slider or drawing area. It is `None` just after
+/// landing, and for touches that belong to none.
+@derive(Copy, Eq, std.Show)
+pub struct LiveTouch { pub at: Point, pub zone: Option<u64>, pub is_firm: bool, pub is_palm: bool }
+
+/// What the overlay and the viewer show.
+@derive(Eq, std.Show)
+pub struct Live { pub layer: Option<u64>, pub touches: Vec<LiveTouch> }
+
+/// The caller keeps one and hands it to every step, which replaces what is in it.
+pub struct Outbox { pub events: Vec<Output>, pub live: Live }
+
+pub fn Outbox.new() -> Outbox {
+    Outbox { events: Vec.with_capacity(128), live: Live { layer: .None, touches: Vec.with_capacity(16) } }
+}

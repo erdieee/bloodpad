@@ -1,0 +1,403 @@
+/// What the fingers that landed together do: wait, slide, press or draw.
+namespace bloodpad.core
+
+/// Points kept until a movement gets its zone. They are at least `point_mm` apart, and the oldest go first.
+priv const EARLY_POINTS: u64 = 32
+/// The most steps that come out of one frame.
+priv const MOST_STEPS: f64 = 1000.0
+
+/// `Landing`: more fingers may come. `Waiting`: they are counted, but it isn't clear yet what they do.
+@derive(Copy, Eq)
+priv enum Stage { Idle, Landing, Waiting, Sliding, Drawing, Done }
+
+/// The zones that fingers in one place get: a button for a tap or a press, and a slider or drawing area for a movement.
+@derive(Copy, Eq)
+priv struct Pair { button: Option<u64> = .None, mover: Option<u64> = .None }
+
+priv struct Gesture {
+    stage: Stage = .Idle
+    fingers: u64 = 0
+    /// Fingers that haven't lifted.
+    left: u64 = 0
+    born: u64 = 0
+    /// No more fingers may join.
+    is_full: bool = false
+    /// The zones while it is light, and once it went firm.
+    light: Pair = Pair {}
+    firm: Pair = Pair {}
+    /// It was firm at some time.
+    went_firm: bool = false
+    /// It was firm in the last frame.
+    is_firm: bool = false
+    has_fired: bool = false
+    /// What it fired was a long press.
+    has_long: bool = false
+    /// It slides or draws, or did. From then on no button counts.
+    has_moved: bool = false
+    /// Every finger that lifted did so where it landed, inside the zone.
+    is_tap: bool = true
+    /// The middle of the fingers when they landed. The other points are relative to it.
+    base: Point = Point { x: 0.0, y: 0.0 }
+    /// Where the last frame was, and when.
+    last: Point = Point { x: 0.0, y: 0.0 }
+    seen: u64 = 0
+    /// Up to where the movement was used.
+    used: Point = Point { x: 0.0, y: 0.0 }
+    speed: f64 = 0.0
+    /// Part of a slider step that is left over.
+    rest: f64 = 0.0
+}
+
+priv fn pair_of(g: Gesture) -> Pair { if g.went_firm { g.firm } else { g.light } }
+
+/// The zone that it has now. As long as it can still be a tap, that is the button.
+priv fn zone_of(g: Gesture) -> Option<u64> {
+    let pair = pair_of(g)
+    if g.has_moved || pair.button is .None { pair.mover } else { pair.button }
+}
+
+/// The fingers of one gesture taken together.
+@derive(Copy)
+priv struct Measure { shift: Point, start: Point, travel_mm: f64, has_moved: bool, is_firm: bool, was_firm: bool }
+
+priv fn gesture_at(p: Pad, slot: u64) -> Gesture { p.gestures.get_cloned(slot) ?? Gesture {} }
+
+priv fn put_gesture(mut p: Pad, slot: u64, move g: Gesture) {
+    if slot < p.gestures.len() { p.gestures[slot] = move g }
+}
+
+priv fn measure(p: Pad, slot: u64, s: Settings) -> Measure {
+    let count: f64 = 0.0
+    let shift = Point { x: 0.0, y: 0.0 }
+    let start = shift
+    let m = Measure { shift, start, travel_mm: 0.0, has_moved: false, is_firm: false, was_firm: false }
+    for t in p.touches {
+        if t.slot != .Some(slot) { continue }
+        count += 1.0
+        shift = Point { x: shift.x + t.at.x - t.start.x, y: shift.y + t.at.y - t.start.y }
+        start = Point { x: start.x + t.start.x, y: start.y + t.start.y }
+        m.travel_mm = std.f64.max(m.travel_mm, t.travel_mm)
+        if t.travel_mm > s.move_mm { m.has_moved = true }
+        if t.is_firm { m.is_firm = true }
+        if t.was_firm { m.was_firm = true }
+    }
+    if count > 0.0 {
+        m.shift = Point { x: shift.x / count, y: shift.y / count }
+        m.start = Point { x: start.x / count, y: start.y / count }
+    }
+    m
+}
+
+priv fn is_late(g: Gesture, now: u64, s: Settings) -> bool { now.saturating_sub(g.born) > s.landing_ns }
+
+/// Whether a movement is for the slider or drawing area by now. In a place without a button it is at once.
+priv fn takes_over(g: Gesture, pair: Pair, m: Measure, now: u64, s: Settings) -> bool {
+    m.has_moved && (pair.button is .None || m.travel_mm > s.share_mm || now.saturating_sub(g.born) >= s.share_ns)
+}
+
+/// Whether all fingers of a gesture began in `r`.
+priv fn holds_all(p: Pad, slot: u64, r: Rect) -> bool { !p.touches.any({ t => t.slot == .Some(slot) && !r.contains(t.start) }) }
+
+/// Whether the fingers of a landing gesture are counted now.
+priv fn is_landed(p: Pad, slot: u64, g: Gesture, m: Measure, now: u64, zones: [Zone], s: Settings) -> bool {
+    if g.is_full || is_late(g, now, s) && (m.has_moved || m.was_firm) { return true }
+    m.has_moved && slides_at_once(p, slot, g, m, now, zones, s)
+}
+
+/// Whether these fingers get a slider and no zone here could want more of them. Then waiting would only cost movement.
+priv fn slides_at_once(p: Pad, slot: u64, g: Gesture, m: Measure, now: u64, zones: [Zone], s: Settings) -> bool {
+    for z in zones {
+        if z.fingers > g.fingers && holds_all(p, slot, z.rect) { return false }
+    }
+    let probe = g.clone()
+    choose_zones(p, slot, mut probe, zones)
+    probe.went_firm = m.was_firm
+    let index = pair_of(probe).mover ?? zones.len()
+    index < zones.len() && zones[index].kind is .Slider && takes_over(g, pair_of(probe), m, now, s)
+}
+
+/// The zone that shows as touched. Fingers that rest show it before they are counted, but not at once: most of them go on to slide.
+priv fn shown_zone(p: Pad, slot: u64, now: u64, zones: [Zone], s: Settings) -> Option<u64> {
+    let g = gesture_at(p, slot)
+    if g.stage is .Landing && is_late(g, now, s) {
+        choose_zones(p, slot, mut g, zones)
+        g.went_firm = measure(p, slot, s).was_firm
+    }
+    zone_of(g)
+}
+
+/// Forgets the way so far, because a finger came or went and moved the middle.
+priv fn restart(mut p: Pad, slot: u64, s: Settings) {
+    if slot < p.early.len() { p.early[slot].clear() }
+    let g = gesture_at(p, slot)
+    g.last = measure(p, slot, s).shift
+    g.speed = 0.0
+    put_gesture(mut p, slot, move g)
+}
+
+/// Goes on with one gesture after its touches moved. `is_lifting` counts the fingers in any case.
+priv fn advance(mut p: Pad, slot: u64, is_lifting: bool, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    let g = gesture_at(p, slot)
+    if g.stage is .Idle | .Done { return }
+    let m = measure(p, slot, s)
+    let gap = now.saturating_sub(g.seen)
+    if gap > 0 {
+        let raw = apart_mm(g.last, m.shift, s) * 1_000_000_000.0 / gap.to_f64()
+        g.speed += (raw - g.speed) * s.speed_weight
+        g.last = m.shift
+        g.seen = now
+    }
+    if g.stage is .Landing | .Waiting && !g.has_fired { keep_point(mut p, slot, g, m.shift, s) }
+    if g.stage is .Landing {
+        if !is_lifting && !is_landed(p, slot, g, m, now, zones, s) {
+            put_gesture(mut p, slot, move g)
+            return
+        }
+        g.stage = .Waiting
+        g.base = m.start
+        choose_zones(p, slot, mut g, zones)
+    }
+    // With a finger gone, the others only wait for their own lift.
+    if g.stage is .Waiting && g.left == g.fingers {
+        decide(mut p, slot, mut g, m, now, zones, s, mut out)
+        // A stroke that begins now has all of its way up to here.
+        for i in 0..EARLY_POINTS {
+            if !(g.stage is .Drawing) || slot >= p.early.len() || i >= p.early[slot].len() { break }
+            draw_to(mut p, mut g, p.early[slot][i], s, mut out)
+        }
+    }
+    if g.stage is .Sliding { slide(mut p, mut g, m.shift, zones, s, mut out) }
+    if g.stage is .Drawing { draw_to(mut p, mut g, m.shift, s, mut out) }
+    put_gesture(mut p, slot, move g)
+}
+
+/// Remembers the way of fingers that may turn out to draw.
+priv fn keep_point(mut p: Pad, slot: u64, g: Gesture, at: Point, s: Settings) {
+    if slot >= p.early.len() { return }
+    let from = if p.early[slot].len() > 0 { p.early[slot][p.early[slot].len() - 1] } else { g.used }
+    if apart_mm(from, at, s) < s.point_mm { return }
+    if p.early[slot].len() >= EARLY_POINTS {
+        for i in 1..p.early[slot].len() { p.early[slot][i - 1] = p.early[slot][i] }
+        p.early[slot].truncate(EARLY_POINTS - 1)
+    }
+    p.early[slot].push(at)
+}
+
+/// Finds the zones for these fingers: all of them have to start inside. The last button written wins, and so does the last slider or drawing area.
+priv fn choose_zones(p: Pad, slot: u64, mut g: Gesture, zones: [Zone]) {
+    for i in 0..zones.len() {
+        let z = zones[i]
+        if z.fingers != g.fingers || !holds_all(p, slot, z.rect) { continue }
+        if z.press is .Any | .Light { put_zone(mut g.light, i, z) }
+        if z.press is .Any | .Firm { put_zone(mut g.firm, i, z) }
+    }
+}
+
+/// The button that the fingers of a gesture still can tap, if they lift now.
+priv fn button_under(p: Pad, slot: u64, zones: [Zone], s: Settings) -> Option<u64> {
+    let g = gesture_at(p, slot)
+    if !(g.stage is .Landing | .Waiting) || g.has_fired || g.has_moved || !g.is_tap { return .None }
+    if g.stage is .Landing {
+        choose_zones(p, slot, mut g, zones)
+        g.went_firm = measure(p, slot, s).was_firm
+    }
+    let index = pair_of(g).button?
+    if index >= zones.len() { return .None }
+    let r = zones[index].rect
+    if p.touches.any({ t => t.slot == .Some(slot) && (t.travel_mm > s.tap_mm || !r.contains(t.at)) }) { return .None }
+    .Some(index)
+}
+
+/// Whether a gesture came at the right time after `w`, and still is quick enough, for the second tap.
+priv fn is_quick(g: Gesture, w: Waiting, now: u64, s: Settings) -> bool {
+    g.born >= w.since.saturating_add(s.double_gap_ns) && g.born < w.since.saturating_add(s.double_ns) && now.saturating_sub(g.born) < s.double_ns
+}
+
+/// Whether a gesture still can become the second tap after `w`.
+priv fn may_be_second(p: Pad, slot: u64, w: Waiting, now: u64, zones: [Zone], s: Settings) -> bool {
+    let g = gesture_at(p, slot)
+    if g.stage is .Idle || !is_quick(g, w, now, s) { return false }
+    // More fingers may be on their way.
+    if g.stage is .Landing && w.zone < zones.len() && g.fingers < zones[w.zone].fingers { return holds_all(p, slot, zones[w.zone].rect) }
+    button_under(p, slot, zones, s) == .Some(w.zone)
+}
+
+/// The tap that waits for a second one is a single tap after all.
+priv fn send_waiting(mut p: Pad, zones: [Zone], mut out: Vec<Output>) {
+    let .Some(w) = p.waiting else { return }
+    p.waiting = .None
+    if w.zone < zones.len() { say_pressed(p, w.zone, zones[w.zone].action, .Single, mut out) }
+}
+
+priv fn say_pressed(p: Pad, index: u64, action: Option<Action>, how: TapKind, mut out: Vec<Output>) {
+    if action is .Some(a) { out.push(.Pressed { zone: zone_id(p, index), action: a.clone(), how }) }
+}
+
+/// Fires the `long` of a button once the fingers rested on it long enough. After that they do nothing more, whatever they do.
+priv fn press_long(mut p: Pad, slot: u64, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    let g = gesture_at(p, slot)
+    if g.stage is .Idle || g.left != g.fingers || now.saturating_sub(g.born) < s.long_ns { return }
+    let .Some(index) = button_under(p, slot, zones, s) else { return }
+    if zones[index].long is .None { return }
+    // Resting fingers aren't counted yet. They may have moved a little, and then they slide or draw from here on.
+    advance(mut p, slot, true, now, zones, s, mut out)
+    let g = gesture_at(p, slot)
+    if !(g.stage is .Waiting) || g.has_moved || g.has_fired || pair_of(g).button != .Some(index) { return }
+    send_waiting(mut p, zones, mut out)
+    g.has_fired = true
+    g.has_long = true
+    put_gesture(mut p, slot, move g)
+    say_pressed(p, index, zones[index].long, .Long, mut out)
+    p.last_tick = .Some(now)
+    out.push(.HapticTick)
+}
+
+/// A whole tap on the button at `index`.
+priv fn finish_tap(mut p: Pad, mut g: Gesture, index: u64, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    if index >= zones.len() { return }
+    if zones[index].double is .None {
+        fire(mut p, mut g, index, zones, mut out)
+        return
+    }
+    g.has_fired = true
+    let is_second = if p.waiting is .Some(w) { w.zone == index && is_quick(g, w, now, s) } else { false }
+    if is_second {
+        p.waiting = .None
+        say_pressed(p, index, zones[index].double, .Double, mut out)
+        return
+    }
+    send_waiting(mut p, zones, mut out)
+    p.waiting = .Some(Waiting { zone: index, since: now })
+}
+
+priv fn put_zone(mut pair: Pair, i: u64, z: Zone) {
+    if z.kind is .Button { pair.button = .Some(i) } else { pair.mover = .Some(i) }
+}
+
+/// Looks whether it is clear by now what the fingers do: a firm press is for the button, a movement for the slider or drawing area.
+priv fn decide(mut p: Pad, slot: u64, mut g: Gesture, m: Measure, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    if m.was_firm && !g.went_firm {
+        g.went_firm = true
+        // Another zone takes over from here on. The way before doesn't count for it.
+        if g.light.mover != g.firm.mover {
+            g.used = m.shift
+            if slot < p.early.len() { p.early[slot].clear() }
+        }
+    }
+    let is_press = m.is_firm && !g.is_firm
+    g.is_firm = m.is_firm
+    let pair = pair_of(g)
+    // A long press was all that the finger does. A firm press may come again and again.
+    if is_press && !g.has_long && pair.button is .Some(b) && b < zones.len() && zones[b].press is .Firm && zones[b].rect.contains(moved(g.base, m.shift)) {
+        fire(mut p, mut g, b, zones, mut out)
+    }
+    // Never both: after a press the finger can't slide or draw any more.
+    if g.has_fired || !takes_over(g, pair, m, now, s) { return }
+    let .Some(index) = pair.mover else { return }
+    if index >= zones.len() { return }
+    g.has_moved = true
+    if zones[index].kind is .Slider {
+        // One slider follows one gesture; a second one would move it twice as far.
+        if p.gestures.any({ o => o.stage is .Sliding && zone_of(o) == .Some(index) }) {
+            g.stage = .Done
+            return
+        }
+        send_waiting(mut p, zones, mut out)
+        g.stage = .Sliding
+        // The way up to here only showed what the finger wants. As steps it would be a jump.
+        g.used = m.shift
+        return
+    }
+    if p.drawing is .Some(_) {
+        g.stage = .Done
+        return
+    }
+    send_waiting(mut p, zones, mut out)
+    g.stage = .Drawing
+    p.drawing = .Some(slot)
+    p.points = 1
+    out.push(.StrokeStarted { zone: zone_id(p, index), at: moved(g.base, g.used) })
+}
+
+priv fn zone_id(p: Pad, index: u64) -> ZoneId { ZoneId { layer: p.layer, zone: index } }
+
+priv fn moved(p: Point, by: Point) -> Point { Point { x: limited(p.x + by.x, 0.0, 1.0), y: limited(p.y + by.y, 0.0, 1.0) } }
+
+/// Fires the `action` of a button at once. A tap that waits came first.
+priv fn fire(mut p: Pad, mut g: Gesture, index: u64, zones: [Zone], mut out: Vec<Output>) {
+    g.has_fired = true
+    send_waiting(mut p, zones, mut out)
+    if index < zones.len() { say_pressed(p, index, zones[index].action, .Single, mut out) }
+}
+
+priv fn draw_to(mut p: Pad, mut g: Gesture, to: Point, s: Settings, mut out: Vec<Output>) {
+    if !(g.stage is .Drawing) || apart_mm(g.used, to, s) < s.point_mm { return }
+    if p.points >= s.stroke_points {
+        end_stroke(mut p, mut g, .TooLong, mut out)
+        return
+    }
+    g.used = to
+    p.points += 1
+    out.push(.StrokePoint(moved(g.base, to)))
+}
+
+priv fn end_stroke(mut p: Pad, mut g: Gesture, how: StrokeEnd, mut out: Vec<Output>) {
+    g.stage = .Done
+    p.drawing = .None
+    out.push(.StrokeEnded { zone: zone_id(p, zone_of(g) ?? 0), how })
+}
+
+/// Turns movement along the zone's longer side into whole steps, and keeps the rest.
+priv fn slide(mut p: Pad, mut g: Gesture, to: Point, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    let index = zone_of(g) ?? 0
+    if index >= zones.len() { return }
+    let z = zones[index]
+    let .Some(control) = z.controls else { return }
+    let is_wide = z.rect.w * s.pad_width_mm > z.rect.h * s.pad_height_mm
+    let part = if is_wide { (to.x - g.used.x) / z.rect.w } else { (g.used.y - to.y) / z.rect.h }
+    g.used = to
+    let pace = if z.fine { limited(g.speed / s.fine_mm_per_s, s.fine_least, 1.0) } else { 1.0 }
+    let steps = part * z.sensitivity * pace / z.step
+    let sum = g.rest + if z.reverse { -steps } else { steps }
+    // A full slide has to give all its steps, although a sum of fractions falls a little short.
+    let full = std.f64.trunc(sum + std.f64.copysign(0.000001, sum))
+    if !full.is_finite() { return }
+    g.rest = sum - full
+    let whole = limited(full, -MOST_STEPS, MOST_STEPS)
+    if whole == 0.0 { return }
+    out.push(.Slid { zone: zone_id(p, index), control, steps: whole.to_i64(), step: z.step })
+    let is_due = if p.last_tick is .Some(last) { g.seen.saturating_sub(last) >= s.tick_gap_ns } else { true }
+    if z.ticks && is_due {
+        p.last_tick = .Some(g.seen)
+        out.push(.HapticTick)
+    }
+}
+
+/// One finger of a gesture lifted.
+priv fn lift_finger(mut p: Pad, i: u64, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    let t = p.touches[i]
+    let .Some(slot) = t.slot else { return }
+    if gesture_at(p, slot).stage is .Landing { advance(mut p, slot, true, now, zones, s, mut out) }
+    p.touches[i].slot = .None
+    let g = gesture_at(p, slot)
+    let index = if g.has_moved { zones.len() } else { pair_of(g).button ?? zones.len() }
+    if t.travel_mm > s.tap_mm || index >= zones.len() || !zones[index].rect.contains(t.at) { g.is_tap = false }
+    g.left = g.left.saturating_sub(1)
+    if g.stage is .Drawing { end_stroke(mut p, mut g, .Lifted, mut out) }
+    if g.stage is .Sliding { g.stage = .Done }
+    if g.stage is .Waiting && g.left == 0 && g.is_tap && now.saturating_sub(g.born) < s.tap_ns && !g.has_fired && index < zones.len() {
+        finish_tap(mut p, mut g, index, now, zones, s, mut out)
+    }
+    if g.left == 0 { g = Gesture {} }
+    put_gesture(mut p, slot, move g)
+}
+
+priv fn cancel_gesture(mut p: Pad, slot: u64, mut out: Vec<Output>) {
+    let g = gesture_at(p, slot)
+    if g.stage is .Idle { return }
+    if g.stage is .Drawing { end_stroke(mut p, mut g, .Cancelled, mut out) }
+    for t in mut p.touches {
+        if t.slot == .Some(slot) { t.slot = .None }
+    }
+    put_gesture(mut p, slot, Gesture {})
+}

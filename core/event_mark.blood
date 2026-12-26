@@ -1,0 +1,4 @@
+namespace bloodpad.core
+
+/// Field `kCGEventSourceUserData` of every event that Bloodpad posts: "Bloodpad" in ASCII. Real input has 0.
+pub const EVENT_MARK: i64 = 0x426c_6f6f_6470_6164

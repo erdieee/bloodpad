@@ -1,0 +1,190 @@
+/// The layout model, its checks, modifiers and pressure levels.
+namespace bloodpad.core
+
+priv fn media_layout() -> Layout {
+    let l = layout([
+        Layer {
+            name: "media",
+            hold: [.RightCmd],
+            zones: [
+                Zone { step: 0.02, ..slider("volume", rect(0.9, 0.0, 0.1, 1.0)) },
+                button("play_pause", rect(0.4, 0.0, 0.2, 0.18), .Light),
+                button("next", rect(0.6, 0.0, 0.2, 0.18), .Any),
+                canvas("canvas", rect(0.2, 0.2, 0.6, 0.8)),
+            ],
+            shapes: [Shape { shape: "circle", action: .OpenApp("Safari") }, Shape { shape: "check", action: .Macro("new_note") }],
+        },
+    ])
+    l.apps.push(App {
+        name: "safari",
+        bundle_id: "com.apple.Safari",
+        layers: [LayerChange {
+            name: "media",
+            remove: ["next"],
+            zones: [ZoneChange { name: "play_pause", action: .Some(.Keys("cmd+shift+t")) }],
+            shapes: [Shape { shape: "circle", action: .Media(.Mute) }, Shape { shape: "my-star_2", action: .Media(.Next) }],
+        }],
+    })
+    l.macros.push(Macro {
+        name: "new_note",
+        timeout_ms: 3000,
+        steps: [.Run(.OpenApp("Notes")), .Wait(400), .IfApp { app: "com.apple.Notes", action: .Keys("cmd+n") }],
+    })
+    l
+}
+
+priv fn paths(l: Layout) -> str { std.text.join([p.path.clone() for p in l.problems()], " ") }
+
+test "a good layout has no problems" { assert media_layout().problems().is_empty() && layout([]).problems().is_empty() }
+
+test "a layout survives JSON" { assert std.json.decode<Layout>(std.json.encode(media_layout()))? == media_layout() }
+
+test "an app's changes are laid over the layer" {
+    let l = media_layout()
+    assert l.layers_for("com.apple.Notes") == l.layers
+    let changed = l.layers_for("com.apple.Safari")
+    assert [z.name.clone() for z in changed[0].zones] == ["volume", "play_pause", "canvas"]
+    assert changed[0].zones[1].action == .Some(.Keys("cmd+shift+t")) && changed[0].zones[1].press == .Light
+    assert [s.shape.clone() for s in changed[0].shapes] == ["circle", "check", "my-star_2"]
+    assert changed[0].shapes[0].action == .Media(.Mute)
+}
+
+test "problems name the setting" {
+    let l = media_layout()
+    l.version = 2
+    l.layers[0].zones[0].step = 0.0
+    l.layers[0].zones[0].sensitivity = std.f64.NAN
+    l.layers[0].zones[0].controls = .None
+    l.layers[0].zones[1].action = .None
+    l.layers[0].zones[1].fingers = 0
+    l.layers[0].zones[2].name = "volume"
+    l.layers[0].zones[3].rect = rect(0.5, 0.5, 0.6, 0.6)
+    l.layers[0].shapes[1].action = .Macro("gone")
+    assert paths(l).split(" ") == [
+        "version", "layer.media.zone.volume.controls", "layer.media.zone.volume.step", "layer.media.zone.volume.sensitivity",
+        "layer.media.zone.play_pause.fingers", "layer.media.zone.play_pause.action", "layer.media.zone.volume", "layer.media.zone.canvas.rect",
+        "layer.media.zone.canvas.rect", "layer.media.shapes.check", "app.safari.layer.media.remove",
+    ]
+}
+
+test "problems with shape names" {
+    let l = pad_layout([])
+    let long = "a".repeat(LONGEST_SHAPE_NAME)
+    for good in ["circle", "A-b_9", long.clone()] {
+        l.layers[0].shapes = [Shape { shape: good.clone(), action: .Media(.Next) }]
+        assert paths(l) == ""
+    }
+    for bad in ["", "a b", "a.b", "caf\u{e9}", "${long}a"] {
+        l.layers[0].shapes = [Shape { shape: bad.clone(), action: .Media(.Next) }]
+        assert paths(l) == "layer.pad.shapes.$bad" && l.unknown_shapes([]).is_empty()
+    }
+    l.layers[0].shapes = [Shape { shape: "star", action: .Media(.Next) }, Shape { shape: "star", action: .Media(.Mute) }]
+    assert paths(l) == "layer.pad.shapes.star"
+}
+
+test "unknown shapes come with the closest name" {
+    let l = media_layout()
+    // Circle and check are built in.
+    assert l.unknown_shapes(BUILT_IN_SHAPES) == [UnknownShape { path: "app.safari.layer.media.shapes.my-star_2", name: "my-star_2", closest: .None }]
+    l.layers[0].shapes = [Shape { shape: "cricle", action: .Media(.Next) }, Shape { shape: "line_rigth", action: .Media(.Next) }, Shape { shape: "x", action: .Media(.Next) }]
+    let known = names_of(BUILT_IN_SHAPES)
+    known.push("my-star_2")
+    assert [u.closest.clone() for u in l.unknown_shapes(known)] == [.Some("circle"), .Some("line_right"), .None]
+}
+
+test "problems with rects" {
+    for bad in [rect(-0.1, 0.0, 0.5, 0.5), rect(0.0, 0.0, 0.0, 0.5), rect(0.0, 0.0, 0.5, -1.0), rect(std.f64.NAN, 0.0, 0.5, 0.5), rect(0.0, 0.0, 2.0, 0.5)] {
+        assert paths(pad_layout([canvas("a", bad)])) == "layer.pad.zone.a.rect"
+    }
+    // Sums that are a little more than 1 are fine.
+    assert paths(pad_layout([canvas("a", rect(0.7, 0.9, 0.3, 0.1))])) == ""
+}
+
+test "problems with hold keys and names" {
+    assert paths(layout([layer("a", [], [])])) == "layer.a.hold"
+    assert paths(layout([layer("a", [.Fn, .Fn], [])])) == "layer.a.hold"
+    assert paths(layout([layer("a", [.Fn, .LeftCmd], []), layer("b", [.LeftCmd, .Fn], [])])) == "layer.b.hold"
+    assert paths(layout([layer("a", [.Fn], []), layer("a", [.LeftCmd], []), layer("", [.RightCmd], [])])) == "layer.a layer."
+}
+
+test "problems with apps and macros" {
+    let l = media_layout()
+    l.apps.push(App { name: "safari", bundle_id: "com.apple.Safari", layers: [LayerChange { name: "gone", remove: [], zones: [], shapes: [] }] })
+    l.apps.push(App {
+        name: "x",
+        bundle_id: "",
+        layers: [LayerChange { name: "media", remove: ["volume"], zones: [ZoneChange { name: "volume" }, ZoneChange { name: "new" }], shapes: [] }],
+    })
+    l.macros.push(Macro { name: "loop", timeout_ms: 0, steps: [.Run(.Macro("loop")), .Wait(0), .IfApp { app: "", action: .Text("") }] })
+    l.macros.push(Macro { name: "loop", timeout_ms: 1, steps: [] })
+    assert paths(l).split(" ") == [
+        "app.safari.bundle_id", "app.safari", "app.safari.layer.gone", "app.x.bundle_id", "app.x.layer.media.zone.volume",
+        "app.x.layer.media.zone.new", "macro.loop.timeout_ms", "macro.loop.steps.1", "macro.loop.steps.2", "macro.loop.steps.3",
+        "macro.loop.steps.3", "macro.loop", "macro.loop.steps",
+    ]
+}
+
+test "modifier sets" {
+    assert Mods.none().text() == "none" && Mods.parse("none") == .Some(Mods.none())
+    let both = Mods.of([.LeftOption, .Fn])
+    assert both.text() == "left_option+fn" && Mods.parse("fn+left_option") == .Some(both)
+    assert both.contains(.Fn) && !both.contains(.RightOption) && both.contains_all(Mods.of([.Fn])) && !Mods.of([.Fn]).contains_all(both)
+    for bad in ["", "a", "fn+", "fn+fn", "none+fn", "Fn", "fn left_cmd"] { assert Mods.parse(bad) is .None }
+    for m in MODIFIERS { assert Mods.parse(m.name()) == .Some(Mods.of([m])) }
+}
+
+test "a firm level from sample presses" {
+    let level = FirmLevel.calibrate([0.5, 0.4, 0.6, 9.0, std.f64.NAN], [1.5, 1.4, 1.6])?
+    // The odd 9.0 hardly counts.
+    assert level.on > 1.0 && level.on < 1.4 && level.off < level.on && level.off > 0.6
+    assert !level.is_firm(false, level.off) && level.is_firm(true, level.off) && level.is_firm(false, level.on)
+}
+
+test "sample presses that say nothing" {
+    let cases: Vec<(Vec<f64>, Vec<f64>, CalibrationError)> = [
+        ([0.5, 0.5], [1.0, 1.0, 1.0], .TooFew),
+        ([0.5, 0.5, 0.5], [1.0, 1.0, std.f64.INFINITY], .TooFew),
+        ([0.5, 0.5, 0.5], [0.55, 0.55, 0.55], .TooAlike),
+        ([1.0, 1.0, 1.0], [0.5, 0.5, 0.5], .TooAlike),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], .TooAlike),
+    ]
+    for c in cases {
+        let got = try FirmLevel.calibrate(c.0, c.1)
+        assert got.is_err() && got.err() == .Some(c.2)
+    }
+}
+
+test "the window places have names, labels and areas for a picture" {
+    let group = PlaceGroup.Halves
+    let seen: Vec<PlaceGroup> = [group]
+    for i in 0..WINDOW_PLACES.len() {
+        let p = WINDOW_PLACES[i]
+        assert window_place_at(p.name) == .Some(i) && !p.label.is_empty() && !p.group.label().is_empty()
+        for k in 0..i { assert WINDOW_PLACES[k].label != p.label }
+        // Each group is in one piece.
+        if p.group != group {
+            assert !seen.contains(p.group)
+            group = p.group
+            seen.push(group)
+        }
+        for tall in [false, true] {
+            if p.area_on(tall) is .Some(r) { assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w < 1.000_001 && r.y + r.h < 1.000_001 }
+        }
+        assert p.area is .Some(_) || p.tall is .None
+        // Thirds and fourths turn, and nothing else does.
+        assert (p.tall is .Some(_)) == (p.group is .Thirds | .Fourths)
+    }
+    for name in ["center", "maximize", "minimize", "center_half", "top_center_sixth", "almost_maximize", "maximize_height"] { assert is_window_place(name) }
+    for name in ["", "left", "Left_Half", "left_half ", "first_thirds"] { assert !is_window_place(name) }
+}
+
+test "the numbers of an own place" {
+    for (x, y, w, h) in [(0.0f64, 0.0f64, 60.0f64, 100.0f64), (99.0, 99.0, 1.0, 1.0), (33.34, 0.0, 66.67, 100.0)] { assert own_place_problems(x, y, w, h).is_empty() }
+    for (x, y, w, h, wrong) in [
+        (-1.0f64, 0.0f64, 50.0f64, 50.0f64, "x"), (0.0, 100.5, 50.0, 50.0, "y"), (0.0, 0.0, 0.0, 50.0, "width"), (0.0, 0.0, 50.0, 120.0, "height"),
+        (50.0, 0.0, 60.0, 50.0, "width"), (0.0, 50.0, 60.0, 51.0, "height"), (std.f64.NAN, 0.0, 50.0, 50.0, "x"), (0.0, 0.0, std.f64.INFINITY, 50.0, "width"),
+    ] {
+        let found = own_place_problems(x, y, w, h)
+        assert found.len() == 1 && found[0].path == wrong
+    }
+}

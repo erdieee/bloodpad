@@ -1,0 +1,194 @@
+/// The one layout model. `layout.toml` and `config.blood` both turn into it. Plain data, not checked: see `Layout.problems`.
+namespace bloodpad.core
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Slider, Button, Draw }
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Press { Any, Light, Firm }
+
+/// What a slider changes. `Keys` presses `Zone.up` or `Zone.down` at every step.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Control { Volume, Brightness, Scroll, Zoom, Keys }
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MediaKey { Previous, PlayPause, Next, Mute, VolumeUp, VolumeDown }
+
+/// One thing Bloodpad can do. `Callback` only comes from config.blood.
+@derive(Eq, std.Show, std.Json)
+@std.Json(tag: "do", rename_all: "snake_case")
+pub enum Action {
+    OpenApp { name: str },
+    OpenUrl { url: str },
+    OpenFile { path: str },
+    Keys { keys: str },
+    Text { text: str },
+    Media { key: MediaKey },
+    /// A name from `WINDOW_PLACES`.
+    Window { place: str },
+    /// A place of one's own, in percent of the screen without the menu bar and the Dock.
+    WindowAt { x: f64, y: f64, width: f64, height: f64 },
+    Shortcut { name: str },
+    Applescript { source: str },
+    Shell { command: str },
+    Macro { name: str },
+    Callback { id: str },
+}
+
+/// The `step` and `fine` of a slider that doesn't say. A key press is a larger step than 2 % of the volume.
+pub fn Control.usual_step(c: Control) -> f64 { if c is .Keys { 0.05 } else { 0.02 } }
+pub fn Control.usual_fine(c: Control) -> bool { !(c is .Keys) }
+
+/// `controls` to `ticks` only mean something for a slider, `action` to `long` only for a button.
+@derive(Eq, std.Show, std.Json)
+pub struct Zone {
+    pub name: str,
+    pub kind: Kind,
+    pub rect: Rect,
+    pub fingers: u64 = 1,
+    pub press: Press = .Any,
+    pub controls: Option<Control> = .None,
+    /// For `Control.Keys`: what one step up (or right) and one step down (or left) press, written as in `Action.Keys`.
+    pub up: Option<str> = .None,
+    pub down: Option<str> = .None,
+    /// How much one step changes: 0.02 is 2 %. For `Control.Keys` it is the part of the zone's length for one press.
+    pub step: f64 = 0.02,
+    pub sensitivity: f64 = 1.0,
+    pub fine: bool = true,
+    pub reverse: bool = false,
+    pub ticks: bool = true,
+    pub action: Option<Action> = .None,
+    /// Two quick taps. With it, `action` waits until no second tap can come any more.
+    pub double: Option<Action> = .None,
+    /// A finger that rests, while it is still down.
+    pub long: Option<Action> = .None,
+}
+
+/// `shape` is the name of a built-in shape, see `BUILT_IN_SHAPES`, or of a learned one.
+@derive(Eq, std.Show, std.Json)
+pub struct Shape { pub shape: str, pub action: Action }
+
+/// `zones` in the order they are written. Where they overlap, a tap or a firm press gets the last button that fits, and a movement the last slider
+/// or drawing area.
+@derive(Eq, std.Show, std.Json)
+pub struct Layer { pub name: str, pub hold: Vec<Modifier>, pub zones: Vec<Zone>, pub shapes: Vec<Shape> }
+
+/// What an app changes in one zone: every field that is `None` keeps the default layer's value.
+@derive(Eq, std.Show, std.Json)
+pub struct ZoneChange {
+    pub name: str,
+    pub kind: Option<Kind> = .None,
+    pub rect: Option<Rect> = .None,
+    pub fingers: Option<u64> = .None,
+    pub press: Option<Press> = .None,
+    pub controls: Option<Control> = .None,
+    pub up: Option<str> = .None,
+    pub down: Option<str> = .None,
+    pub step: Option<f64> = .None,
+    pub sensitivity: Option<f64> = .None,
+    pub fine: Option<bool> = .None,
+    pub reverse: Option<bool> = .None,
+    pub ticks: Option<bool> = .None,
+    pub action: Option<Action> = .None,
+    pub double: Option<Action> = .None,
+    pub long: Option<Action> = .None,
+}
+
+@derive(Eq, std.Show, std.Json)
+pub struct LayerChange { pub name: str, pub remove: Vec<str>, pub zones: Vec<ZoneChange>, pub shapes: Vec<Shape> }
+
+@derive(Eq, std.Show, std.Json)
+pub struct App { pub name: str, pub bundle_id: str, pub layers: Vec<LayerChange> }
+
+@derive(Eq, std.Show, std.Json)
+@std.Json(tag: "step", rename_all: "snake_case")
+pub enum Step {
+    Run { action: Action },
+    Wait { ms: u64 },
+    /// Runs `action` only while `app` (a bundle id) is in front.
+    IfApp { app: str, action: Action },
+}
+
+@derive(Eq, std.Show, std.Json)
+pub struct Macro { pub name: str, pub timeout_ms: u64, pub steps: Vec<Step> }
+
+@derive(Eq, std.Show, std.Json)
+pub struct Layout { pub version: u64, pub layers: Vec<Layer>, pub apps: Vec<App>, pub macros: Vec<Macro> }
+
+/// The zone `c` describes on its own, or `None` when it has no kind or no rect.
+pub fn ZoneChange.full(c: ZoneChange) -> Option<Zone> {
+    let kind = c.kind?
+    let rect = c.rect?
+    .Some(c.over(Zone { name: c.name.clone(), kind, rect }))
+}
+
+/// `base` with the fields `c` sets. A slider that begins or stops pressing keys starts with the usual step, because the old one meant
+/// something else.
+pub fn ZoneChange.over(c: ZoneChange, base: Zone) -> Zone {
+    let (step, fine) = (base.step, base.fine)
+    if c.controls is .Some(new) && (new is .Keys) != (base.controls is .Some(.Keys)) {
+        step = new.usual_step()
+        fine = new.usual_fine()
+    }
+    Zone {
+        name: c.name.clone(),
+        kind: c.kind ?? base.kind,
+        rect: c.rect ?? base.rect,
+        fingers: c.fingers ?? base.fingers,
+        press: c.press ?? base.press,
+        controls: if c.controls is .Some(v) { .Some(v) } else { base.controls },
+        up: if c.up is .Some(k) { .Some(k.clone()) } else { base.up.clone() },
+        down: if c.down is .Some(k) { .Some(k.clone()) } else { base.down.clone() },
+        step: c.step ?? step,
+        sensitivity: c.sensitivity ?? base.sensitivity,
+        fine: c.fine ?? fine,
+        reverse: c.reverse ?? base.reverse,
+        ticks: c.ticks ?? base.ticks,
+        action: if c.action is .Some(a) { .Some(a.clone()) } else { base.action.clone() },
+        double: if c.double is .Some(a) { .Some(a.clone()) } else { base.double.clone() },
+        long: if c.long is .Some(a) { .Some(a.clone()) } else { base.long.clone() },
+    }
+}
+
+/// `base` as it looks while an app that makes `change` is in front.
+pub fn LayerChange.over(change: LayerChange, base: Layer) -> Layer {
+    let zones: Vec<Zone> = []
+    for z in base.zones {
+        if change.remove.contains(z.name) { continue }
+        let at = change.zones.find_index({ c => c.name == z.name })
+        zones.push(if at is .Some(i) { change.zones[i].over(z) } else { z.clone() })
+    }
+    for c in change.zones {
+        if base.zones.any({ z => z.name == c.name }) { continue }
+        if c.full() is .Some(z) { zones.push(z.clone()) }
+    }
+    let shapes: Vec<Shape> = []
+    for s in base.shapes {
+        let at = change.shapes.find_index({ c => c.shape == s.shape })
+        shapes.push(if at is .Some(i) { change.shapes[i].clone() } else { s.clone() })
+    }
+    for c in change.shapes {
+        if !base.shapes.any({ s => s.shape == c.shape }) { shapes.push(c.clone()) }
+    }
+    Layer { name: base.name.clone(), hold: base.hold.clone(), zones, shapes }
+}
+
+/// The layers in force while the app `bundle_id` is in front.
+pub fn Layout.layers_for(l: Layout, bundle_id: str) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    for base in l.layers {
+        let layer = base.clone()
+        for app in l.apps {
+            if app.bundle_id != bundle_id { continue }
+            for change in app.layers {
+                if change.name == base.name { layer = change.over(layer) }
+            }
+        }
+        out.push(layer)
+    }
+    out
+}

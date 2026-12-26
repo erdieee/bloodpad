@@ -1,0 +1,931 @@
+/// What touches do inside an open layer.
+namespace bloodpad.core
+
+priv fn left() -> Rect { rect(0.0, 0.0, 0.1, 1.0) }
+priv fn middle_part() -> Rect { rect(0.25, 0.25, 0.5, 0.5) }
+
+test "a slider gives all its steps for its full length" {
+    let r = open_rig([slider("s", left())])
+    start_slide(mut r, 1, point(0.05, 1.0))
+    slide_to(mut r, 1, point(0.05, 1.0), point(0.05, 0.0), 37)
+    assert total_steps(said(mut r)) == 10
+    // Leaving the zone sideways changes nothing.
+    slide_to(mut r, 1, point(0.05, 0.0), point(0.4, 1.0), 37)
+    assert total_steps(said(mut r)) == -10
+}
+
+test "a wide slider goes up to the right" {
+    let r = open_rig([slider("s", rect(0.0, 0.0, 1.0, 0.2))])
+    start_slide(mut r, 1, point(0.0, 0.1))
+    slide_to(mut r, 1, point(0.0, 0.1), point(1.0, 0.1), 50)
+    assert total_steps(said(mut r)) == 10
+}
+
+test "the longer side is the one that is longer on the real trackpad" {
+    // Higher in fractions, but wider in millimetres.
+    let r = open_rig([slider("s", rect(0.0, 0.0, 0.5, 0.6))])
+    start_slide(mut r, 1, point(0.0, 0.3))
+    slide_to(mut r, 1, point(0.0, 0.3), point(0.5, 0.3), 30)
+    assert total_steps(said(mut r)) == 10
+}
+
+test "sensitivity and reverse" {
+    for (sensitivity, reverse, want) in [(2.0f64, false, 20i64), (0.5, false, 5), (1.0, true, -10)] {
+        let r = open_rig([Zone { sensitivity, reverse, ..slider("s", left()) }])
+        start_slide(mut r, 1, point(0.05, 1.0))
+        slide_to(mut r, 1, point(0.05, 1.0), point(0.05, 0.0), 37)
+        assert total_steps(said(mut r)) == want
+    }
+}
+
+test "a slider keeps the part of a step that is left over" {
+    let r = open_rig([slider("s", left())])
+    // 0.25 of the length is two and a half steps.
+    start_slide(mut r, 1, point(0.05, 0.75))
+    slide_to(mut r, 1, point(0.05, 0.75), point(0.05, 0.5), 20)
+    assert total_steps(said(mut r)) == 2
+    slide_to(mut r, 1, point(0.05, 0.5), point(0.05, 0.45), 5)
+    assert total_steps(said(mut r)) == 1
+    // The next touch starts without a rest.
+    frame(mut r, [])
+    start_slide(mut r, 1, point(0.05, 0.75))
+    slide_to(mut r, 1, point(0.05, 0.75), point(0.05, 0.66), 10)
+    assert total_steps(said(mut r)) == 0
+}
+
+test "fine mode slows slow fingers only" {
+    let steps: Vec<i64> = []
+    for count in [20u64, 200, 2000] {
+        let r = open_rig([Zone { fine: true, step: 0.01, ..slider("s", left()) }])
+        start_slide(mut r, 1, point(0.05, 1.0))
+        slide_to(mut r, 1, point(0.05, 1.0), point(0.05, 0.0), count)
+        steps.push(total_steps(said(mut r)))
+    }
+    // 480, 48 and 4.8 mm/s.
+    assert steps[0] >= 97 && steps[0] <= 100
+    assert steps[1] >= 95 && steps[1] <= 100
+    assert steps[2] >= 24 && steps[2] <= 26
+}
+
+test "one haptic tick for a step, but not too many" {
+    let r = open_rig([Zone { ticks: true, step: 0.1, ..slider("s", left()) }])
+    start_slide(mut r, 1, point(0.05, 1.0))
+    slide_to(mut r, 1, point(0.05, 1.0), point(0.05, 0.0), 100)
+    let log = said(mut r)
+    assert total_steps(log) == 10 && count_of(log, "haptic") == 10
+    // 100 steps in 160 ms have room for a tick every 25 ms.
+    let fast = open_rig([Zone { ticks: true, step: 0.01, ..slider("s", left()) }])
+    start_slide(mut fast, 1, point(0.05, 1.0))
+    slide_to(mut fast, 1, point(0.05, 1.0), point(0.05, 0.0), 20)
+    let fast_log = said(mut fast)
+    assert total_steps(fast_log) == 100 && count_of(fast_log, "haptic") >= 3 && count_of(fast_log, "haptic") <= 7
+}
+
+test "a quick flick counts although the finger lifted early" {
+    let r = open_rig([slider("s", left()), canvas("draw", middle_part())])
+    slide_to(mut r, 1, point(0.05, 0.8), point(0.05, 0.4), 4)
+    frame(mut r, [])
+    // The first frame that moves starts the slider, the others count.
+    assert total_steps(said(mut r)) == 3
+    slide_to(mut r, 2, point(0.3, 0.3), point(0.6, 0.3), 3)
+    frame(mut r, [])
+    assert said(mut r) == "stroke draw 0.3 0.3; point 0.4 0.3; point 0.5 0.3; point 0.6 0.3; stroke_end draw lifted"
+}
+
+test "a button fires on lift, inside and without much movement" {
+    for press in [Press.Any, .Light] {
+        let r = open_rig([button("b", middle_part(), press)])
+        rest(mut r, [finger(1, 0.5, 0.5)], 200)
+        assert said(mut r) == ""
+        frame(mut r, [finger(1, 0.51, 0.5)])
+        frame(mut r, [])
+        assert said(mut r) == "press b $NEXT"
+        // Too far.
+        slide_to(mut r, 1, point(0.5, 0.5), point(0.6, 0.5), 5)
+        frame(mut r, [])
+        // Far and back.
+        slide_to(mut r, 1, point(0.5, 0.5), point(0.6, 0.5), 5)
+        slide_to(mut r, 1, point(0.6, 0.5), point(0.5, 0.5), 5)
+        frame(mut r, [])
+        // Out of the zone.
+        slide_to(mut r, 1, point(0.74, 0.5), point(0.76, 0.5), 5)
+        frame(mut r, [])
+        // Not in it at all.
+        rest(mut r, [finger(1, 0.1, 0.1)], 80)
+        frame(mut r, [])
+        assert said(mut r) == ""
+    }
+}
+
+test "light doesn't fire if it went firm, any does" {
+    for (press, want) in [(Press.Light, ""), (.Any, "press b $NEXT")] {
+        let r = open_rig([button("b", middle_part(), press)])
+        rest(mut r, [finger(1, 0.5, 0.5)], 80)
+        rest(mut r, [firm_finger(1, 0.5, 0.5)], 40)
+        rest(mut r, [finger(1, 0.5, 0.5)], 40)
+        assert said(mut r) == ""
+        frame(mut r, [])
+        assert said(mut r) == want
+    }
+}
+
+test "firm fires when the level is reached, with hysteresis" {
+    let r = open_rig([button("b", middle_part(), .Firm)])
+    let at = finger(1, 0.5, 0.5)
+    rest(mut r, [at], 80)
+    for pressure in [1.3f64, 1.39] { frame(mut r, [Contact { pressure, ..at }]) }
+    assert said(mut r) == ""
+    frame(mut r, [Contact { pressure: 1.4, ..at }])
+    assert said(mut r) == "press b $NEXT"
+    assert r.box.live.touches[0].is_firm
+    // Wobbling between the two levels is still the same press.
+    for pressure in [1.2f64, 1.5, 1.1, 1.4, std.f64.NAN] { frame(mut r, [Contact { pressure, ..at }]) }
+    assert said(mut r) == ""
+    frame(mut r, [Contact { pressure: 1.0, ..at }])
+    assert !r.box.live.touches[0].is_firm
+    frame(mut r, [Contact { pressure: 1.4, ..at }])
+    assert said(mut r) == "press b $NEXT"
+    frame(mut r, [])
+    assert said(mut r) == ""
+    // A light touch does nothing.
+    tap(mut r, 0.5, 0.5)
+    assert said(mut r) == ""
+    // A quick firm tap is over before the fingers are counted.
+    frame(mut r, [firm_finger(1, 0.5, 0.5)])
+    frame(mut r, [finger(1, 0.5, 0.5)])
+    frame(mut r, [])
+    assert said(mut r) == "press b $NEXT"
+}
+
+test "light and firm buttons can share a place" {
+    let r = open_rig([button("light", middle_part(), .Light), button("firm", middle_part(), .Firm)])
+    tap(mut r, 0.5, 0.5)
+    assert said(mut r) == "press light $NEXT"
+    rest(mut r, [finger(1, 0.5, 0.5)], 80)
+    rest(mut r, [firm_finger(1, 0.5, 0.5)], 80)
+    frame(mut r, [])
+    assert said(mut r) == "press firm $NEXT"
+}
+
+test "a firm press on a slider goes to the firm button only before it slides" {
+    let r = open_rig([slider("s", left()), button("firm", left(), .Firm)])
+    rest(mut r, [finger(1, 0.05, 0.5)], 80)
+    frame(mut r, [firm_finger(1, 0.05, 0.5)])
+    assert said(mut r) == "press firm $NEXT"
+    frame(mut r, [])
+    start_slide(mut r, 1, point(0.05, 1.0))
+    slide_to(mut r, 1, point(0.05, 1.0), point(0.05, 0.5), 20)
+    assert total_steps(said(mut r)) == 5
+    frame(mut r, [firm_finger(1, 0.05, 0.5)])
+    frame(mut r, [firm_finger(1, 0.05, 0.4)])
+    assert said(mut r) == "slide s volume 1 x 0.1"
+}
+
+test "a firm slider counts from where the press became firm" {
+    let r = open_rig([Zone { press: .Firm, ..slider("s", left()) }])
+    slide_to(mut r, 1, point(0.05, 0.9), point(0.05, 0.7), 20)
+    assert said(mut r) == ""
+    for i in 0..=20u64 { frame(mut r, [firm_finger(1, 0.05, 0.7 - i.to_f64() * 0.01)]) }
+    // Easing off doesn't end it.
+    slide_to(mut r, 1, point(0.05, 0.5), point(0.05, 0.4), 20)
+    assert total_steps(said(mut r)) == 3
+}
+
+test "of overlapping zones the last one written wins" {
+    let r = open_rig([button("under", rect(0.0, 0.0, 1.0, 1.0), .Any), button("over", middle_part(), .Any)])
+    tap(mut r, 0.5, 0.5)
+    tap(mut r, 0.1, 0.1)
+    assert said(mut r) == "press over $NEXT; press under $NEXT"
+    let other = open_rig([button("over", middle_part(), .Any), button("under", rect(0.0, 0.0, 1.0, 1.0), .Any)])
+    tap(mut other, 0.5, 0.5)
+    assert said(mut other) == "press under $NEXT"
+}
+
+/// A slider over the whole left side with a button at its top, in both orders of writing.
+priv fn corners(press: Press) -> [Vec<Zone>; 2] {
+    let s = Zone { step: 0.01, ..slider("s", left()) }
+    let b = button("b", rect(0.0, 0.0, 0.33, 0.18), press)
+    [[s.clone(), b.clone()], [b, s]]
+}
+
+test "in the corners a tap presses the button and a slide moves the slider" {
+    for (x, slides, presses) in [(0.03f64, "brightness", "previous"), (0.95, "volume", "next")] {
+        let r = open_rig(sample_zones())
+        rest(mut r, [finger(1, x, 0.05)], 80)
+        // Undecided, it shows the button.
+        assert said(mut r) == "" && r.e.zone(ZoneId { layer: 0, zone: r.box.live.touches[0].zone ?? 99 }) is .Some(z) && z.name == presses
+        frame(mut r, [])
+        assert said(mut r) == "press $presses $NEXT"
+        // Down from the button and back onto it.
+        slide_to(mut r, 2, point(x, 0.05), point(x, 0.55), 40)
+        assert r.e.zone(ZoneId { layer: 0, zone: r.box.live.touches[0].zone ?? 99 }) is .Some(z) && z.name == slides
+        slide_to(mut r, 2, point(x, 0.55), point(x, 0.05), 40)
+        frame(mut r, [])
+        let log = said(mut r)
+        assert log.contains("slide $slides ") && !log.contains("press") && !log.contains("stroke")
+    }
+}
+
+test "a button over a slider works whichever is written last" {
+    for zones in corners(.Any) {
+        let r = open_rig(zones.clone())
+        tap(mut r, 0.05, 0.05)
+        assert said(mut r) == "press b $NEXT"
+        // Slowly: the first 3 mm are lost, and there is no jump after them.
+        for i in 0..=14u64 { frame(mut r, [finger(1, 0.05, 0.05 + i.to_f64() * 0.005)]) }
+        assert said(mut r) == "slide s volume -1 x 0.01; slide s volume -1 x 0.01; slide s volume -1 x 0.01"
+        frame(mut r, [])
+        assert said(mut r) == ""
+        // Fast: it doesn't wait for the landing time, although there is a button.
+        for i in 0..=2u64 { frame(mut r, [finger(2, 0.05, 0.05 + i.to_f64() * 0.1)]) }
+        assert said(mut r) == "slide s volume -10 x 0.01"
+        frame(mut r, [])
+        assert said(mut r) == ""
+        // Beside the slider there is only the button, and below it only the slider.
+        tap(mut r, 0.2, 0.05)
+        tap(mut r, 0.05, 0.5)
+        assert said(mut r) == "press b $NEXT"
+    }
+}
+
+test "a stroke can start on a button that lies over a canvas" {
+    let zones = [canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), button("b", middle_part(), .Any)]
+    for first in [0u64, 1] {
+        let r = open_rig([zones[first].clone(), zones[1 - first].clone()])
+        tap(mut r, 0.5, 0.5)
+        assert said(mut r) == "press b $NEXT"
+        // Nothing of the beginning is lost, fast or slow.
+        slide_to(mut r, 1, point(0.5, 0.5), point(0.8, 0.5), 3)
+        frame(mut r, [])
+        assert said(mut r) == "stroke draw 0.5 0.5; point 0.6 0.5; point 0.7 0.5; point 0.8 0.5; stroke_end draw lifted"
+        rest(mut r, [finger(1, 0.5, 0.5)], 400)
+        slide_to(mut r, 1, point(0.5, 0.5), point(0.5, 0.7), 2)
+        frame(mut r, [])
+        assert said(mut r) == "stroke draw 0.5 0.5; point 0.5 0.6; point 0.5 0.7; stroke_end draw lifted"
+    }
+}
+
+/// A finger lands at `y` and goes down by `mm` in `ms`, evenly. It stays down.
+priv fn glide(mut r: Rig, y: f64, mm: f64, ms: u64) {
+    let count = std.num.max(ms / 8, 1)
+    for i in 0..=count { frame(mut r, [finger(1, 0.05, y + mm / 76.8 * i.to_f64() / count.to_f64())]) }
+}
+
+test "a quick tap may be sloppy where a button shares its place, and slides or draws nothing" {
+    for under in [Zone { step: 0.001, ..slider("m", left()) }, canvas("m", rect(0.0, 0.0, 1.0, 1.0))] {
+        for is_first in [true, false] {
+            let b = button("b", rect(0.0, 0.0, 0.33, 0.18), .Any)
+            let r = open_rig(if is_first { [under.clone(), b.clone()] } else { [b.clone(), under.clone()] })
+            for ms in [80u64, 104, 128] {
+                for mm in [1.5f64, 1.6, 2.5, 2.9] {
+                    glide(mut r, 0.05, mm, ms)
+                    // It still shows the button.
+                    assert said(mut r) == "" && r.box.live.touches[0].zone == .Some(if is_first { 1 } else { 0 })
+                    frame(mut r, [])
+                    assert said(mut r) == "press b $NEXT"
+                }
+            }
+            // Slowly, 2 mm are a movement: the finger was down long enough.
+            glide(mut r, 0.05, 2.0, 248)
+            assert r.box.live.touches[0].zone == .Some(if is_first { 0 } else { 1 })
+            frame(mut r, [])
+            let log = said(mut r)
+            assert !log.contains("press") && (log.starts_with("slide m volume -") || log.starts_with("stroke m "))
+            // And quickly, more than 3 mm are.
+            glide(mut r, 0.05, 20.0, 80)
+            frame(mut r, [])
+            let log = said(mut r)
+            assert !log.contains("press") && (log.starts_with("slide m volume -") || log.starts_with("stroke m "))
+        }
+    }
+}
+
+test "a slider that shares its place with a button starts without a jump" {
+    let r = open_rig([Zone { step: 0.001, ..slider("m", left()) }, button("b", rect(0.0, 0.0, 0.33, 0.18), .Any)])
+    // It moved 2.5 mm at once and then rests. After 200 ms it slides, but the way before is no step.
+    glide(mut r, 0.05, 2.5, 48)
+    rest(mut r, [finger(1, 0.05, 0.05 + 2.5 / 76.8)], 400)
+    assert said(mut r) == "" && r.box.live.touches[0].zone == .Some(0)
+    frame(mut r, [finger(1, 0.05, 0.06 + 2.5 / 76.8)])
+    assert total_steps(said(mut r)) == -10
+}
+
+test "a stroke that starts on a button keeps its first points, and none of a rest before them" {
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), button("b", rect(0.0, 0.0, 0.33, 0.18), .Any)])
+    // The first 3 mm go to the right, and only then down.
+    rest(mut r, [finger(1, 0.05, 0.05)], 1000)
+    for i in 1..=5u64 { frame(mut r, [finger(1, 0.05 + i.to_f64() * 0.004, 0.05)]) }
+    frame(mut r, [finger(1, 0.07, 0.25)])
+    frame(mut r, [])
+    assert said(mut r) == "stroke draw 0.05 0.05; point 0.054 0.05; point 0.058 0.05; point 0.062 0.05; point 0.066 0.05; point 0.07 0.05; point 0.07 0.25; stroke_end draw lifted"
+}
+
+test "a finger that wandered on a button before it draws keeps the way right before the stroke" {
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), button("b", rect(0.0, 0.0, 0.33, 0.18), .Any)])
+    // To and fro within 1.2 mm, far more points than are kept.
+    for i in 0..200u64 { frame(mut r, [finger(1, if i % 2 == 0 { 0.05 } else { 0.0596 }, 0.05)]) }
+    assert said(mut r) == ""
+    for i in 1..=4u64 { frame(mut r, [finger(1, 0.05, 0.05 + i.to_f64() * 0.01)]) }
+    frame(mut r, [])
+    let log = said(mut r)
+    assert log.starts_with("stroke draw 0.05 0.05; ") && log.contains("point 0.05 0.06; ") && log.contains("point 0.05 0.07; ") && count_of(log, "point") <= EARLY_POINTS + 4
+}
+
+test "between 1.5 and 4 mm it is a tap, but only up to 3 mm where something can slide or draw" {
+    // 2.5 or 3.5 mm down and back, so that the finger lifts where it landed.
+    for (under, mm, want) in [
+        (Vec.new<Zone>(), 2.5f64, "press b $NEXT"), (Vec.new<Zone>(), 3.5, "press b $NEXT"), ([slider("s", left())], 2.5, "press b $NEXT"), ([slider("s", left())], 3.5, ""),
+    ] {
+        let zones = under.clone()
+        zones.push(button("b", rect(0.0, 0.0, 0.33, 0.18), .Any))
+        let r = open_rig(move zones)
+        for part in [0.0f64, 0.6, 1.0, 0.6, 0.0] { frame(mut r, [finger(1, 0.05, 0.05 + part * mm / 76.8)]) }
+        frame(mut r, [])
+        assert said(mut r) == want
+        // 1 mm is a tap everywhere.
+        for y in [0.05f64, 0.063, 0.05] { frame(mut r, [finger(1, 0.05, y)]) }
+        frame(mut r, [])
+        assert said(mut r) == "press b $NEXT"
+    }
+}
+
+test "a finger that rests on a button over a slider presses nothing, but can still slide" {
+    for zones in corners(.Any) {
+        let r = open_rig(zones.clone())
+        rest(mut r, [finger(1, 0.05, 0.05)], 1600)
+        frame(mut r, [])
+        assert said(mut r) == ""
+        rest(mut r, [finger(1, 0.05, 0.05)], 1600)
+        frame(mut r, [finger(1, 0.05, 0.1)])
+        frame(mut r, [finger(1, 0.05, 0.2)])
+        frame(mut r, [])
+        assert said(mut r) == "slide s volume -10 x 0.01"
+    }
+}
+
+test "a firm press on a button over a slider is all that the finger does" {
+    for zones in corners(.Firm) {
+        let r = open_rig(zones.clone())
+        // A light tap does nothing, and a light finger slides.
+        tap(mut r, 0.05, 0.05)
+        assert said(mut r) == ""
+        frame(mut r, [finger(1, 0.05, 0.05)])
+        frame(mut r, [finger(1, 0.05, 0.1)])
+        frame(mut r, [finger(1, 0.05, 0.2)])
+        // Going firm on the way doesn't press.
+        frame(mut r, [firm_finger(1, 0.05, 0.1)])
+        frame(mut r, [])
+        assert said(mut r) == "slide s volume -10 x 0.01; slide s volume 10 x 0.01"
+        rest(mut r, [finger(1, 0.05, 0.05)], 80)
+        frame(mut r, [firm_finger(1, 0.05, 0.05)])
+        assert said(mut r) == "press b $NEXT"
+        slide_to(mut r, 1, point(0.05, 0.05), point(0.05, 0.9), 40)
+        frame(mut r, [])
+        assert said(mut r) == ""
+    }
+    // The same over a canvas.
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), button("b", middle_part(), .Firm)])
+    rest(mut r, [firm_finger(1, 0.5, 0.5)], 80)
+    slide_to(mut r, 1, point(0.5, 0.5), point(0.9, 0.9), 40)
+    frame(mut r, [])
+    assert said(mut r) == "press b $NEXT"
+}
+
+test "a light button over a slider that went firm presses nothing, and the slider goes on" {
+    for zones in corners(.Light) {
+        let r = open_rig(zones.clone())
+        rest(mut r, [finger(1, 0.05, 0.05)], 80)
+        rest(mut r, [firm_finger(1, 0.05, 0.05)], 40)
+        rest(mut r, [finger(1, 0.05, 0.05)], 40)
+        frame(mut r, [])
+        assert said(mut r) == ""
+        rest(mut r, [firm_finger(1, 0.05, 0.05)], 80)
+        frame(mut r, [firm_finger(1, 0.05, 0.1)])
+        frame(mut r, [firm_finger(1, 0.05, 0.2)])
+        frame(mut r, [])
+        assert said(mut r) == "slide s volume -10 x 0.01"
+    }
+}
+
+test "light and firm switch the button and the slider each for itself" {
+    let firm = Zone { press: .Firm, step: 0.01, ..slider("firm", left()) }
+    let light = Zone { press: .Light, step: 0.01, ..slider("light", left()) }
+    let r = open_rig([light, firm, button("a", rect(0.0, 0.0, 0.33, 0.18), .Light), button("b", rect(0.0, 0.0, 0.33, 0.18), .Any)])
+    // Of the two buttons, "b" is the last one for both.
+    tap(mut r, 0.05, 0.05)
+    rest(mut r, [firm_finger(1, 0.05, 0.05)], 80)
+    frame(mut r, [])
+    assert said(mut r) == "press b $NEXT; press b $NEXT"
+    for (finger_of, want) in [(false, "light"), (true, "firm")] {
+        for y in [0.05f64, 0.1, 0.2] { frame(mut r, [if finger_of { firm_finger(1, 0.05, y) } else { finger(1, 0.05, y) }]) }
+        frame(mut r, [])
+        // A firm finger is counted with its first movement too.
+        assert said(mut r) == "slide $want volume -10 x 0.01"
+    }
+}
+
+test "two fingers: a tap for the button, a movement for the slider, and nothing for zones for one finger" {
+    let r = open_rig([
+        Zone { fingers: 2, step: 0.01, ..slider("two", rect(0.0, 0.0, 0.4, 1.0)) }, Zone { fingers: 2, ..button("b2", rect(0.0, 0.0, 0.4, 0.3), .Any) },
+        slider("one", rect(0.0, 0.0, 0.4, 1.0)), button("b1", rect(0.0, 0.0, 0.4, 0.3), .Any),
+    ])
+    rest(mut r, [finger(1, 0.05, 0.1), finger(2, 0.2, 0.1)], 80)
+    frame(mut r, [])
+    assert said(mut r) == "press b2 $NEXT"
+    for y in [0.1f64, 0.15, 0.25] { frame(mut r, [finger(1, 0.05, y), finger(2, 0.2, y)]) }
+    rest(mut r, [finger(1, 0.05, 0.25), finger(2, 0.2, 0.25)], 80)
+    slide_to(mut r, 1, point(0.05, 0.25), point(0.05, 0.25), 1)
+    let log = said(mut r)
+    assert log.contains("slide two ") && !log.contains("one") && !log.contains("press")
+    frame(mut r, [])
+    assert said(mut r) == ""
+    // Only one of them starts on the button for two, so both get the slider and no button.
+    rest(mut r, [finger(1, 0.05, 0.1), finger(2, 0.2, 0.6)], 80)
+    frame(mut r, [])
+    assert said(mut r) == ""
+}
+
+test "one finger presses or moves something, never both" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (presses, moves): (u64, u64) = (0, 0)
+    for _ in 0..150 {
+        let over = [Press.Any, .Light, .Firm][rng.below(3)]
+        let under = if rng.below(2) == 0 { slider("m", rect(0.0, 0.0, 1.0, 1.0)) } else { canvas("m", rect(0.0, 0.0, 1.0, 1.0)) }
+        let b = button("b", middle_part(), over)
+        if over != .Firm && rng.below(2) == 0 { b.double = .Some(.Media(.Previous)) }
+        if over != .Firm && rng.below(2) == 0 { b.long = .Some(.Media(.Mute)) }
+        let zones: Vec<Zone> = [Zone { step: 0.001, ..under }, move b]
+        if rng.below(2) == 0 { zones.reverse() }
+        let r = open_rig(move zones)
+        // Sometimes it only trembles, sometimes it goes far; now and then it is firm.
+        let far = [0.002f64, 0.01, 0.05][rng.below(3)]
+        let hard = rng.below(2) == 0
+        let (x, y) = (0.5f64, 0.5f64)
+        for _ in 0..rng.below([20u64, 20, 120][rng.below(3)]) + 1 {
+            x += (rng.below(201).to_f64() - 100.0) / 100.0 * far
+            y += (rng.below(201).to_f64() - 100.0) / 100.0 * far
+            frame(mut r, [if hard && rng.below(4) == 0 { firm_finger(1, x, y) } else { finger(1, x, y) }])
+        }
+        frame(mut r, [])
+        for _ in 0..10u64 {
+            r.now += 50 * TEST_MS
+            send(mut r, .Tick)
+        }
+        let log = said(mut r)
+        // One touch alone is never a double tap. Only a firm button can fire again, each time the finger presses.
+        assert (over == .Firm || count_of(log, "press ") + count_of(log, "long ") <= 1) && !log.contains("double ")
+        let has_pressed = log.contains("press b") || log.contains("long b")
+        let has_moved = log.contains("slide m") || log.contains("stroke m")
+        assert !(has_pressed && has_moved)
+        if has_pressed { presses += 1 }
+        if has_moved { moves += 1 }
+    }
+    assert presses > 0 && moves > 0
+}
+
+/// The volume steps when a finger goes down by 0.4 from the "next" button, or another one below it, or both.
+priv fn volume_steps(first: bool, second: bool) -> i64 {
+    let r = open_rig(sample_zones())
+    for i in 0..=40u64 {
+        let y = i.to_f64() * 0.01
+        let contacts: Vec<Contact> = []
+        if first { contacts.push(finger(1, 0.95, 0.1 + y)) }
+        if second { contacts.push(finger(2, 0.95, 0.4 + y)) }
+        frame(mut r, contacts)
+    }
+    frame(mut r, [])
+    total_steps(said(mut r))
+}
+
+test "two fingers on one slider move it no further than one, although one began on a button" {
+    // The lower one isn't on a button, so it gets the slider a little earlier.
+    let one = volume_steps(false, true)
+    assert one < -10 && volume_steps(true, false) < -10 && volume_steps(true, true) == one
+}
+
+test "a late second finger doesn't move a slider too, but a new one can after the first lifted" {
+    let r = open_rig([Zone { step: 0.01, ..slider("s", left()) }])
+    start_slide(mut r, 1, point(0.05, 0.2))
+    let _ = said(mut r)
+    // The second one lands while the first one stays where it is.
+    for i in 0..=20u64 { frame(mut r, [finger(1, 0.05, 0.2), finger(2, 0.05, 0.5 + i.to_f64() * 0.01)]) }
+    assert said(mut r) == ""
+    // The first one goes on, also when the second one is gone.
+    frame(mut r, [finger(1, 0.05, 0.3), finger(2, 0.05, 0.7)])
+    frame(mut r, [finger(1, 0.05, 0.4)])
+    assert total_steps(said(mut r)) == -20
+    // It lifts, and a new finger slides at once, in the very next frame and with the old one's lift in it.
+    frame(mut r, [finger(3, 0.05, 0.2)])
+    frame(mut r, [finger(3, 0.05, 0.25)])
+    frame(mut r, [finger(3, 0.05, 0.35)])
+    assert total_steps(said(mut r)) == -10
+    // Two sliders still move side by side.
+    let r = open_rig([Zone { step: 0.01, ..slider("a", left()) }, Zone { step: 0.01, ..slider("b", rect(0.9, 0.0, 0.1, 1.0)) }])
+    for y in [0.2f64, 0.25, 0.35] { frame(mut r, [finger(1, 0.05, y), finger(2, 0.95, y)]) }
+    let log = said(mut r)
+    assert log.contains("slide a ") && log.contains("slide b ") && total_steps(log) == -20
+}
+
+test "a finger that rests on a slider doesn't stop taps on the button over it" {
+    for zones in corners(.Any) {
+        let r = open_rig(zones.clone())
+        rest(mut r, [finger(1, 0.05, 0.8)], 24)
+        rest(mut r, [finger(1, 0.05, 0.8), finger(2, 0.05, 0.05)], 40)
+        frame(mut r, [finger(1, 0.05, 0.8)])
+        assert said(mut r) == "press b $NEXT"
+    }
+}
+
+test "overlapping zones differ by finger count" {
+    let r = open_rig([Zone { fingers: 2, ..button("two", middle_part(), .Any) }, button("one", middle_part(), .Any)])
+    tap(mut r, 0.5, 0.5)
+    assert said(mut r) == "press one $NEXT"
+    // Both land within the window, 40 ms apart, and lift one after the other.
+    rest(mut r, [finger(1, 0.4, 0.5)], 40)
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5)], 40)
+    frame(mut r, [finger(2, 0.6, 0.5)])
+    assert said(mut r) == ""
+    frame(mut r, [])
+    assert said(mut r) == "press two $NEXT"
+}
+
+priv fn counting() -> Vec<Zone> {
+    let all = rect(0.0, 0.0, 1.0, 1.0)
+    [Zone { fingers: 1, ..canvas("one", all) }, Zone { fingers: 2, ..canvas("two", all) }, Zone { fingers: 3, ..canvas("three", all) }]
+}
+
+test "a finger that lands late still counts while nothing moved" {
+    let r = open_rig(counting())
+    rest(mut r, [finger(1, 0.3, 0.3)], 400)
+    rest(mut r, [finger(1, 0.3, 0.3), finger(2, 0.5, 0.3)], 40)
+    frame(mut r, [finger(1, 0.3, 0.4), finger(2, 0.5, 0.4)])
+    // The middle of both fingers draws.
+    assert said(mut r) == "stroke two 0.4 0.3; point 0.4 0.4"
+}
+
+test "within the landing time a finger counts although the first one moved" {
+    let r = open_rig(counting())
+    slide_to(mut r, 1, point(0.3, 0.3), point(0.3, 0.4), 4)
+    rest(mut r, [finger(1, 0.3, 0.4), finger(2, 0.5, 0.3)], 40)
+    assert said(mut r).starts_with("stroke two ")
+}
+
+test "after the first movement the count is fixed" {
+    let r = open_rig(counting())
+    slide_to(mut r, 1, point(0.3, 0.3), point(0.3, 0.5), 20)
+    assert said(mut r).starts_with("stroke one ")
+    // The second finger is a gesture of its own; only one stroke at a time is drawn.
+    frame(mut r, [finger(1, 0.3, 0.6), finger(2, 0.5, 0.3)])
+    assert said(mut r) == "point 0.3 0.6"
+    for i in 0..20u64 { frame(mut r, [finger(1, 0.3, 0.6), finger(2, 0.5, 0.3 + i.to_f64() * 0.01)]) }
+    assert said(mut r) == ""
+    frame(mut r, [])
+    assert said(mut r) == "stroke_end one lifted"
+}
+
+test "two gestures can run at the same time" {
+    let r = open_rig([slider("s", left()), button("b", middle_part(), .Any)])
+    start_slide(mut r, 1, point(0.05, 0.9))
+    slide_to(mut r, 1, point(0.05, 0.9), point(0.05, 0.7), 20)
+    assert total_steps(said(mut r)) == 2
+    rest(mut r, [finger(1, 0.05, 0.7), finger(2, 0.5, 0.5)], 40)
+    frame(mut r, [finger(1, 0.05, 0.6)])
+    assert said(mut r) == "press b $NEXT; slide s volume 1 x 0.1"
+}
+
+test "taps on neighbouring buttons work although they overlap in time" {
+    // Also with a canvas under both.
+    for under in [Vec.new<Zone>(), [canvas("under", rect(0.0, 0.0, 1.0, 1.0))]] {
+        let zones = under.clone()
+        zones.push(button("a", rect(0.2, 0.0, 0.2, 0.18), .Any))
+        zones.push(button("b", rect(0.4, 0.0, 0.2, 0.18), .Any))
+        let r = open_rig(move zones)
+        rest(mut r, [finger(1, 0.3, 0.1)], 40)
+        rest(mut r, [finger(1, 0.3, 0.1), finger(2, 0.5, 0.1)], 24)
+        rest(mut r, [finger(2, 0.5, 0.1)], 40)
+        frame(mut r, [])
+        assert said(mut r) == "press a $NEXT; press b $NEXT"
+        // Both in one frame.
+        rest(mut r, [finger(1, 0.3, 0.1), finger(2, 0.5, 0.1)], 40)
+        frame(mut r, [])
+        assert said(mut r) == "press a $NEXT; press b $NEXT"
+    }
+}
+
+test "fingers in one zone still count together" {
+    let r = open_rig([button("b", middle_part(), .Any)])
+    // Two or three fingers are too many for a one-finger button.
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5)], 40)
+    frame(mut r, [])
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5), finger(3, 0.5, 0.5)], 40)
+    frame(mut r, [])
+    assert said(mut r) == ""
+    // A third finger spoils a zone for two, also where a button lies over it.
+    let two = open_rig([Zone { fingers: 2, ..button("two", rect(0.0, 0.0, 1.0, 1.0), .Any) }, button("b", middle_part(), .Any)])
+    rest(mut two, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5)], 40)
+    frame(mut two, [])
+    assert said(mut two) == "press two $NEXT"
+    rest(mut two, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5), finger(3, 0.1, 0.1)], 40)
+    frame(mut two, [])
+    assert said(mut two) == ""
+}
+
+test "four fingers that land mixed make two pairs" {
+    let pair = Zone { fingers: 2, ..button("left", rect(0.0, 0.0, 0.5, 1.0), .Any) }
+    let r = open_rig([pair.clone(), Zone { name: "right", rect: rect(0.5, 0.0, 0.5, 1.0), ..pair.clone() }])
+    rest(mut r, [finger(1, 0.1, 0.5), finger(2, 0.7, 0.5), finger(3, 0.3, 0.5), finger(4, 0.9, 0.5)], 40)
+    frame(mut r, [])
+    assert said(mut r) == "press left $NEXT; press right $NEXT"
+}
+
+/// The zones of `docs/samples/layout.toml`.
+priv fn sample_zones() -> Vec<Zone> {
+    [
+        Zone { step: 0.02, fine: true, ticks: true, ..slider("brightness", rect(0.0, 0.0, 0.1, 1.0)) },
+        Zone { step: 0.02, fine: true, ticks: true, ..slider("volume", rect(0.9, 0.0, 0.1, 1.0)) },
+        button("previous", rect(0.0, 0.0, 0.33, 0.18), .Any),
+        button("play_pause", rect(0.33, 0.0, 0.34, 0.18), .Light),
+        button("next", rect(0.67, 0.0, 0.33, 0.18), .Any),
+        canvas("canvas", rect(0.2, 0.2, 0.6, 0.8)),
+    ]
+}
+
+test "a resting finger doesn't block the sample layout" {
+    // In the canvas, outside every zone, on a button, and on the other slider.
+    for at in [point(0.5, 0.9), point(0.15, 0.9), point(0.3, 0.1), point(0.05, 0.5)] {
+        for wait in [0u64, 40, 1000] {
+            let r = open_rig(sample_zones())
+            let still = finger(1, at.x, at.y)
+            rest(mut r, [still], wait)
+            frame(mut r, [still, finger(2, 0.95, 0.87)])
+            for i in 0..=40u64 { frame(mut r, [still, finger(2, 0.95, 0.9 - i.to_f64() * 0.02)]) }
+            assert total_steps(said(mut r)) == 40
+            // The slider's finger lifts, and the next one taps, twice.
+            for id in [3i32, 4] {
+                rest(mut r, [still], 80)
+                rest(mut r, [still, finger(id, 0.5, 0.1)], 80)
+                frame(mut r, [still])
+                assert said(mut r) == "press play_pause $NEXT"
+            }
+            // Later the resting finger lifts and does nothing.
+            rest(mut r, [still], 1500)
+            frame(mut r, [])
+            assert said(mut r) == ""
+        }
+    }
+}
+
+test "a resting finger can still begin something itself" {
+    let r = open_rig(sample_zones())
+    rest(mut r, [finger(1, 0.5, 0.9)], 1000)
+    rest(mut r, [finger(1, 0.5, 0.9), finger(2, 0.5, 0.1)], 80)
+    frame(mut r, [finger(1, 0.5, 0.9)])
+    assert said(mut r) == "press play_pause $NEXT"
+    frame(mut r, [finger(1, 0.5, 0.7)])
+    assert said(mut r) == "stroke canvas 0.5 0.9; point 0.5 0.7"
+}
+
+test "a resting finger waits for a zone that needs more" {
+    let r = open_rig([Zone { fingers: 2, ..button("two", middle_part(), .Any) }, button("one", rect(0.0, 0.0, 0.2, 0.2), .Any)])
+    // Outside the zone for two it is on its own.
+    rest(mut r, [finger(1, 0.4, 0.5)], 400)
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.1, 0.1)], 80)
+    frame(mut r, [finger(1, 0.4, 0.5)])
+    assert said(mut r) == "press one $NEXT"
+    frame(mut r, [])
+    rest(mut r, [finger(1, 0.4, 0.5)], 400)
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5)], 80)
+    frame(mut r, [])
+    assert said(mut r) == "press two $NEXT"
+    // Once another finger began something else, the resting one is counted, and a third can't join it.
+    rest(mut r, [finger(1, 0.4, 0.5)], 200)
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.1, 0.1)], 80)
+    rest(mut r, [finger(1, 0.4, 0.5), finger(3, 0.6, 0.5)], 80)
+    frame(mut r, [])
+    assert said(mut r) == "press one $NEXT"
+}
+
+test "a finger taps the button on which another one rests" {
+    let r = open_rig([button("b", middle_part(), .Any)])
+    rest(mut r, [finger(1, 0.4, 0.5)], 1600)
+    rest(mut r, [finger(1, 0.4, 0.5), finger(2, 0.6, 0.5)], 80)
+    frame(mut r, [finger(1, 0.4, 0.5)])
+    assert said(mut r) == "press b $NEXT"
+    frame(mut r, [])
+    assert said(mut r) == ""
+}
+
+test "a button and the canvas under it are two zones" {
+    for first in [finger(1, 0.5, 0.5), finger(2, 0.1, 0.1)] {
+        let r = open_rig([canvas("under", rect(0.0, 0.0, 1.0, 1.0)), button("b", middle_part(), .Any)])
+        // Whichever lands first.
+        rest(mut r, [first], 24)
+        rest(mut r, [finger(1, 0.5, 0.5), finger(2, 0.1, 0.1)], 40)
+        frame(mut r, [])
+        assert said(mut r) == "press b $NEXT"
+    }
+}
+
+test "a slider starts with the first real movement and without a jump" {
+    let r = open_rig([Zone { step: 0.01, ..slider("s", left()) }])
+    // Slow: the first 1.5 mm are lost, then every hundredth is a step.
+    for i in 0..=10u64 { frame(mut r, [finger(1, 0.05, 0.9 - i.to_f64() * 0.005)]) }
+    assert said(mut r) == "slide s volume 1 x 0.01; slide s volume 1 x 0.01; slide s volume 1 x 0.01"
+    frame(mut r, [])
+    // Fast: it goes on in the frame after the first movement, long before 60 ms.
+    for i in 0..=2u64 { frame(mut r, [finger(2, 0.05, 0.9 - i.to_f64() * 0.1)]) }
+    assert said(mut r) == "slide s volume 10 x 0.01"
+}
+
+test "a slider waits where a zone could want more fingers, without a jump after it" {
+    let r = open_rig([Zone { fingers: 2, ..canvas("two", rect(0.0, 0.0, 1.0, 1.0)) }, slider("s", left())])
+    for i in 0..=7u64 { frame(mut r, [finger(1, 0.05, 0.9 - i.to_f64() * 0.05)]) }
+    assert said(mut r) == ""
+    // 64 ms after landing it starts, from there.
+    frame(mut r, [finger(1, 0.05, 0.5)])
+    assert said(mut r) == ""
+    frame(mut r, [finger(1, 0.05, 0.4)])
+    assert said(mut r) == "slide s volume 1 x 0.1"
+}
+
+test "more steps than fit in a frame are cut, not dropped" {
+    let r = open_rig([Zone { step: 0.001, sensitivity: 100.0, ..slider("s", left()) }])
+    start_slide(mut r, 1, point(0.05, 0.9))
+    frame(mut r, [finger(1, 0.05, 0.8)])
+    // Nothing of the cut part comes later.
+    frame(mut r, [finger(1, 0.05, 0.8)])
+    assert said(mut r) == "slide s volume 1000 x 0.001"
+    frame(mut r, [finger(1, 0.05, 0.9)])
+    assert said(mut r) == "slide s volume -1000 x 0.001"
+}
+
+test "a finger that rested on a button doesn't press it" {
+    for press in [Press.Any, .Light] {
+        for (ms, want) in [(1400u64, "press b $NEXT"), (1600, "")] {
+            let r = open_rig([button("b", middle_part(), press)])
+            rest(mut r, [finger(1, 0.5, 0.5)], ms)
+            frame(mut r, [])
+            assert said(mut r) == want
+        }
+    }
+    // A firm press counts whenever it comes.
+    let r = open_rig([button("b", middle_part(), .Firm)])
+    rest(mut r, [finger(1, 0.5, 0.5)], 3000)
+    frame(mut r, [firm_finger(1, 0.5, 0.5)])
+    assert said(mut r) == "press b $NEXT"
+}
+
+test "a slider with two fingers stops when one lifts" {
+    let r = open_rig([Zone { fingers: 2, ..slider("s", rect(0.0, 0.0, 0.3, 1.0)) }])
+    frame(mut r, [finger(1, 0.05, 0.77), finger(2, 0.2, 0.77)])
+    for i in 0..=20u64 {
+        let y = 0.8 - i.to_f64() * 0.02
+        frame(mut r, [finger(1, 0.05, y), finger(2, 0.2, y)])
+    }
+    assert total_steps(said(mut r)) == 4
+    slide_to(mut r, 2, point(0.2, 0.4), point(0.2, 0.1), 20)
+    assert said(mut r) == ""
+    // One lifts before they moved.
+    frame(mut r, [])
+    rest(mut r, [finger(1, 0.05, 0.8), finger(2, 0.2, 0.8)], 80)
+    slide_to(mut r, 2, point(0.2, 0.8), point(0.2, 0.1), 20)
+    assert said(mut r) == ""
+}
+
+test "a palm never counts, also when it grows" {
+    let r = open_rig(counting())
+    rest(mut r, [palm(1, 0.5, 0.9)], 80)
+    assert r.box.live.touches[0].is_palm
+    // A shrinking palm is still a palm, and the finger beside it is one finger.
+    rest(mut r, [finger(1, 0.5, 0.9), finger(2, 0.3, 0.3)], 80)
+    frame(mut r, [finger(1, 0.5, 0.5), finger(2, 0.3, 0.5)])
+    assert said(mut r) == "stroke one 0.3 0.3; point 0.3 0.5"
+    frame(mut r, [])
+    assert said(mut r) == "stroke_end one lifted"
+    // Growing while it draws.
+    slide_to(mut r, 3, point(0.2, 0.2), point(0.4, 0.4), 20)
+    let _ = said(mut r)
+    frame(mut r, [Contact { width: 30.0, ..finger(3, 0.42, 0.42) }])
+    assert said(mut r) == "stroke_end one cancelled"
+    slide_to(mut r, 3, point(0.42, 0.42), point(0.2, 0.2), 20)
+    frame(mut r, [])
+    assert said(mut r) == ""
+    // Growing while the fingers are still counted.
+    rest(mut r, [finger(4, 0.3, 0.3), finger(5, 0.5, 0.9)], 24)
+    rest(mut r, [finger(4, 0.3, 0.3), palm(5, 0.5, 0.9)], 80)
+    frame(mut r, [finger(4, 0.3, 0.5), palm(5, 0.5, 0.9)])
+    assert said(mut r) == "stroke one 0.3 0.3; point 0.3 0.5"
+}
+
+test "a growing palm doesn't press a button" {
+    let r = open_rig([button("b", rect(0.0, 0.0, 1.0, 1.0), .Any)])
+    rest(mut r, [finger(1, 0.5, 0.5)], 40)
+    rest(mut r, [palm(1, 0.5, 0.5)], 40)
+    frame(mut r, [])
+    assert said(mut r) == ""
+}
+
+test "a stroke has a last point" {
+    let r = rig(pad_layout([canvas("draw", rect(0.0, 0.0, 1.0, 1.0))]))
+    r.e = Engine.new(pad_layout([canvas("draw", rect(0.0, 0.0, 1.0, 1.0))]), Settings { stroke_points: 10 })
+    hold(mut r, [.RightCmd])
+    slide_to(mut r, 1, point(0.0, 0.0), point(1.0, 1.0), 50)
+    frame(mut r, [])
+    let log = said(mut r)
+    assert count_of(log, "point") == 9 && log.ends_with("stroke_end draw too_long")
+}
+
+test "a finger at rest adds no points" {
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0))])
+    slide_to(mut r, 1, point(0.2, 0.2), point(0.4, 0.2), 20)
+    let _ = said(mut r)
+    rest(mut r, [finger(1, 0.4, 0.2)], 8000)
+    assert said(mut r) == ""
+}
+
+test "bad positions, reused ids and copies are survived" {
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), button("b", middle_part(), .Any)])
+    // Not a place: ignored for its whole life.
+    for bad in [std.f64.NAN, std.f64.INFINITY, -5.0, 1.0e300] {
+        frame(mut r, [finger(1, bad, 0.5)])
+        rest(mut r, [finger(1, 0.5, 0.5)], 80)
+        frame(mut r, [])
+    }
+    assert said(mut r) == ""
+    // One frame without a place in between doesn't matter.
+    frame(mut r, [finger(1, 0.5, 0.5)])
+    frame(mut r, [finger(1, std.f64.NAN, 0.5)])
+    frame(mut r, [])
+    assert said(mut r) == "press b $NEXT"
+    // The second contact with one id is ignored.
+    frame(mut r, [finger(1, 0.5, 0.5), finger(1, 0.1, 0.1)])
+    frame(mut r, [finger(1, 0.5, 0.5), finger(1, 0.9, 0.1)])
+    frame(mut r, [])
+    assert said(mut r) == "press b $NEXT"
+    // An id that turns up far away is another finger, and nobody knows when that one landed.
+    frame(mut r, [finger(1, 0.5, 0.5)])
+    rest(mut r, [finger(1, 0.05, 0.5)], 80)
+    slide_to(mut r, 1, point(0.05, 0.5), point(0.3, 0.5), 20)
+    frame(mut r, [])
+    frame(mut r, [finger(1, 0.9, 0.9)])
+    slide_to(mut r, 1, point(0.1, 0.1), point(0.1, 0.5), 20)
+    frame(mut r, [])
+    assert said(mut r) == ""
+}
+
+test "a finger just outside the edge is at the edge" {
+    let r = open_rig([button("corner", rect(0.9, 0.9, 0.1, 0.1), .Any)])
+    tap(mut r, 1.02, 1.04)
+    assert said(mut r) == "press corner $NEXT"
+}
+
+test "touches are lost when frames stop" {
+    for has_tick in [true, false] {
+        let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), button("b", middle_part(), .Any)])
+        frame(mut r, [finger(1, 0.5, 0.5)])
+        slide_to(mut r, 2, point(0.1, 0.1), point(0.1, 0.4), 20)
+        let _ = said(mut r)
+        r.now += 300 * TEST_MS
+        if has_tick {
+            send(mut r, .Tick)
+            assert said(mut r) == "stroke_end draw cancelled"
+        }
+        frame(mut r, [finger(2, 0.1, 0.5)])
+        frame(mut r, [])
+        assert said(mut r) == if has_tick { "" } else { "stroke_end draw cancelled" }
+        tap(mut r, 0.5, 0.5)
+        assert said(mut r) == "press b $NEXT"
+    }
+}
+
+test "too many contacts stop everything until all have lifted" {
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0))])
+    slide_to(mut r, 1, point(0.1, 0.1), point(0.1, 0.4), 20)
+    let _ = said(mut r)
+    let many = [finger(i, 0.5, 0.5) for i in 0..17i32]
+    frame(mut r, many.view_of())
+    assert said(mut r) == "stroke_end draw cancelled"
+    slide_to(mut r, 1, point(0.1, 0.4), point(0.1, 0.8), 20)
+    frame(mut r, [])
+    assert said(mut r) == ""
+    slide_to(mut r, 1, point(0.1, 0.4), point(0.1, 0.8), 20)
+    assert said(mut r).starts_with("stroke draw ")
+}
+
+test "time that jumps doesn't matter" {
+    let r = open_rig([slider("s", left())])
+    start_slide(mut r, 1, point(0.05, 0.9))
+    slide_to(mut r, 1, point(0.05, 0.9), point(0.05, 0.7), 20)
+    r.now -= 4000 * TEST_MS
+    slide_to(mut r, 1, point(0.05, 0.7), point(0.05, 0.5), 20)
+    assert total_steps(said(mut r)) == 4
+    r.now = std.u64.MAX
+    send(mut r, .Tick)
+    r.now = 0
+    send(mut r, .Tick)
+    r.now = 5100 * TEST_MS
+    frame(mut r, [])
+    start_slide(mut r, 1, point(0.05, 0.9))
+    slide_to(mut r, 1, point(0.05, 0.9), point(0.05, 0.7), 20)
+    assert total_steps(said(mut r)) == 2
+}

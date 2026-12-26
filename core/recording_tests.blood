@@ -1,0 +1,122 @@
+/// Recordings as text, and playing them again.
+namespace bloodpad.core
+
+/// A real session in short: a slide, a tap, a stroke that a key press ends.
+priv const SESSION: str = """
+    bloodpad-recording 1
+    # hold right Cmd and slide up on the volume
+    0 app com.apple.Notes
+    1000000 keys right_cmd
+    8000000 frame 1 0.95 0.5 0.6 1.5 11.0
+    16000000 frame 1 0.95 0.45 0.6 1.5 11.0
+    80000000 frame 1 0.95 0.4 0.6 1.5 11.0
+    88000000 frame
+
+    # tap, with a palm beside it
+    100000000 frame 2 0.5 0.1 0.6 1.5 11.0 | 3 0.3 0.9 0.9 7.5 30.0
+    108000000 frame 3 0.3 0.9 0.9 7.5 30.0
+    120000000 frame
+    # draw, then press a shortcut
+    200000000 frame 4 0.5 0.5 0.6 1.5 11.0
+    208000000 frame 4 0.55 0.5 0.6 1.5 11.0
+    270000000 frame 4 0.6 0.55 0.6 1.5 11.0
+    271000000 tick
+    272000000 other_key
+    280000000 frame 4 0.7 0.55 0.6 1.5 11.0
+    300000000 keys none
+    """
+
+test "a session gives the same outputs every time" {
+    let inputs = read_recording(SESSION) catch { e => fail e }
+    assert inputs.len() == 16
+    assert replay(media_layout(), Settings { landing_ns: 50_000_000 }, inputs) == """
+        1000000 open media
+        80000000 slide volume volume 2 x 0.02
+        108000000 press play_pause $NEXT
+        270000000 stroke canvas 0.5 0.5
+        270000000 point 0.55 0.5
+        270000000 point 0.6 0.55
+        272000000 stroke_end canvas cancelled
+        272000000 close media other_key
+
+        """
+}
+
+test "numbers come back exactly" {
+    let numbers = [0.1f64, -0.0, 1.0 / 3.0, 5.0e-324, 1.7976931348623157e308, std.f64.INFINITY, std.f64.NEG_INFINITY, 123456789.12345679, 0.30000000000000004]
+    let inputs: Vec<Input> = []
+    for x in numbers {
+        let c = Contact { id: std.i32.MIN, at: Point { x, y: -x }, pressure: x, size: x, width: x }
+        inputs.push(Input { at_ns: std.u64.MAX, event: .Frame([c, Contact { id: std.i32.MAX, ..c }]) })
+    }
+    let back = read_recording(write_recording(inputs)) catch { e => fail e }
+    assert back == inputs
+    for i in 0..numbers.len() {
+        assert (if back[i].event is .Frame(cs) { cs[1].at.x.to_bits() == numbers[i].to_bits() } else { false })
+    }
+    let odd = read_recording(write_recording([Input { at_ns: 1, event: .Frame([finger(1, std.f64.NAN, 0.0)]) }])) catch { e => fail e }
+    assert (if odd[0].event is .Frame(cs) { cs[0].at.x.is_nan() } else { false })
+}
+
+test "every event comes back" {
+    let inputs: Vec<Input> = []
+    let events: Vec<Event> = [
+        .Tick, .HoldRevoked, .Keys(Mods.of([.Fn, .LeftOption])), .OtherKey, .Keys(Mods.none()), .Frame([]), .FrontApp(""), .FrontApp("com.apple.Safari"),
+        .FrontApp("a b\n1 other_key %41 \u{e9}#|"),
+    ]
+    for e in events { inputs.push(Input { at_ns: inputs.len(), event: e.clone() }) }
+    let text = write_recording(inputs)
+    assert text.lines().len() == 1 + inputs.len()
+    assert (read_recording(text) catch { e => fail e }) == inputs
+}
+
+test "keys pressed without a modifier leave no trace" {
+    let inputs: Vec<Input> = [Input { at_ns: 1, event: .OtherKey }]
+    for (at_ns, held) in [(2u64, Mods.of([.Fn])), (4, Mods.none())] {
+        inputs.push(Input { at_ns, event: .Keys(held) })
+        inputs.push(Input { at_ns: at_ns + 1, event: .OtherKey })
+    }
+    assert write_recording(inputs) == "$RECORDING_HEADER\n2 keys fn\n3 other_key\n4 keys none\n"
+    // It is left out for good, not kept for later.
+    let r = Recorder.new()
+    let text = ""
+    r.push(mut text, inputs[0])
+    assert text == ""
+}
+
+test "a recording can't name a pressed key" {
+    for bad in ["1 other_key a", "1 other_key 12", "1 keys a", "1 keys right_cmd+a", "1 key a", "1 text a"] {
+        assert (try read_recording("$RECORDING_HEADER\n$bad")).is_err()
+    }
+}
+
+test "errors name the line" {
+    for (text, line, reason) in [
+        ("", 1u64, "the first line must be"),
+        ("bloodpad-recording 2\n1 tick", 1, "the first line must be"),
+        ("1 tick\n", 1, "the first line must be"),
+        ("bloodpad-recording 1\n\n# x\n1 tick\ntick", 5, "needs a time and an event"),
+        ("bloodpad-recording 1\nx tick", 2, "\"x\" is not a time"),
+        ("bloodpad-recording 1\n-1 tick", 2, "\"-1\" is not a time"),
+        ("bloodpad-recording 1\n18446744073709551616 tick", 2, "is not a time"),
+        ("bloodpad-recording 1\n1 tock", 2, "no event called \"tock\""),
+        ("bloodpad-recording 1\n1 tick 2", 2, "\"2\" is too much"),
+        ("bloodpad-recording 1\n1 keys", 2, "keys needs a list"),
+        ("bloodpad-recording 1\n1 frame 1 2 3", 2, "six numbers"),
+        ("bloodpad-recording 1\n1 frame 1 0 0 0 0 0 |", 2, "six numbers"),
+        ("bloodpad-recording 1\n1 frame 1 0 0 0 0 0 2 0 0 0 0 0", 2, "instead of \"2\""),
+        ("bloodpad-recording 1\n1 frame 1.5 0 0 0 0 0", 2, "not a contact id"),
+        ("bloodpad-recording 1\n1 frame 1 a 0 0 0 0", 2, "\"a\" is not a number"),
+        ("bloodpad-recording 1\n1 app %4", 2, "two hex digits"),
+        ("bloodpad-recording 1\n1 app %zz", 2, "two hex digits"),
+        ("bloodpad-recording 1\n1 app %ff", 2, "not text"),
+    ] {
+        match try read_recording(text) {
+            .Ok(_) => assert text == "should have failed",
+            .Err(e) => {
+                assert e.line == line
+                assert e.reason.contains(reason)
+            },
+        }
+    }
+}

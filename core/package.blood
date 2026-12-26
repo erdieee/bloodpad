@@ -1,0 +1,5 @@
+/// What the fingers mean: layers, zones, sliders, pressure and the pointer lease. No macOS calls: `caps` is empty and there is no `ffi`.
+Package {
+    name: "bloodpad.core"
+    caps: []
+}

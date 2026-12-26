@@ -1,0 +1,442 @@
+namespace bloodpad.core
+
+priv fn names_of(names: [str]) -> Vec<str> { [n.clone() for n in names] }
+
+/// The set the hard tests use: every built-in shape and the learned ones of the made-up hand.
+priv fn full_set(mut p: Pen) -> ShapeSet {
+    let learned: Vec<LearnedShape> = []
+    for name in DRAWN_SHAPES { learned.push(taught(name, mut p)) }
+    ShapeSet.new(learned)
+}
+
+/// Draws samples until three of them fit, as a user would.
+priv fn taught(name: str, mut p: Pen) -> LearnedShape {
+    for _ in 0..50u64 {
+        let strokes = [sketch(name, NEAT, mut p) for _ in 0..3u64]
+        if (try LearnedShape.learn(name, strokes, SHAPE_ROTATION, ShapeLimits {})) is .Ok(l) { return l.clone() }
+    }
+    assert false
+    LearnedShape { name: name.clone(), samples: [] }
+}
+
+/// How often strokes were right, unclear and wrong. `worst` is the lowest number of right ones for one shape.
+@derive(Copy, Eq, std.Show)
+priv struct Tally { right: u64, unclear: u64, wrong: u64, worst: u64 }
+
+/// Draws every shape `count` times while all of them compete.
+priv fn tally(s: ShapeSet, shapes: [str], h: Hand, count: u64, mut p: Pen) -> Tally {
+    let all = Tally { right: 0, unclear: 0, wrong: 0, worst: count }
+    for name in shapes {
+        let right: u64 = 0
+        for _ in 0..count {
+            match found(s, sketch(name, h, mut p), shapes) {
+                "" => all.unclear += 1,
+                other => if other == name { right += 1 } else { all.wrong += 1 },
+            }
+        }
+        all.right += right
+        all.worst = std.num.min(all.worst, right)
+    }
+    all
+}
+
+/// The name of the shape, or nothing when it is unclear.
+priv fn found(s: ShapeSet, stroke: [Point], used: [str]) -> str {
+    if s.recognize(stroke, used, ShapeLimits {}) is .Recognized { name, .. } { name.clone() } else { "" }
+}
+
+/// How many of `count` scribbles are taken for a shape.
+priv fn false_alarms(s: ShapeSet, kind: str, used: [str], count: u64, mut p: Pen) -> u64 {
+    let n: u64 = 0
+    for _ in 0..count {
+        if found(s, scribble(kind, mut p), used) != "" { n += 1 }
+    }
+    n
+}
+
+priv const DEFAULT_SHAPES: [str; 2] = ["circle", "check"]
+
+/// A clean drawing from corners.
+priv fn clean(corners: [Point], size_mm: f64, degrees: f64) -> Vec<Point> {
+    let still = Hand { lean: 0.0, warp: 0.0, tremor_mm: 0.0, closing: 0.0 }
+    let p = Pen { state: 3 }
+    drawn(corners, size_mm, degrees, still, mut p)
+}
+
+priv fn clean_line(degrees: f64) -> Vec<Point> { clean([corner(0.0, 0.0), corner(1.0, 0.0)], 30.0, -degrees) }
+
+priv fn ell(size_mm: f64, degrees: f64) -> Vec<Point> { clean([corner(0.0, 0.0), corner(0.0, 1.0), corner(0.6, 1.0)], size_mm, degrees) }
+
+priv fn arrow(degrees: f64) -> Vec<Point> { clean([corner(0.0, 0.0), corner(0.6, 0.5), corner(0.0, 1.0)], 30.0, degrees) }
+
+priv fn learned(name: str, strokes: [Vec<Point>]) -> LearnedShape {
+    LearnedShape.learn(name, strokes, SHAPE_ROTATION, ShapeLimits {}) catch { e => {
+        assert e.reason() == ""
+        LearnedShape { name: name.clone(), samples: [] }
+    } }
+}
+
+// The numbers below are for the made-up hand of `shape_pen_tests.blood`. They say nothing about accuracy on a trackpad.
+
+test "every built-in shape against all others" {
+    let p = Pen { state: 9001 }
+    let s = ShapeSet.new([])
+    // Of 1000: neat at least 98 %, sloppy at least 96 %, wrong at most 0.2 %.
+    let neat = tally(s, BUILT_IN_SHAPES, NEAT, 100, mut p)
+    assert neat.right >= 980 && neat.wrong <= 2 && neat.worst >= 85
+    let sloppy = tally(s, BUILT_IN_SHAPES, SLOPPY, 100, mut p)
+    assert sloppy.right >= 960 && sloppy.wrong <= 2 && sloppy.worst >= 80
+}
+
+test "built-in and learned shapes together" {
+    let p = Pen { state: 9002 }
+    let s = full_set(mut p)
+    let used = names_of(BUILT_IN_SHAPES)
+    for n in DRAWN_SHAPES { used.push(n.clone()) }
+    // Of 1800: at least 96 % right, wrong at most 0.5 %.
+    let sloppy = tally(s, used, SLOPPY, 100, mut p)
+    assert sloppy.right >= 1728 && sloppy.wrong <= 9 && sloppy.worst >= 75
+}
+
+test "circle and check of the default layout are never mixed up" {
+    let p = Pen { state: 9003 }
+    let s = ShapeSet.new([])
+    let t = tally(s, DEFAULT_SHAPES, SLOPPY, 1500, mut p)
+    // The worst are checks: their proportions vary a lot here, and the very narrow and very even ones stay unclear.
+    assert t.wrong == 0 && t.worst >= 1350
+    let usual: u64 = 0
+    for _ in 0..1000u64 {
+        if found(s, sketch("usual_check", SLOPPY, mut p), DEFAULT_SHAPES) == "check" { usual += 1 }
+    }
+    assert usual >= 990
+}
+
+test "the four shapes of the default layout are never mixed up" {
+    let p = Pen { state: 9020 }
+    let s = ShapeSet.new([])
+    let used = ["circle", "check", "square", "triangle"]
+    // Of 1500 each. Only what is unclear is missing, never one for another.
+    let t = tally(s, used, SLOPPY, 1500, mut p)
+    assert t.wrong == 0 && t.worst >= 1300
+    for name in BUILT_IN_SHAPES {
+        if used.any({ d => d == name }) { continue }
+        let acts: u64 = 0
+        for _ in 0..300u64 {
+            if found(s, sketch(name, SLOPPY, mut p), used) != "" { acts += 1 }
+        }
+        assert acts <= 3
+    }
+    // Of 500.
+    for kind in SCRIBBLES { assert false_alarms(s, kind, used, 500, mut p) <= 10 }
+}
+
+test "a drawing of an unused built-in shape does nothing" {
+    let p = Pen { state: 9011 }
+    let s = ShapeSet.new([])
+    for name in BUILT_IN_SHAPES {
+        if DEFAULT_SHAPES.any({ d => d == name }) { continue }
+        let acts: u64 = 0
+        for _ in 0..300u64 {
+            if found(s, sketch(name, SLOPPY, mut p), DEFAULT_SHAPES) != "" { acts += 1 }
+        }
+        assert acts <= 3
+    }
+    let box = clean([corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0), corner(0.0, 0.0)], 40.0, 0.0)
+    assert s.recognize(box, DEFAULT_SHAPES, ShapeLimits {}) is .Unclear(.OtherShape { name: n, .. }) && n == "square"
+}
+
+test "a learned square doesn't turn squares into circles" {
+    let p = Pen { state: 9015 }
+    // Drawn as an arrow, so that nothing but the replaced built-in shape knows a real square.
+    let s = ShapeSet.new([learned("square", [arrow(0.0), arrow(4.0), arrow(-4.0)])])
+    let both = ["circle", "check", "square"]
+    let acts: u64 = 0
+    for _ in 0..300u64 {
+        let stroke = sketch("square", SLOPPY, mut p)
+        if found(s, stroke, DEFAULT_SHAPES) != "" { acts += 1 }
+        if found(s, stroke, both) != "" { acts += 1 }
+    }
+    assert acts <= 6
+    assert found(s, arrow(0.0), both) == "square" && found(s, sketch("circle", NEAT, mut p), both) == "circle"
+}
+
+test "ovals still are circles" {
+    let p = Pen { state: 9012 }
+    let s = ShapeSet.new([])
+    for height in [0.8f64, 0.65, 0.5] {
+        let ring = [corner(turn_cos(i, 48), height * turn_sin(i, 48)) for i in 0..=48u64]
+        let right: u64 = 0
+        for _ in 0..200u64 {
+            let turned = pen_between(mut p, 0.0, 360.0)
+            if found(s, drawn(started_anywhere(ring, SLOPPY, mut p), 30.0, turned, SLOPPY, mut p), DEFAULT_SHAPES) == "circle" { right += 1 }
+        }
+        assert right >= 196
+    }
+}
+
+test "an unused built-in shape has no say against a learned one" {
+    // Nearly a square, so the built-in square may well fit better.
+    let box = [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, 1.0), corner(0.0, 1.0), corner(0.0, 0.0)]
+    let wide = [corner(0.0, 0.0), corner(1.2, 0.0), corner(1.2, 1.0), corner(0.0, 1.0), corner(0.0, 0.0)]
+    let s = ShapeSet.new([learned("tile", [clean(wide, 20.0, 0.0), clean(wide, 30.0, 0.0), clean(wide, 40.0, 0.0)])])
+    let stroke = clean(box, 30.0, 0.0)
+    assert s.recognize(stroke, ["square"], ShapeLimits {}) is .Recognized { score: a, .. }
+        && s.recognize(stroke, ["tile"], ShapeLimits {}) is .Recognized { score: b, .. } && a > b
+}
+
+test "learned shapes need a higher score" {
+    let s = ShapeSet.new([learned("ell", [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)])])
+    let ring = [corner(turn_cos(i, 48), turn_sin(i, 48)) for i in 0..=48u64]
+    let strict = ShapeLimits { least_learned_score: 1.1 }
+    assert s.recognize(ell(30.0, 0.0), ["ell"], strict) is .Unclear(.LowScore { .. })
+    assert s.recognize(clean(ring, 30.0, 0.0), ["circle"], strict) is .Recognized { .. }
+}
+
+test "scribbles are no learned shape" {
+    let p = Pen { state: 9013 }
+    let s = full_set(mut p)
+    // Of 300: arcs look most like ">", and a slide may lean as far as the learned "/".
+    for kind in SCRIBBLES { assert false_alarms(s, kind, DRAWN_SHAPES, 300, mut p) <= 18 }
+    let t = tally(s, DRAWN_SHAPES, SLOPPY, 100, mut p)
+    assert t.right >= 776 && t.wrong <= 2
+}
+
+test "zigzags of three to eight strokes" {
+    let p = Pen { state: 9014 }
+    let s = ShapeSet.new([])
+    let six: u64 = 0
+    let two: u64 = 0
+    for _ in 0..300u64 {
+        if found(s, sketch("zigzag_6", SLOPPY, mut p), BUILT_IN_SHAPES) == "zigzag" { six += 1 }
+        if found(s, sketch("zigzag_2", SLOPPY, mut p), BUILT_IN_SHAPES) == "zigzag" { two += 1 }
+    }
+    // Two strokes are a caret or a V.
+    assert six >= 210 && two == 0
+}
+
+test "scribbles are no shape" {
+    let p = Pen { state: 9004 }
+    let s = ShapeSet.new([])
+    for kind in SCRIBBLES { assert false_alarms(s, kind, DEFAULT_SHAPES, 300, mut p) <= 4 }
+    // With ten shapes some random corners really are a triangle, and some arcs a caret.
+    for kind in ["wander", "corners", "to_and_fro", "arc", "blob"] { assert false_alarms(s, kind, BUILT_IN_SHAPES, 300, mut p) <= 15 }
+}
+
+test "sliding up, down, to and fro is no circle and no check" {
+    let p = Pen { state: 9005 }
+    let s = ShapeSet.new([])
+    assert false_alarms(s, "slide", DEFAULT_SHAPES, 500, mut p) == 0
+    assert false_alarms(s, "to_and_fro", DEFAULT_SHAPES, 500, mut p) == 0
+    assert false_alarms(s, "retrace", DEFAULT_SHAPES, 500, mut p) <= 5
+    assert false_alarms(s, "to_and_fro", ["line_up", "line_down"], 500, mut p) == 0
+    // Down a little and up again on the same line is no check, not even for a user who lowered the score.
+    let retrace = clean([corner(0.0, -0.3), corner(0.0, 0.0), corner(0.0, -1.0)], 40.0, 25.0)
+    assert s.recognize(retrace, ["check"], ShapeLimits { least_score: 0.4 }) is .Unclear(_)
+}
+
+test "a circle counts from any start, in both directions, small and big" {
+    let s = ShapeSet.new([])
+    for start in 0..12u64 {
+        for side in [1.0f64, -1.0] {
+            let ring = [corner(turn_cos(i + start * 4, 48), side * turn_sin(i + start * 4, 48)) for i in 0..=48u64]
+            for size in [12.0f64, 30.0, 70.0] { assert found(s, clean(ring, size, 0.0), BUILT_IN_SHAPES) == "circle" }
+        }
+    }
+}
+
+test "points of the engine become mm, so a round circle stays round" {
+    let round = Settings { pad_width_mm: 200.0, pad_height_mm: 50.0 }
+    let part = [Point { x: 0.5 + 0.1 * turn_cos(i, 48), y: 0.5 + 0.4 * turn_sin(i, 48) } for i in 0..=48u64]
+    let s = ShapeSet.new([])
+    assert stroke_mm([Point { x: 0.5, y: 0.5 }], round) == [Point { x: 100.0, y: 25.0 }]
+    assert found(s, stroke_mm(part, round), BUILT_IN_SHAPES) == "circle"
+}
+
+test "lines go by their direction" {
+    let s = ShapeSet.new([])
+    for d in [-20.0f64, 0.0, 20.0] {
+        assert found(s, clean_line(d), BUILT_IN_SHAPES) == "line_right"
+        assert found(s, clean_line(90.0 + d), BUILT_IN_SHAPES) == "line_up"
+        assert found(s, clean_line(180.0 + d), BUILT_IN_SHAPES) == "line_left"
+        assert found(s, clean_line(270.0 + d), BUILT_IN_SHAPES) == "line_down"
+    }
+    for d in [45.0f64, 135.0, 225.0, 315.0] { assert found(s, clean_line(d), BUILT_IN_SHAPES) == "" }
+}
+
+test "each shape has its own limit for rotation" {
+    let s = ShapeSet.new([learned("ell", [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)])])
+    assert found(s, ell(30.0, 20.0), ["ell"]) == "ell"
+    assert found(s, ell(30.0, 120.0), ["ell"]) == ""
+    assert s.set_rotation("ell", 180.0)
+    for d in [20.0f64, 90.0, 120.0, 180.0, 270.0] { assert found(s, ell(30.0, d), ["ell"]) == "ell" }
+    assert s.set_rotation("ell", 0.0)
+    assert found(s, ell(30.0, 0.0), ["ell"]) == "ell"
+    assert found(s, ell(30.0, 45.0), ["ell"]) == ""
+    // A line that has to be upright may still be a little off.
+    assert s.set_rotation("line_up", 0.0)
+    assert found(s, clean_line(95.0), ["line_up"]) == "line_up"
+    assert found(s, clean_line(110.0), ["line_up"]) == ""
+    assert !s.set_rotation("nothing", 0.0)
+}
+
+test "only the shapes in use compete" {
+    let s = ShapeSet.new([])
+    let ring = [corner(turn_cos(i, 48), turn_sin(i, 48)) for i in 0..=48u64]
+    assert found(s, clean(ring, 30.0, 0.0), ["circle", "square"]) == "circle"
+    assert found(s, clean(ring, 30.0, 0.0), ["check", "line_up"]) == ""
+    assert s.recognize(clean(ring, 30.0, 0.0), [], ShapeLimits {}) == .Unclear(.LowScore { nearest: .None, score: 0.0 })
+}
+
+test "an unclear stroke says why" {
+    let samples = [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)]
+    let s = ShapeSet.new([learned("one", samples), learned("two", samples)])
+    let limits = ShapeLimits {}
+    assert s.recognize(ell(5.0, 0.0), ["one"], limits) == .Unclear(.TooShort)
+    assert s.recognize(ell(30.0, 0.0), ["one", "two"], limits) is .Unclear(.TooClose { .. })
+    assert s.recognize(arrow(0.0), ["one"], limits) is .Unclear(.LowScore { .. })
+}
+
+test "samples have to be three, big enough and alike" {
+    let limits = ShapeLimits {}
+    let good = ell(30.0, 0.0)
+    let turned = arrow(0.0)
+    let badly_named = try LearnedShape.learn("my star", [good.clone(), good.clone(), good.clone()], SHAPE_ROTATION, limits)
+    assert badly_named.err() == .Some(.BadName)
+    let why = [
+        refusal([good.clone(), good.clone()]),
+        refusal([good.clone(), good.clone(), good.clone(), good.clone()]),
+        refusal([good.clone(), ell(limits.least_mm / 2.0, 0.0), good.clone()]),
+        refusal([good.clone(), good.clone(), turned.clone()]),
+        refusal([turned.clone(), good.clone(), good.clone()]),
+        refusal([good.clone(), turned.clone(), clean_line(0.0)]),
+        refusal([good.clone(), good.clone(), []]),
+        refusal([good.clone(), good.clone(), good.clone()]),
+    ]
+    assert why == [
+        "a shape needs 3 samples, but there are 2",
+        "a shape needs 3 samples, but there are 4",
+        "sample 2 is too small",
+        "sample 3 looks different from the others",
+        "sample 1 looks different from the others",
+        "the samples look too different from each other",
+        "sample 3 is too small",
+        "",
+    ]
+}
+
+test "closed samples have to start at one place and go one way" {
+    let hint = LearnError.StartDiffers.reason()
+    let same = box_from(0, 1.0)
+    assert refusal([same.clone(), box_from(0, 1.0), box_from(0, 1.0)]) == ""
+    assert refusal([same.clone(), box_from(1, 1.0), box_from(2, 1.0)]) == hint
+    assert refusal([same.clone(), same.clone(), box_from(2, 1.0)]) == hint
+    assert refusal([same.clone(), same.clone(), box_from(0, -1.0)]) == hint
+    // Another shape stays another shape.
+    assert refusal([same.clone(), same.clone(), ell(30.0, 0.0)]) == "sample 3 looks different from the others"
+}
+
+/// A rectangle from corner `start`; `side` -1 goes the other way round.
+priv fn box_from(start: u64, side: f64) -> Vec<Point> {
+    let corners = [corner(0.0, 0.0), corner(1.6 * side, 0.0), corner(1.6 * side, 1.0), corner(0.0, 1.0)]
+    clean([corners[(start + i) % 4] for i in 0..=4u64], 30.0, 0.0)
+}
+
+priv fn refusal(strokes: [Vec<Point>]) -> str {
+    let l = LearnedShape.learn("x", strokes, SHAPE_ROTATION, ShapeLimits {}) catch { e => return e.reason() }
+    assert l.samples.len() == SHAPE_SAMPLES && l.samples.all({ s => s.len() == TRACE_POINTS })
+    ""
+}
+
+test "a learned line goes by its direction too" {
+    let s = ShapeSet.new([learned("slash", [clean_line(40.0), clean_line(45.0), clean_line(50.0)])])
+    let used = names_of(BUILT_IN_SHAPES)
+    used.push("slash")
+    assert found(s, clean_line(45.0), used) == "slash"
+    assert found(s, clean_line(225.0), used) == ""
+    assert found(s, clean_line(0.0), used) == "line_right"
+}
+
+test "saved samples give the same shape again, and replace a built-in one" {
+    let l = learned("check", [arrow(0.0), arrow(4.0), arrow(-4.0)])
+    // Learning from what was saved must keep working.
+    let again = learned("check", l.samples)
+    let s = ShapeSet.new([l, again])
+    assert s.names() == names_of(BUILT_IN_SHAPES)
+    assert s.contains("check") && s.contains("circle") && !s.contains("ell")
+    assert found(s, arrow(0.0), DEFAULT_SHAPES) == "check"
+    let p = Pen { state: 9006 }
+    assert found(s, sketch("check", NEAT, mut p), DEFAULT_SHAPES) == ""
+}
+
+test "a finished stroke gives the action of its shape" {
+    let s = Settings {}
+    let set = ShapeSet.new([learned("ell", [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)])])
+    let l = media_layout()
+    l.apps[0].layers[0].shapes.push(Shape { shape: "ell", action: .Text("L") })
+    let base = l.layers_for("com.apple.Notes")[0].clone()
+    let safari = l.layers_for("com.apple.Safari")[0].clone()
+    let ring = [Point { x: 0.5 + 15.0 * turn_cos(i, 48) / s.pad_width_mm, y: 0.5 + 15.0 * turn_sin(i, 48) / s.pad_height_mm } for i in 0..=48u64]
+    let corner_stroke = [Point { x: p.x / s.pad_width_mm, y: p.y / s.pad_height_mm } for p in ell(30.0, 0.0)]
+    let limits = ShapeLimits {}
+    assert base.finish_stroke(set, ring, .Lifted, s, limits) is .Act { shape: a, action: b, .. } && a == "circle" && b == .OpenApp("Safari")
+    // The app changes what the circle does, and has one shape more.
+    assert safari.finish_stroke(set, ring, .Lifted, s, limits) is .Act { action: b, .. } && b == .Media(.Mute)
+    assert safari.finish_stroke(set, corner_stroke, .Lifted, s, limits) is .Act { action: b, .. } && b == .Text("L")
+    assert base.finish_stroke(set, corner_stroke, .Lifted, s, limits) is .Nothing(.Unclear(.LowScore { .. }))
+    for how in [StrokeEnd.Cancelled, .TooLong] {
+        assert base.finish_stroke(set, ring, how, s, limits) == .Nothing(.NotLifted(how))
+    }
+    assert base.finish_stroke(set, [], .Lifted, s, limits) == .Nothing(.Unclear(.TooShort))
+}
+
+test "only a usable rotation is stored" {
+    let samples = [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)]
+    let cases: Vec<(f64, f64)> = [(std.f64.NAN, SHAPE_ROTATION), (-5.0, 0.0), (0.0, 0.0), (40.0, 40.0), (std.f64.INFINITY, 180.0), (std.f64.NEG_INFINITY, 0.0)]
+    for c in cases { assert LearnedShape.learn("ell", samples, c.0, ShapeLimits {})?.rotation_degrees == c.1 }
+}
+
+test "learning warns about a shape that looks the same" {
+    let s = ShapeSet.new([learned("corner", [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)])])
+    let ring = [corner(turn_cos(i, 48), turn_sin(i, 48)) for i in 0..=48u64]
+    let limits = ShapeLimits {}
+    let round = learned("ball", [clean(ring, 20.0, 0.0), clean(ring, 30.0, 0.0), clean(ring, 40.0, 0.0)])
+    assert s.too_close(round, limits) is .Some(c) && c.name == "circle" && c.score > 0.9
+    let bent = learned("ell", [ell(25.0, 5.0), ell(30.0, 5.0), ell(35.0, 5.0)])
+    assert s.too_close(bent, limits) is .Some(c) && c.name == "corner"
+    // The same name replaces the shape, so it isn't compared.
+    assert s.too_close(learned("corner", bent.samples), limits) == .None
+    assert s.too_close(learned("arrow", [arrow(0.0), arrow(3.0), arrow(-3.0)]), limits) == .None
+}
+
+test "any stroke is survived" {
+    let p = Pen { state: 9007 }
+    let odd = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.MAX, std.f64.MIN, std.f64.MIN_POSITIVE, 0.0, -0.0, 1.0e18, 9999.0, 30.0]
+    let same = [corner(5.0, 5.0) for _ in 0..1024u64]
+    let strokes: Vec<Vec<Point>> = [[], [corner(1.0, 1.0)], [corner(std.f64.NAN, 1.0)], [corner(0.0, 0.0), corner(20.0, 0.0)], same]
+    for size in [2u64, 3, 10, 100, 1024] {
+        for percent in [100u64, 20, 2] {
+            let stroke: Vec<Point> = []
+            for _ in 0..size {
+                let x = if pen_chance(mut p, percent) { odd[pen_roll(mut p) % odd.len()] } else { pen_between(mut p, 0.0, 120.0) }
+                let y = if pen_chance(mut p, percent) { odd[pen_roll(mut p) % odd.len()] } else { pen_between(mut p, 0.0, 70.0) }
+                stroke.push(corner(x, y))
+            }
+            strokes.push(move stroke)
+        }
+    }
+    let broken = [LearnedShape { name: "none", samples: [] }, LearnedShape { name: "odd", rotation_degrees: std.f64.NAN, samples: strokes.clone() }]
+    let s = ShapeSet.new(broken)
+    let used = names_of(BUILT_IN_SHAPES)
+    used.push("none")
+    used.push("odd")
+    for i in 0..strokes.len() {
+        for x in odd {
+            let limits = ShapeLimits { least_mm: x, least_score: x, least_margin: x, least_alike: x, close_score: x }
+            if s.recognize(strokes[i], used, limits) is .Recognized { score, .. } { assert score >= 0.0 && score <= 1.0 }
+            let three = [strokes[i].clone(), strokes[(i + 1) % strokes.len()].clone(), strokes[i].clone()]
+            if (try LearnedShape.learn("odd", three, x, limits)) is .Ok(l) { assert l.samples.len() == SHAPE_SAMPLES }
+        }
+        let _ = s.too_close(broken[1], ShapeLimits {})
+    }
+    for i in [0u64, 1, 2, 4] { assert s.recognize(strokes[i], used, ShapeLimits {}) == .Unclear(.TooShort) }
+}

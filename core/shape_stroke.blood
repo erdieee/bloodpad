@@ -1,0 +1,187 @@
+/// Strokes made comparable. This is Protractor (Yang Li, CHI 2010), the closed-form successor of the $1 recognizer
+/// (Wobbrock, Wilson and Li, UIST 2007): even spacing, no position, no size, and the best rotation from one formula
+/// instead of a search. One change: the direction of travel counts as much as the position, which tells corners from curves.
+namespace bloodpad.core
+
+/// Points every stroke is reduced to.
+priv const TRACE_POINTS: u64 = 64
+/// No trackpad is this big, so a point further away is a fault.
+priv const FARTHEST_MM: f64 = 10_000.0
+/// How much the directions count; the positions get the rest.
+priv const DIRECTION_WEIGHT: f64 = 0.6
+/// How far a straight line may bend, and how far it may go back, as parts of its length.
+priv const LINE_BEND: f64 = 0.12
+priv const LINE_RETREAT: f64 = 0.08
+/// Nobody draws an exact line, so its direction may always be this many degrees off.
+priv const LEAST_LINE_SLACK: f64 = 10.0
+/// A stroke thinner than `THIN` never matches a shape wider than `WIDE`: without this, going to and fro on one line looks a lot like a narrow check.
+/// Every built-in shape that is no line has to be wider than `WIDE`.
+priv const THIN: f64 = 0.1
+priv const WIDE: f64 = 0.13
+/// A closed shape ends this near to its start, as a part of its diagonal.
+priv const LARGEST_GAP: f64 = 0.45
+
+/// A stroke ready to be compared.
+priv struct Trace {
+    /// Positions around the middle, then directions. All squares together add up to 1.
+    features: Vec<Point>,
+    /// Spread across the stroke divided by the spread along it: 0 is a line, 1 is a circle.
+    thickness: f64,
+    /// From the last point to the first, as a part of the diagonal.
+    gap: f64,
+    /// The direction in degrees of a straight line: 0 is right, 90 is up.
+    line: Option<f64>,
+}
+
+priv fn length_between(a: Point, b: Point) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// `points` without what can't come from a trackpad.
+priv fn usable_points(points: [Point]) -> Vec<Point> {
+    [p for p in points if p.x.abs() <= FARTHEST_MM && p.y.abs() <= FARTHEST_MM]
+}
+
+/// The diagonal of the smallest box around `points`.
+priv fn diagonal_of(points: [Point]) -> f64 {
+    if points.is_empty() { return 0.0 }
+    let low = points[0]
+    let high = points[0]
+    for p in points {
+        low = Point { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }
+        high = Point { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) }
+    }
+    length_between(low, high)
+}
+
+/// `count` points along the same way, all the same distance apart. Empty only when `points` is.
+priv fn resampled(points: [Point], count: u64) -> Vec<Point> {
+    let out: Vec<Point> = Vec.with_capacity(count)
+    if points.is_empty() { return out }
+    let total: f64 = 0.0
+    for i in 1..points.len() { total += length_between(points[i - 1], points[i]) }
+    let gaps = std.num.max(count, 2) - 1
+    // The way up to `points[at]`.
+    let gone: f64 = 0.0
+    let at: u64 = 0
+    for i in 0..count {
+        let goal = total * i.to_f64() / gaps.to_f64()
+        while at + 2 < points.len() && gone + length_between(points[at], points[at + 1]) < goal {
+            gone += length_between(points[at], points[at + 1])
+            at += 1
+        }
+        let a = points[at]
+        let b = if at + 1 < points.len() { points[at + 1] } else { a }
+        let step = length_between(a, b)
+        let part = if step > 0.0 { limited((goal - gone) / step, 0.0, 1.0) } else { 0.0 }
+        out.push(Point { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part })
+    }
+    out
+}
+
+/// Takes the tremor out of evenly spaced points. The ends stay.
+priv fn smoothed(points: [Point]) -> Vec<Point> {
+    let out = points.to_vec()
+    for i in 1..points.len().saturating_sub(1) {
+        let a = points[i - 1]
+        let b = points[i]
+        let c = points[i + 1]
+        out[i] = Point { x: (a.x + 2.0 * b.x + c.x) / 4.0, y: (a.y + 2.0 * b.y + c.y) / 4.0 }
+    }
+    out
+}
+
+/// The direction of `points` in degrees, when they are one straight line drawn in one go.
+priv fn line_of(points: [Point]) -> Option<f64> {
+    if points.is_empty() { return .None }
+    let a = points[0]
+    let b = points[points.len() - 1]
+    let length = length_between(a, b)
+    if !(length > 0.0) { return .None }
+    let x = (b.x - a.x) / length
+    let y = (b.y - a.y) / length
+    let furthest: f64 = 0.0
+    for p in points {
+        let along = (p.x - a.x) * x + (p.y - a.y) * y
+        let aside = (p.x - a.x) * y - (p.y - a.y) * x
+        if aside.abs() > length * LINE_BEND || furthest - along > length * LINE_RETREAT { return .None }
+        furthest = std.f64.max(furthest, along)
+    }
+    .Some(degrees(std.f64.atan2(-y, x)))
+}
+
+priv fn degrees(radians: f64) -> f64 { radians * 180.0 / std.f64.PI }
+
+/// `None` when the points have no size, so that nothing can be said about them.
+priv fn trace(points: [Point]) -> Option<Trace> {
+    let usable = usable_points(points)
+    let diagonal = diagonal_of(usable)
+    if !(diagonal > 0.000001) { return .None }
+    let even = smoothed(smoothed(resampled(usable, TRACE_POINTS)))
+    let count = even.len()
+    let middle_x: f64 = 0.0
+    let middle_y: f64 = 0.0
+    for p in even {
+        middle_x += p.x / count.to_f64()
+        middle_y += p.y / count.to_f64()
+    }
+    // Spread in both directions and how they go together.
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    let features: Vec<Point> = Vec.with_capacity(2 * TRACE_POINTS)
+    for p in even {
+        let x = p.x - middle_x
+        let y = p.y - middle_y
+        xx += x * x
+        yy += y * y
+        xy += x * y
+        features.push(Point { x, y })
+    }
+    let spread = xx + yy
+    if !(spread > 0.0) { return .None }
+    let weight = std.f64.sqrt((1.0 - DIRECTION_WEIGHT) / spread)
+    for f in mut features { f = Point { x: f.x * weight, y: f.y * weight } }
+    let each = std.f64.sqrt(DIRECTION_WEIGHT / count.to_f64())
+    for i in 0..count {
+        let a = even[i.saturating_sub(2)]
+        let b = even[std.num.min(i + 2, count - 1)]
+        let length = length_between(a, b)
+        let scale = if length > 0.0 { each / length } else { 0.0 }
+        features.push(Point { x: (b.x - a.x) * scale, y: (b.y - a.y) * scale })
+    }
+    let apart = std.f64.hypot(xx - yy, 2.0 * xy)
+    let gap = length_between(usable[0], usable[usable.len() - 1]) / diagonal
+    .Some(Trace {
+        features,
+        thickness: std.f64.sqrt(std.f64.max(spread - apart, 0.0) / (spread + apart)),
+        gap,
+        line: line_of(even),
+    })
+}
+
+/// How well two strokes fit, from 0 to 1, when one may be turned by up to `rotation` degrees.
+priv fn agreement(a: Trace, b: Trace, rotation: f64) -> f64 {
+    if std.f64.min(a.thickness, b.thickness) < THIN && std.f64.max(a.thickness, b.thickness) > WIDE { return 0.0 }
+    let along: f64 = 0.0
+    let across: f64 = 0.0
+    for i in 0..std.num.min(a.features.len(), b.features.len()) {
+        let p = a.features[i]
+        let q = b.features[i]
+        along += p.x * q.x + p.y * q.y
+        across += p.x * q.y - p.y * q.x
+    }
+    let most = limited(rotation, 0.0, 180.0) * std.f64.PI / 180.0
+    let turn = limited(std.f64.atan2(across, along), -most, most)
+    let likeness = along * std.f64.cos(turn) + across * std.f64.sin(turn)
+    // The angle between the two: more even than its cosine, which is near 1 for nearly everything.
+    limited(1.0 - std.f64.acos(limited(likeness, -1.0, 1.0)) * 2.0 / std.f64.PI, 0.0, 1.0)
+}
+
+/// Like `agreement` for the directions of two straight lines: 0 when they are more than `rotation` degrees apart.
+priv fn line_agreement(a: f64, b: f64, rotation: f64) -> f64 {
+    let most = limited(rotation, LEAST_LINE_SLACK, 180.0)
+    let apart = std.f64.rem_euclid(a - b, 360.0)
+    if apart > 180.0 { apart = 360.0 - apart }
+    if most >= 180.0 { return 1.0 }
+    if apart > most { return 0.0 }
+    1.0 - 0.2 * apart / most
+}

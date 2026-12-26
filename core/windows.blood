@@ -1,0 +1,122 @@
+/// Where `Action.Window` can put a window, and what else it can do with it.
+namespace bloodpad.core
+
+/// For lists and menus, in the order of `WINDOW_PLACES`.
+@derive(Copy, Eq, std.Show)
+pub enum PlaceGroup { Halves, Quarters, Thirds, Fourths, Sixths, Size, Move, Window, Mac }
+
+/// The heading over a group.
+pub fn PlaceGroup.label(g: PlaceGroup) -> str {
+    match g {
+        .Halves => "Halves",
+        .Quarters => "Quarters",
+        .Thirds => "Thirds",
+        .Fourths => "Fourths",
+        .Sixths => "Sixths",
+        .Size => "Size",
+        .Move => "Move",
+        .Window => "Window and tabs",
+        .Mac => "The whole Mac",
+    }
+}
+
+@derive(Eq, std.Show)
+pub struct WindowPlace {
+    /// As written in `layout.toml`.
+    pub name: str,
+    pub group: PlaceGroup,
+    /// For people.
+    pub label: str,
+    /// The part of the screen it fills, without the menu bar and the Dock. `None` if that depends on the window, or if it moves none.
+    pub area: Option<Rect> = .None,
+    /// The same on a screen that is higher than wide, where thirds and fourths go from top to bottom. `None` if it is `area` there too.
+    pub tall: Option<Rect> = .None,
+}
+
+pub fn WindowPlace.area_on(p: WindowPlace, is_tall: bool) -> Option<Rect> { if is_tall && p.tall is .Some(r) { .Some(r) } else { p.area } }
+
+/// Every place there is. American spellings of the names work too, see `window_place_at`.
+pub const WINDOW_PLACES: [WindowPlace; 47] = [
+    WindowPlace { name: "left_half", group: .Halves, label: "Left half", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.5, h: 1.0 }) },
+    WindowPlace { name: "centre_half", group: .Halves, label: "Centre half", area: .Some(Rect { x: 0.25, y: 0.0, w: 0.5, h: 1.0 }) },
+    WindowPlace { name: "right_half", group: .Halves, label: "Right half", area: .Some(Rect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 }) },
+    WindowPlace { name: "top_half", group: .Halves, label: "Top half", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_half", group: .Halves, label: "Bottom half", area: .Some(Rect { x: 0.0, y: 0.5, w: 1.0, h: 0.5 }) },
+    WindowPlace { name: "top_left", group: .Quarters, label: "Top left", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "top_right", group: .Quarters, label: "Top right", area: .Some(Rect { x: 0.5, y: 0.0, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "bottom_left", group: .Quarters, label: "Bottom left", area: .Some(Rect { x: 0.0, y: 0.5, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "bottom_right", group: .Quarters, label: "Bottom right", area: .Some(Rect { x: 0.5, y: 0.5, w: 0.5, h: 0.5 }) },
+    WindowPlace { name: "first_third", group: .Thirds, label: "First third", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 / 3.0 }),
+    },
+    WindowPlace { name: "centre_third", group: .Thirds, label: "Centre third", area: .Some(Rect { x: 1.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 1.0 / 3.0, w: 1.0, h: 1.0 / 3.0 }),
+    },
+    WindowPlace { name: "last_third", group: .Thirds, label: "Last third", area: .Some(Rect { x: 2.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 2.0 / 3.0, w: 1.0, h: 1.0 / 3.0 }),
+    },
+    WindowPlace { name: "first_two_thirds", group: .Thirds, label: "First two thirds", area: .Some(Rect { x: 0.0, y: 0.0, w: 2.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 2.0 / 3.0 }),
+    },
+    WindowPlace { name: "centre_two_thirds", group: .Thirds, label: "Centre two thirds", area: .Some(Rect { x: 1.0 / 6.0, y: 0.0, w: 2.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 1.0 / 6.0, w: 1.0, h: 2.0 / 3.0 }),
+    },
+    WindowPlace { name: "last_two_thirds", group: .Thirds, label: "Last two thirds", area: .Some(Rect { x: 1.0 / 3.0, y: 0.0, w: 2.0 / 3.0, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 1.0 / 3.0, w: 1.0, h: 2.0 / 3.0 }),
+    },
+    WindowPlace { name: "first_fourth", group: .Fourths, label: "First fourth", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "second_fourth", group: .Fourths, label: "Second fourth", area: .Some(Rect { x: 0.25, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.25, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "third_fourth", group: .Fourths, label: "Third fourth", area: .Some(Rect { x: 0.5, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.5, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "last_fourth", group: .Fourths, label: "Last fourth", area: .Some(Rect { x: 0.75, y: 0.0, w: 0.25, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.75, w: 1.0, h: 0.25 }),
+    },
+    WindowPlace { name: "first_three_fourths", group: .Fourths, label: "First three fourths", area: .Some(Rect { x: 0.0, y: 0.0, w: 0.75, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.75 }),
+    },
+    WindowPlace { name: "last_three_fourths", group: .Fourths, label: "Last three fourths", area: .Some(Rect { x: 0.25, y: 0.0, w: 0.75, h: 1.0 }),
+        tall: .Some(Rect { x: 0.0, y: 0.25, w: 1.0, h: 0.75 }),
+    },
+    WindowPlace { name: "top_left_sixth", group: .Sixths, label: "Top left sixth", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "top_centre_sixth", group: .Sixths, label: "Top centre sixth", area: .Some(Rect { x: 1.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "top_right_sixth", group: .Sixths, label: "Top right sixth", area: .Some(Rect { x: 2.0 / 3.0, y: 0.0, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_left_sixth", group: .Sixths, label: "Bottom left sixth", area: .Some(Rect { x: 0.0, y: 0.5, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_centre_sixth", group: .Sixths, label: "Bottom centre sixth", area: .Some(Rect { x: 1.0 / 3.0, y: 0.5, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "bottom_right_sixth", group: .Sixths, label: "Bottom right sixth", area: .Some(Rect { x: 2.0 / 3.0, y: 0.5, w: 1.0 / 3.0, h: 0.5 }) },
+    WindowPlace { name: "maximise", group: .Size, label: "Full size", area: .Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }) },
+    WindowPlace { name: "almost_maximise", group: .Size, label: "Almost full size", area: .Some(Rect { x: 0.05, y: 0.05, w: 0.9, h: 0.9 }) },
+    WindowPlace { name: "maximise_height", group: .Size, label: "Full height" },
+    WindowPlace { name: "larger", group: .Size, label: "Larger" },
+    WindowPlace { name: "smaller", group: .Size, label: "Smaller" },
+    WindowPlace { name: "restore", group: .Size, label: "Back to the old place" },
+    WindowPlace { name: "centre", group: .Move, label: "Centre" },
+    WindowPlace { name: "move_left", group: .Move, label: "To the left edge" },
+    WindowPlace { name: "move_right", group: .Move, label: "To the right edge" },
+    WindowPlace { name: "move_up", group: .Move, label: "To the top edge" },
+    WindowPlace { name: "move_down", group: .Move, label: "To the bottom edge" },
+    WindowPlace { name: "next_display", group: .Move, label: "Next display" },
+    WindowPlace { name: "previous_display", group: .Move, label: "Previous display" },
+    WindowPlace { name: "minimise", group: .Window, label: "Minimise" },
+    WindowPlace { name: "close", group: .Window, label: "Close" },
+    WindowPlace { name: "next_tab", group: .Window, label: "Next tab" },
+    WindowPlace { name: "previous_tab", group: .Window, label: "Previous tab" },
+    WindowPlace { name: "mission_control", group: .Mac, label: "Mission Control" },
+    WindowPlace { name: "app_expose", group: .Mac, label: "App Exposé" },
+    WindowPlace { name: "show_desktop", group: .Mac, label: "Show desktop" },
+]
+
+/// Where `name` is in `WINDOW_PLACES`, with British or American spelling.
+pub fn window_place_at(name: str) -> Option<u64> {
+    let british = name.replace("center", "centre").replace("maximize", "maximise").replace("minimize", "minimise")
+    for i in 0..WINDOW_PLACES.len() {
+        if WINDOW_PLACES[i].name == british { return .Some(i) }
+    }
+    .None
+}
+
+pub fn is_window_place(name: str) -> bool { window_place_at(name) is .Some(_) }

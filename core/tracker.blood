@@ -1,0 +1,79 @@
+/// Keeps a touch together when the trackpad gives its finger another number.
+namespace bloodpad.core
+
+/// A contact this near to where a touch was expected is that touch: where its last step would have taken it once more. In the recording
+/// in `real_tests.blood` no finger was more than 2.3 mm from there. Right after landing there is no last step, and the longest step from one
+/// frame to the next was 5.0 mm. Fingers side by side are further apart, because one contact alone is 8 mm wide.
+priv const SAME_MM: f64 = 6.0
+
+/// One contact of a frame. `id` is the trackpad's number before `Tracker.follow`, and the touch's own id after it.
+@derive(Copy, Eq, std.Show)
+pub struct Spot { pub id: i32, pub at: Point }
+
+/// A touch in the last frame. `spot` is its place in that frame.
+@derive(Copy)
+priv struct Known { number: i32, id: i32, at: Point, expected: Point, spot: u64, is_found: bool = false }
+
+pub struct Tracker { priv known: Vec<Known>, priv found: Vec<Known>, priv pad: Settings }
+
+pub fn Tracker.new() -> Tracker {
+    Tracker { known: Vec.with_capacity(MOST_CONTACTS), found: Vec.with_capacity(MOST_CONTACTS), pad: Settings {} }
+}
+
+/// Takes every frame, the empty ones too, and gives each contact the id that its touch had from the start. A new touch keeps the trackpad's
+/// number, unless another touch has that id now or had it in the last frame.
+pub fn Tracker.follow(mut t: Tracker, mut spots: Vec<Spot>) {
+    t.found.clear()
+    while t.best_pair(spots) is .Some((k, i)) {
+        let old = t.known[k]
+        t.known[k].is_found = true
+        let at = spots[i].at
+        // A jump, such as a palm that grows, isn't expected to go on.
+        let goes_on = apart_mm(old.expected, at, t.pad) <= SAME_MM
+        let expected = if goes_on { Point { x: 2.0 * at.x - old.at.x, y: 2.0 * at.y - old.at.y } } else { at }
+        t.found.push(Known { number: spots[i].id, id: old.id, at, expected, spot: i })
+    }
+    for i in 0..spots.len() {
+        if t.found.any({ f => f.spot == i }) { continue }
+        let at = spots[i].at
+        t.found.push(Known { number: spots[i].id, id: t.free_id(spots[i].id), at, expected: at, spot: i })
+    }
+    for f in t.found { spots[f.spot].id = f.id }
+    std.mem.swap(mut t.known, mut t.found)
+}
+
+/// The touch and the contact, both still alone, that fit best.
+priv fn Tracker.best_pair(t: Tracker, spots: Vec<Spot>) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let least = std.f64.INFINITY
+    for k in 0..t.known.len() {
+        if t.known[k].is_found { continue }
+        for i in 0..spots.len() {
+            let misfit = t.misfit(t.known[k], spots[i])
+            if misfit < least && !t.found.any({ f => f.spot == i }) {
+                least = misfit
+                best = .Some((k, i))
+            }
+        }
+    }
+    best
+}
+
+/// Smaller is better. The same number in the right place comes first, then any number in the right place: so two fingers that swap their
+/// numbers don't swap. The same number far away comes last; whether that is a jump is for the engine to say.
+priv fn Tracker.misfit(t: Tracker, k: Known, s: Spot) -> f64 {
+    let off = apart_mm(k.expected, s.at, t.pad)
+    let is_same = k.number == s.id
+    if off <= SAME_MM { return if is_same { off - SAME_MM } else { off } }
+    if is_same { 2.0 * SAME_MM } else { std.f64.INFINITY }
+}
+
+priv fn Tracker.free_id(t: Tracker, number: i32) -> i32 {
+    let id = number
+    let next: i32 = 1
+    while t.known.any({ k => k.id == id }) || t.found.any({ f => f.id == id }) {
+        id = next
+        next = next.wrapping_add(1)
+    }
+    id
+}

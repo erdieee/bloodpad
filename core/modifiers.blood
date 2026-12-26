@@ -1,0 +1,88 @@
+/// The keys that can hold a layer open. No other key has a name in this package.
+namespace bloodpad.core
+
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Modifier { LeftCmd, RightCmd, LeftOption, RightOption, LeftShift, RightShift, LeftCtrl, RightCtrl, Fn }
+
+pub const MODIFIERS: [Modifier; 9] = [
+    .LeftCmd, .RightCmd, .LeftOption, .RightOption, .LeftShift, .RightShift, .LeftCtrl, .RightCtrl, .Fn,
+]
+
+/// The name used in `layout.toml` and in recordings.
+pub fn Modifier.name(m: Modifier) -> str {
+    match m {
+        .LeftCmd => "left_cmd",
+        .RightCmd => "right_cmd",
+        .LeftOption => "left_option",
+        .RightOption => "right_option",
+        .LeftShift => "left_shift",
+        .RightShift => "right_shift",
+        .LeftCtrl => "left_ctrl",
+        .RightCtrl => "right_ctrl",
+        .Fn => "fn",
+    }
+}
+
+pub fn Modifier.from_name(name: str) -> Option<Modifier> {
+    for m in MODIFIERS {
+        if m.name() == name { return .Some(m) }
+    }
+    .None
+}
+
+priv fn Modifier.bit(m: Modifier) -> u16 {
+    match m {
+        .LeftCmd => 1,
+        .RightCmd => 2,
+        .LeftOption => 4,
+        .RightOption => 8,
+        .LeftShift => 16,
+        .RightShift => 32,
+        .LeftCtrl => 64,
+        .RightCtrl => 128,
+        .Fn => 256,
+    }
+}
+
+/// A set of modifiers.
+@derive(Copy, Eq)
+pub struct Mods { priv bits: u16 }
+
+pub fn Mods.none() -> Mods { Mods { bits: 0 } }
+
+pub fn Mods.of(keys: [Modifier]) -> Mods {
+    let bits: u16 = 0
+    for m in keys { bits |= m.bit() }
+    Mods { bits }
+}
+
+pub fn Mods.is_empty(m: Mods) -> bool { m.bits == 0 }
+
+pub fn Mods.contains(m: Mods, key: Modifier) -> bool { m.bits & key.bit() != 0 }
+
+/// Whether every key of `part` is in `m`.
+pub fn Mods.contains_all(m: Mods, part: Mods) -> bool { m.bits & part.bits == part.bits }
+
+/// `fn+left_option` as in `layout.toml`, in a fixed order; `none` for the empty set.
+pub fn Mods.text(m: Mods) -> str {
+    if m.is_empty() { return "none" }
+    let names = [k.name() for k in MODIFIERS if m.contains(k)]
+    std.text.join(names, "+")
+}
+
+/// Reads what `Mods.text` writes, in any order. `None` when a name is unknown or there twice.
+pub fn Mods.parse(text: str) -> Option<Mods> {
+    if text == "none" { return .Some(Mods.none()) }
+    let all = Mods.none()
+    for part in text.split("+") {
+        let key = Modifier.from_name(part)?
+        if all.contains(key) { return .None }
+        all = Mods { bits: all.bits | key.bit() }
+    }
+    .Some(all)
+}
+
+impl std.Show for Mods {
+    fn show(m: Self, mut s: str) { s.push(m.text()) }
+}

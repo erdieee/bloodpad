@@ -1,0 +1,230 @@
+/// Follows every contact from landing to lifting, and groups the fingers that landed together into one gesture.
+namespace bloodpad.core
+
+/// The most contacts one frame may have.
+pub const MOST_CONTACTS: u64 = 16
+
+/// One contact. Without a `slot` it is ignored until it lifts: a palm, a touch from before the layer opened, or a lost one.
+@derive(Copy)
+priv struct Touch {
+    id: i32
+    start: Point
+    at: Point
+    /// The furthest it has been from `start`.
+    travel_mm: f64 = 0.0
+    is_firm: bool = false
+    was_firm: bool = false
+    is_palm: bool = false
+    /// Its place in `Pad.gestures`.
+    slot: Option<u64> = .None
+    is_seen: bool = true
+}
+
+/// A tap on a button with `double`. It fires as a single one unless a second one comes in time.
+@derive(Copy)
+priv struct Waiting { zone: u64, since: u64 }
+
+/// All touches, and what they are doing.
+priv struct Pad {
+    /// The layer that the zones of all gestures are in.
+    priv layer: u64
+    priv touches: Vec<Touch>
+    priv gestures: Vec<Gesture>
+    /// Where each gesture went before its zone was known.
+    priv early: Vec<Vec<Point>>
+    /// The gesture that draws, and how many points it has.
+    priv drawing: Option<u64>
+    priv points: u64
+    /// Belongs to the open layer, and never outlives it.
+    priv waiting: Option<Waiting>
+    /// Too many contacts at once: nothing counts until all have lifted.
+    priv is_crowded: bool
+    priv last_frame: u64
+    priv last_tick: Option<u64>
+}
+
+priv fn new_pad() -> Pad {
+    Pad {
+        layer: 0,
+        touches: Vec.with_capacity(MOST_CONTACTS),
+        gestures: [Gesture {} for _ in 0..MOST_CONTACTS],
+        early: [Vec.with_capacity<Point>(EARLY_POINTS) for _ in 0..MOST_CONTACTS],
+        drawing: .None,
+        points: 0,
+        waiting: .None,
+        is_crowded: false,
+        last_frame: 0,
+        last_tick: .None,
+    }
+}
+
+/// `layer` is the open one. New contacts are ignored for their whole life if there is none, or if not `may_begin`.
+priv fn track_frame(mut p: Pad, contacts: [Contact], now: u64, layer: Option<view Layer>, may_begin: bool, s: Settings, mut out: Vec<Output>) {
+    let zones: [Zone] = if layer is .Some(l) { l.zones.view_of() } else { [] }
+    tick_pad(mut p, now, zones, s, mut out)
+    p.last_frame = now
+    if p.is_crowded || contacts.len() > MOST_CONTACTS {
+        cancel_all(mut p, mut out)
+        p.waiting = .None
+        p.touches.clear()
+        p.is_crowded = contacts.len() > 0
+        return
+    }
+    p.lift_missing(contacts, now, zones, s, mut out)
+    for t in mut p.touches { t.is_seen = false }
+    for c in contacts {
+        // The second of two contacts with one id is ignored.
+        if p.touches.find_index({ t => t.id == c.id && !t.is_seen }) is .Some(i) { p.move_touch(i, c, s, mut out) }
+    }
+    for c in contacts {
+        if p.touches.any({ t => t.id == c.id }) { continue }
+        p.touches.push(begin(c, s))
+        if may_begin && layer is .Some(_) && c.at.on_pad() is .Some(_) && !is_palm(c, s) { p.place(p.touches.len() - 1, now, zones, s) }
+    }
+    for slot in 0..MOST_CONTACTS { advance(mut p, slot, false, now, zones, s, mut out) }
+}
+
+/// What happens only because time goes by. No frames come while no finger is down, so ticks have to do it too.
+priv fn tick_pad(mut p: Pad, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    // Frames stopped coming, so all touches are given up.
+    if now.saturating_sub(p.last_frame) > s.lost_ns {
+        cancel_all(mut p, mut out)
+        // With a finger down, frames should have come. Without one, a tap may well be waiting.
+        if !p.touches.is_empty() { p.waiting = .None }
+    }
+    if p.waiting is .Some(w) && now.saturating_sub(w.since) >= s.double_ns {
+        let has_second = false
+        for slot in 0..MOST_CONTACTS { if may_be_second(p, slot, w, now, zones, s) { has_second = true } }
+        if !has_second { send_waiting(mut p, zones, mut out) }
+    }
+    for slot in 0..MOST_CONTACTS { press_long(mut p, slot, now, zones, s, mut out) }
+}
+
+/// Ends every gesture. Its touches are ignored until they lift.
+priv fn cancel_all(mut p: Pad, mut out: Vec<Output>) {
+    for slot in 0..MOST_CONTACTS { cancel_gesture(mut p, slot, mut out) }
+}
+
+priv fn show_touches(p: Pad, now: u64, zones: [Zone], s: Settings, mut out: Vec<LiveTouch>) {
+    out.clear()
+    for t in p.touches {
+        let zone: Option<u64> = if t.slot is .Some(slot) { shown_zone(p, slot, now, zones, s) } else { .None }
+        out.push(LiveTouch { at: t.at, zone, is_firm: t.is_firm, is_palm: t.is_palm })
+    }
+}
+
+priv fn begin(c: Contact, s: Settings) -> Touch {
+    let is_firm = s.firm.is_firm(false, c.pressure)
+    let start = c.at.on_pad() ?? Point { x: 0.0, y: 0.0 }
+    Touch { id: c.id, start, at: start, is_firm, was_firm: is_firm, is_palm: is_palm(c, s) }
+}
+
+priv fn is_palm(c: Contact, s: Settings) -> bool { c.size > s.palm_size || c.width > s.palm_width }
+
+priv fn Pad.move_touch(mut p: Pad, i: u64, c: Contact, s: Settings, mut out: Vec<Output>) {
+    let t = p.touches[i]
+    t.is_seen = true
+    t.is_firm = s.firm.is_firm(t.is_firm, c.pressure)
+    t.was_firm = t.was_firm || t.is_firm
+    let keep = true
+    if is_palm(c, s) {
+        t.is_palm = true
+        keep = false
+    }
+    // Without a usable position it stays where it was.
+    if c.at.on_pad() is .Some(at) {
+        if apart_mm(t.at, at, s) > s.jump_mm { keep = false }
+        t.at = at
+        t.travel_mm = std.f64.max(t.travel_mm, apart_mm(t.start, at, s))
+    }
+    p.touches[i] = t
+    if !keep { p.reject(i, s, mut out) }
+}
+
+/// Takes a touch out of its gesture. Once the fingers were counted, that ends the gesture.
+priv fn Pad.reject(mut p: Pad, i: u64, s: Settings, mut out: Vec<Output>) {
+    let .Some(slot) = p.touches[i].slot else { return }
+    p.touches[i].slot = .None
+    let g = gesture_at(p, slot)
+    if g.stage is .Landing && g.left > 1 {
+        g.fingers -= 1
+        g.left -= 1
+        put_gesture(mut p, slot, move g)
+        restart(mut p, slot, s)
+    } else {
+        cancel_gesture(mut p, slot, mut out)
+    }
+}
+
+/// Puts a new touch into a gesture that takes one more finger, or into one of its own.
+priv fn Pad.place(mut p: Pad, i: u64, now: u64, zones: [Zone], s: Settings) {
+    let start = p.touches[i].start
+    for slot in 0..MOST_CONTACTS {
+        let g = gesture_at(p, slot)
+        if !(g.stage is .Landing) || is_landed(p, slot, g, measure(p, slot, s), now, zones, s) { continue }
+        if !p.takes(slot, g, start, now, zones, s) { continue }
+        p.touches[i].slot = .Some(slot)
+        g.fingers += 1
+        g.left += 1
+        put_gesture(mut p, slot, move g)
+        restart(mut p, slot, s)
+        return
+    }
+    // Fingers that rest and got no company are counted now.
+    for g in mut p.gestures {
+        if g.stage is .Landing && is_late(g, now, s) { g.is_full = true }
+    }
+    let .Some(slot) = p.free_slot() else { return }
+    p.touches[i].slot = .Some(slot)
+    put_gesture(mut p, slot, Gesture { stage: .Landing, fingers: 1, left: 1, born: now, seen: now })
+    restart(mut p, slot, s)
+}
+
+/// Whether a finger that lands at `start` counts together with the fingers of a landing gesture.
+priv fn Pad.takes(p: Pad, slot: u64, g: Gesture, start: Point, now: u64, zones: [Zone], s: Settings) -> bool {
+    for i in 0..zones.len() {
+        let z = zones[i]
+        if !z.rect.contains(start) || !holds_all(p, slot, z.rect) { continue }
+        // A zone waits for another finger, however long the others rest there.
+        if z.fingers > g.fingers { return true }
+        // One finger too many has to spoil the zone, but fingers on two one-finger zones have nothing to do with each other.
+        let is_same = z.fingers > 1 || single_zone(zones, start) == .Some(i)
+            && !p.touches.any({ t => t.slot == .Some(slot) && single_zone(zones, t.start) != .Some(i) })
+        if is_same && !is_late(g, now, s) { return true }
+    }
+    false
+}
+
+/// The zone that one finger at `at` gets as long as it doesn't move: a button before anything else.
+priv fn single_zone(zones: [Zone], at: Point) -> Option<u64> {
+    let pair = Pair {}
+    for i in 0..zones.len() {
+        if zones[i].fingers == 1 && zones[i].rect.contains(at) { put_zone(mut pair, i, zones[i]) }
+    }
+    if pair.button is .Some(_) { pair.button } else { pair.mover }
+}
+
+priv fn Pad.free_slot(p: Pad) -> Option<u64> {
+    for slot in 0..MOST_CONTACTS {
+        if gesture_at(p, slot).stage is .Idle { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn Pad.lift_missing(mut p: Pad, contacts: [Contact], now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
+    for t in mut p.touches { t.is_seen = false }
+    for c in contacts {
+        if p.touches.find_index({ t => t.id == c.id }) is .Some(i) { p.touches[i].is_seen = true }
+    }
+    for i in 0..p.touches.len() {
+        if !p.touches[i].is_seen { lift_finger(mut p, i, now, zones, s, mut out) }
+    }
+    p.touches.retain { t => t.is_seen }
+}
+
+/// Distance between two positions. The trackpad is wider than high, so fractions alone don't say.
+priv fn apart_mm(a: Point, b: Point, s: Settings) -> f64 {
+    let x = (a.x - b.x) * s.pad_width_mm
+    let y = (a.y - b.y) * s.pad_height_mm
+    std.f64.sqrt(x * x + y * y)
+}

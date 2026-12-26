@@ -1,0 +1,108 @@
+/// The shapes that work without training.
+namespace bloodpad.core
+
+/// The names of the built-in shapes, written as in `layout.toml`.
+pub const BUILT_IN_SHAPES: [str; 10] = [
+    "circle", "check", "triangle", "square", "zigzag", "caret", "line_left", "line_right", "line_up", "line_down",
+]
+
+/// A shape to compare strokes with: samples, or directions in degrees for straight lines.
+priv struct KnownShape {
+    name: str,
+    /// How far a stroke may be turned, in degrees.
+    rotation: f64,
+    is_built_in: bool = false,
+    /// Whether a stroke has to end near its start.
+    is_closed: bool = false,
+    traces: Vec<Trace> = [],
+    lines: Vec<f64> = [],
+}
+
+/// A closed shape may start at any point of its ring; every second one is near enough.
+priv const RING_STEP: u64 = 2
+
+/// The built-in shape `name`, or an empty one that nothing fits.
+priv fn built_in_shape(name: str) -> KnownShape {
+    let k = KnownShape { name: name.clone(), rotation: 25.0, is_built_in: true }
+    match name {
+        "circle" => {
+            k.is_closed = true
+            k.rotation = 180.0
+            for height in [1.0f64, 0.75] { add_ring(mut k, circle_corners(height)) }
+        },
+        "triangle" => {
+            k.is_closed = true
+            k.rotation = 180.0
+            for height in [0.6f64, 0.87, 1.2] { add_ring(mut k, [corner(0.0, height), corner(0.5, 0.0), corner(1.0, height)]) }
+        },
+        "square" => {
+            k.is_closed = true
+            k.rotation = 180.0
+            for height in [1.0f64, 0.8, 0.65] { add_ring(mut k, [corner(0.0, 0.0), corner(1.0, 0.0), corner(1.0, height), corner(0.0, height)]) }
+        },
+        "check" => {
+            // The short arm from the left, the long one up to the right.
+            for short in [0.25f64, 0.4, 0.55] {
+                for lean in [0.55f64, 0.8, 1.1] { add_path(mut k, [corner(-short * 0.8, -short), corner(0.0, 0.0), corner(lean, -1.0)]) }
+            }
+        },
+        "caret" => {
+            for width in [0.35f64, 0.6] {
+                add_path(mut k, [corner(-width, 1.0), corner(0.0, 0.0), corner(width, 1.0)])
+                add_path(mut k, [corner(width, 1.0), corner(0.0, 0.0), corner(-width, 1.0)])
+            }
+        },
+        "zigzag" => {
+            for strokes in 3..=8u64 {
+                for width in [0.3f64, 0.42, 0.6, 0.85] {
+                    for up in [1.0f64, -1.0] {
+                        let across = [corner(i.to_f64() * width, if i % 2 == 0 { up } else { 0.0 }) for i in 0..=strokes]
+                        // From left to right, from right to left, and from top to bottom.
+                        add_path(mut k, across)
+                        add_path(mut k, [corner(-p.x, p.y) for p in across])
+                        add_path(mut k, [corner(p.y, p.x) for p in across])
+                    }
+                }
+            }
+        },
+        "line_right" => k.lines.push(0.0),
+        "line_up" => k.lines.push(90.0),
+        "line_left" => k.lines.push(180.0),
+        "line_down" => k.lines.push(-90.0),
+        _ => {},
+    }
+    k
+}
+
+priv fn corner(x: f64, y: f64) -> Point { Point { x, y } }
+
+priv fn circle_corners(height: f64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..TRACE_POINTS {
+        let (y, x) = std.f64.sin_cos(i.to_f64() * 2.0 * std.f64.PI / TRACE_POINTS.to_f64())
+        out.push(Point { x, y: y * height })
+    }
+    out
+}
+
+priv fn add_path(mut k: KnownShape, points: [Point]) {
+    if trace(points) is .Some(t) { k.traces.push(move t) }
+}
+
+/// Adds a closed shape from many starting points and in both directions.
+priv fn add_ring(mut k: KnownShape, corners: [Point]) {
+    if corners.is_empty() { return }
+    let closed = corners.to_vec()
+    closed.push(corners[0])
+    let ring = resampled(closed, TRACE_POINTS)
+    // The last point is the first one again.
+    let count = ring.len() - 1
+    let first: u64 = 0
+    while first < count {
+        let forward = [ring[(first + i) % count] for i in 0..=count]
+        add_path(mut k, forward)
+        forward.reverse()
+        add_path(mut k, forward)
+        first += RING_STEP
+    }
+}

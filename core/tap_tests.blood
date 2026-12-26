@@ -1,0 +1,388 @@
+/// Double tap and long press: what a button with more than one action does, and when.
+namespace bloodpad.core
+
+priv fn wide_part() -> Rect { rect(0.0, 0.0, 0.5, 0.5) }
+
+/// A button with all three actions.
+priv fn rich(name: str, at: Rect) -> Zone {
+    Zone { double: .Some(.Media(.Previous)), long: .Some(.Media(.Mute)), ..button(name, at, .Any) }
+}
+
+/// Time without fingers: no frames come, only ticks.
+priv fn idle(mut r: Rig, ms: u64) {
+    for _ in 0..ms / 50 {
+        r.now += 50 * TEST_MS
+        send(mut r, .Tick)
+    }
+}
+
+/// The time between two taps of a very fast double tap.
+priv fn pause(mut r: Rig) { r.now += 24 * TEST_MS }
+
+/// The first word of everything the engine did.
+priv fn kinds(mut r: Rig) -> str {
+    let log = said(mut r)
+    if log.is_empty() { return "" }
+    std.text.join([part.split_whitespace().get_cloned(0) ?? "" for part in log.split("; ")], " ")
+}
+
+test "each of the three has its own action" {
+    let r = open_rig([rich("b", wide_part())])
+    tap(mut r, 0.2, 0.2)
+    assert said(mut r) == ""
+    idle(mut r, 400)
+    assert said(mut r) == "press b $NEXT"
+    tap(mut r, 0.2, 0.2)
+    idle(mut r, 100)
+    tap(mut r, 0.2, 0.2)
+    assert said(mut r) == "double b {\"do\":\"media\",\"key\":\"previous\"}"
+    rest(mut r, [finger(1, 0.2, 0.2)], 480)
+    assert said(mut r) == ""
+    rest(mut r, [finger(1, 0.2, 0.2)], 40)
+    assert said(mut r) == "long b {\"do\":\"media\",\"key\":\"mute\"}; haptic"
+    // The rest of the touch does nothing, and nothing comes later.
+    rest(mut r, [finger(1, 0.2, 0.2)], 1200)
+    frame(mut r, [])
+    idle(mut r, 1000)
+    assert said(mut r) == ""
+}
+
+test "without a double tap nothing waits" {
+    let r = open_rig([Zone { double: .None, ..rich("b", wide_part()) }])
+    tap(mut r, 0.2, 0.2)
+    assert kinds(mut r) == "press"
+}
+
+test "a third tap begins again" {
+    let r = open_rig([rich("b", wide_part())])
+    for _ in 0..3u64 {
+        tap(mut r, 0.2, 0.2)
+        pause(mut r)
+    }
+    assert kinds(mut r) == "double"
+    idle(mut r, 400)
+    assert kinds(mut r) == "press"
+}
+
+test "a second tap that comes or lifts too late is a tap of its own" {
+    let r = open_rig([Zone { long: .None, ..rich("b", wide_part()) }])
+    tap(mut r, 0.2, 0.2)
+    idle(mut r, 300)
+    assert kinds(mut r) == "press"
+    tap(mut r, 0.2, 0.2)
+    idle(mut r, 400)
+    assert kinds(mut r) == "press"
+    // It lands in time and stays.
+    tap(mut r, 0.2, 0.2)
+    idle(mut r, 100)
+    rest(mut r, [finger(1, 0.2, 0.2)], 400)
+    assert kinds(mut r) == "press"
+    frame(mut r, [])
+    idle(mut r, 400)
+    assert kinds(mut r) == "press"
+}
+
+test "a second tap that landed in time still counts after the time is over" {
+    let r = open_rig([rich("b", wide_part())])
+    tap(mut r, 0.2, 0.2)
+    idle(mut r, 250)
+    rest(mut r, [finger(1, 0.2, 0.2)], 120)
+    assert kinds(mut r) == ""
+    frame(mut r, [])
+    assert kinds(mut r) == "double"
+}
+
+test "whatever else happens first sends the waiting tap before it" {
+    let zones: Vec<Zone> = [rich("b", wide_part()), button("c", rect(0.5, 0.0, 0.2, 0.5), .Any), rich("d", rect(0.7, 0.0, 0.2, 0.5)),
+        Zone { step: 0.01, ..slider("s", rect(0.9, 0.0, 0.1, 1.0)) }, canvas("draw", rect(0.0, 0.5, 0.9, 0.5)), button("f", rect(0.0, 0.5, 0.2, 0.2), .Firm)]
+    let r = open_rig(move zones)
+    tap(mut r, 0.2, 0.2)
+    tap(mut r, 0.6, 0.2)
+    assert said(mut r) == "press b $NEXT; press c $NEXT"
+    // Another button that waits too: one after the other, and no double tap.
+    tap(mut r, 0.2, 0.2)
+    tap(mut r, 0.8, 0.2)
+    assert said(mut r) == "press b $NEXT"
+    tap(mut r, 0.2, 0.2)
+    assert said(mut r) == "press d $NEXT"
+    idle(mut r, 400)
+    assert said(mut r) == "press b $NEXT"
+    tap(mut r, 0.2, 0.2)
+    for y in [0.2f64, 0.3, 0.5] { frame(mut r, [finger(1, 0.95, y)]) }
+    frame(mut r, [])
+    assert kinds(mut r) == "press slide"
+    tap(mut r, 0.2, 0.2)
+    slide_to(mut r, 1, point(0.4, 0.6), point(0.4, 0.9), 12)
+    assert kinds(mut r).starts_with("press stroke point")
+    frame(mut r, [])
+    let _ = said(mut r)
+    tap(mut r, 0.2, 0.2)
+    frame(mut r, [firm_finger(1, 0.1, 0.6)])
+    rest(mut r, [firm_finger(1, 0.1, 0.6)], 80)
+    assert said(mut r) == "press b $NEXT; press f $NEXT"
+}
+
+test "the waiting tap fires when the key goes up, and never after any other end" {
+    for (end, want) in [("up", "press close"), ("more", "close"), ("key", "close"), ("revoked", "close")] {
+        for after in [0u64, 200] {
+            let r = open_rig([rich("b", wide_part())])
+            tap(mut r, 0.2, 0.2)
+            idle(mut r, after)
+            match end {
+                "up" => hold(mut r, []),
+                "more" => hold(mut r, [.RightCmd, .Fn]),
+                "key" => send(mut r, .OtherKey),
+                _ => send(mut r, .HoldRevoked),
+            }
+            assert kinds(mut r) == want
+            // Neither later nor in the next hold, where a tap is a first one again.
+            hold(mut r, [])
+            idle(mut r, 50)
+            hold(mut r, [.RightCmd])
+            assert kinds(mut r) == "open"
+            tap(mut r, 0.2, 0.2)
+            assert kinds(mut r) == ""
+            idle(mut r, 1000)
+            assert kinds(mut r) == "press"
+        }
+    }
+}
+
+test "a key that goes up while the second tap or a long press is under way" {
+    let r = open_rig([rich("b", wide_part())])
+    tap(mut r, 0.2, 0.2)
+    rest(mut r, [finger(1, 0.2, 0.2)], 80)
+    hold(mut r, [])
+    assert kinds(mut r) == "press close"
+    frame(mut r, [])
+    idle(mut r, 1000)
+    assert kinds(mut r) == ""
+    hold(mut r, [.RightCmd])
+    rest(mut r, [finger(1, 0.2, 0.2)], 400)
+    hold(mut r, [])
+    rest(mut r, [finger(1, 0.2, 0.2)], 400)
+    hold(mut r, [.RightCmd])
+    rest(mut r, [finger(1, 0.2, 0.2)], 1000)
+    assert kinds(mut r) == "open close open"
+}
+
+test "lost touches and too many contacts drop the waiting tap" {
+    let r = open_rig([rich("b", wide_part())])
+    tap(mut r, 0.2, 0.2)
+    rest(mut r, [finger(1, 0.2, 0.2)], 40)
+    // No frames any more, although a finger is down.
+    idle(mut r, 1000)
+    frame(mut r, [])
+    idle(mut r, 1000)
+    assert kinds(mut r) == ""
+    tap(mut r, 0.2, 0.2)
+    frame(mut r, [finger(i.to_i32(), 0.2, 0.2) for i in 0..17u64])
+    frame(mut r, [])
+    idle(mut r, 1000)
+    assert kinds(mut r) == ""
+}
+
+test "a palm or a finger beside it doesn't take the waiting tap away" {
+    let r = open_rig([rich("b", wide_part())])
+    tap(mut r, 0.2, 0.2)
+    rest(mut r, [palm(1, 0.7, 0.7)], 400)
+    assert kinds(mut r) == "press"
+}
+
+test "a long press in a shared place ends the finger's work, and a movement prevents it" {
+    for under in [Zone { step: 0.01, ..slider("m", rect(0.0, 0.0, 0.5, 1.0)) }, canvas("m", rect(0.0, 0.0, 1.0, 1.0))] {
+        for is_first in [true, false] {
+            let zones = if is_first { [under.clone(), rich("b", wide_part())] } else { [rich("b", wide_part()), under.clone()] }
+            let r = open_rig(zones.to_vec())
+            // It rested, it fired, and then it moves.
+            rest(mut r, [finger(1, 0.2, 0.2)], 520)
+            slide_to(mut r, 1, point(0.2, 0.2), point(0.2, 0.9), 30)
+            frame(mut r, [])
+            assert kinds(mut r) == "long haptic"
+            // It moves before that.
+            rest(mut r, [finger(1, 0.2, 0.2)], 400)
+            slide_to(mut r, 1, point(0.2, 0.2), point(0.2, 0.9), 30)
+            rest(mut r, [finger(1, 0.2, 0.9)], 800)
+            frame(mut r, [])
+            let log = kinds(mut r)
+            assert log.starts_with("slide") || log.starts_with("stroke")
+            assert !log.contains("long") && !log.contains("press")
+            // Two taps still are a double tap, although they are a little sloppy.
+            for _ in 0..2u64 {
+                for y in [0.2f64, 0.21, 0.23] { frame(mut r, [finger(1, 0.2, y)]) }
+                frame(mut r, [])
+                pause(mut r)
+            }
+            assert kinds(mut r) == "double"
+        }
+    }
+}
+
+test "a finger that left the button or moved too far gives no long press" {
+    let r = open_rig([rich("b", wide_part())])
+    for (x, y) in [(0.2f64, 0.3f64), (0.505, 0.2)] {
+        frame(mut r, [finger(1, if x > 0.3 { 0.495 } else { 0.2 }, 0.2)])
+        rest(mut r, [finger(1, x, y)], 1000)
+        frame(mut r, [])
+        idle(mut r, 400)
+        assert kinds(mut r) == ""
+    }
+}
+
+test "two fingers tap twice, rest, and don't mix with one" {
+    let r = open_rig([Zone { fingers: 2, ..rich("two", wide_part()) }, rich("one", wide_part())])
+    let pair = [finger(1, 0.1, 0.2), finger(2, 0.3, 0.2)]
+    for _ in 0..2u64 {
+        rest(mut r, pair, 80)
+        frame(mut r, [])
+        pause(mut r)
+    }
+    assert said(mut r).starts_with("double two ")
+    rest(mut r, pair, 520)
+    assert said(mut r).starts_with("long two ")
+    frame(mut r, [])
+    // One of each: two single taps.
+    rest(mut r, pair, 80)
+    frame(mut r, [])
+    tap(mut r, 0.2, 0.2)
+    assert said(mut r) == "press two $NEXT"
+    idle(mut r, 400)
+    assert said(mut r) == "press one $NEXT"
+    // The second finger of the second tap comes a little later, just when the time is over.
+    rest(mut r, pair, 80)
+    frame(mut r, [])
+    idle(mut r, 250)
+    rest(mut r, [pair[0]], 48)
+    rest(mut r, pair, 80)
+    frame(mut r, [])
+    assert said(mut r).starts_with("double two ")
+    // With one finger gone there is no long press.
+    rest(mut r, pair, 80)
+    rest(mut r, [pair[0]], 1000)
+    frame(mut r, [])
+    idle(mut r, 400)
+    assert !said(mut r).contains("long")
+}
+
+test "a light button that went firm gives no long press" {
+    let r = open_rig([Zone { press: .Light, ..rich("b", wide_part()) }])
+    rest(mut r, [firm_finger(1, 0.2, 0.2)], 1000)
+    frame(mut r, [])
+    idle(mut r, 400)
+    assert kinds(mut r) == ""
+}
+
+test "a second finger, or a contact that drops out for a moment, makes no double tap" {
+    let r = open_rig([rich("b", wide_part())])
+    // The first finger lands before the second one taps, and lifts after it.
+    rest(mut r, [finger(1, 0.1, 0.2)], 80)
+    rest(mut r, [finger(1, 0.1, 0.2), finger(2, 0.4, 0.2)], 40)
+    rest(mut r, [finger(1, 0.1, 0.2)], 40)
+    frame(mut r, [])
+    idle(mut r, 400)
+    assert !kinds(mut r).contains("double")
+    // One or two frames without the contact.
+    for gone in [1u64, 2] {
+        rest(mut r, [finger(1, 0.2, 0.2)], 40)
+        for _ in 0..gone { frame(mut r, []) }
+        rest(mut r, [finger(2, 0.2, 0.2)], 40)
+        frame(mut r, [])
+        idle(mut r, 400)
+        assert kinds(mut r) == "press press"
+    }
+    // The shortest pause that counts, just as fast as fingers get.
+    rest(mut r, [finger(1, 0.2, 0.2)], 40)
+    frame(mut r, [])
+    pause(mut r)
+    rest(mut r, [finger(1, 0.2, 0.2)], 40)
+    frame(mut r, [])
+    assert kinds(mut r) == "double"
+}
+
+test "a finger that gave a long press gives no firm press after it" {
+    for zones in [[Zone { press: .Light, ..rich("light", wide_part()) }, button("firm", wide_part(), .Firm)], [button("firm", wide_part(), .Firm), Zone { press: .Light, ..rich("light", wide_part()) }]] {
+        let r = open_rig(zones.to_vec())
+        rest(mut r, [finger(1, 0.2, 0.2)], 560)
+        for _ in 0..3u64 {
+            rest(mut r, [firm_finger(1, 0.2, 0.2)], 80)
+            rest(mut r, [finger(1, 0.2, 0.2)], 80)
+        }
+        frame(mut r, [])
+        idle(mut r, 400)
+        assert kinds(mut r) == "long haptic"
+        // The next touch presses as often as it likes.
+        rest(mut r, [finger(1, 0.2, 0.2)], 80)
+        for _ in 0..3u64 {
+            rest(mut r, [firm_finger(1, 0.2, 0.2)], 80)
+            rest(mut r, [finger(1, 0.2, 0.2)], 80)
+        }
+        frame(mut r, [])
+        idle(mut r, 400)
+        assert said(mut r) == "press firm $NEXT; press firm $NEXT; press firm $NEXT"
+    }
+}
+
+/// What a finger that never moves should do with a button, going by the times alone.
+priv struct Model { waiting: Option<u64> = .None, want: Vec<str> = [] }
+
+priv fn Model.single(mut m: Model) {
+    if m.waiting is .Some(_) { m.want.push("press") }
+    m.waiting = .None
+}
+
+priv fn Model.tap(mut m: Model, z: Zone, s: Settings, down: u64, up: u64) {
+    // Too late, or so soon that it can't be a second tap.
+    if m.waiting is .Some(w) && (down - w >= s.double_ns || down - w < s.double_gap_ns) { m.single() }
+    if z.long is .Some(_) && up - down >= s.long_ns {
+        m.single()
+        m.want.push("long")
+        return
+    }
+    if up - down >= s.double_ns { m.single() }
+    if z.double is .None {
+        m.want.push("press")
+    } else if m.waiting is .Some(_) {
+        m.waiting = .None
+        m.want.push("double")
+    } else {
+        m.waiting = .Some(up)
+    }
+}
+
+test "random taps and rests do what their times say, once each" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let all: Vec<str> = []
+    for _ in 0..200 {
+        let z = rich("b", wide_part())
+        if rng.below(4) == 0 { z.double = .None }
+        if rng.below(4) == 0 { z.long = .None }
+        let zones: Vec<Zone> = [z.clone()]
+        if rng.below(2) == 0 { zones.push(if rng.below(2) == 0 { slider("m", wide_part()) } else { canvas("m", wide_part()) }) }
+        let s = Settings { double_ns: (150 + rng.below(450)) * TEST_MS, long_ns: (300 + rng.below(900)) * TEST_MS, ..rig_settings() }
+        let r = Rig { e: Engine.new(pad_layout(move zones), s.clone()), box: Outbox.new(), now: 5000 * TEST_MS, log: "" }
+        hold(mut r, [.RightCmd])
+        let _ = said(mut r)
+        let m = Model {}
+        for _ in 0..rng.below(6) + 1 {
+            let count = if rng.below(4) == 0 { rng.below(170) + 1 } else { rng.below(30) + 1 }
+            let down = r.now + 8 * TEST_MS
+            for _ in 0..count { frame(mut r, [finger(1, 0.2, 0.2)]) }
+            frame(mut r, [])
+            m.tap(z, s, down, r.now)
+            idle(mut r, rng.below(10) * 50)
+        }
+        if m.waiting is .Some(w) && r.now - w >= s.double_ns { m.single() }
+        if rng.below(2) == 0 {
+            m.single()
+            hold(mut r, [])
+        } else {
+            send(mut r, .HoldRevoked)
+        }
+        m.want.push("close")
+        idle(mut r, 700)
+        let got = [word.clone() for word in kinds(mut r).split(" ") if word != "haptic"]
+        assert got == m.want
+        for word in got { all.push(word.clone()) }
+    }
+    for word in ["press", "double", "long"] { assert all.contains(word) }
+}

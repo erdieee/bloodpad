@@ -1,0 +1,169 @@
+/// Engine inputs as text, one per line, so that a real gesture can be kept and played again:
+///
+///     bloodpad-recording 1
+///     # comments and empty lines are skipped
+///     0 app com.apple.Safari
+///     1000 keys fn+left_option
+///     9000 frame 7 0.5 0.25 0.8 1.5 11.0 | 8 0.75 0.25 0.9 1.5 11.0
+///     17000 frame
+///     20000 other_key
+///     30000 tick
+///     40000 keys none
+///
+/// The first number is the time in ns. A contact is its id, x, y, pressure, size and width.
+/// A pressed key has no name here, and only counts while a modifier is held, so a recording holds neither what someone
+/// typed nor when.
+namespace bloodpad.core
+
+pub const RECORDING_HEADER: str = "bloodpad-recording 1"
+
+/// `line` counts from 1.
+@derive(Eq, std.Show)
+pub struct RecordingError { pub line: u64, pub reason: str }
+
+pub fn write_recording(inputs: Vec<Input>) -> str {
+    let out = "$RECORDING_HEADER\n"
+    let r = Recorder.new()
+    for i in inputs { r.push(mut out, i) }
+    out
+}
+
+/// Writes a recording that grows while it runs. The text has to start with `RECORDING_HEADER` on its own line.
+@derive(Copy)
+pub struct Recorder { priv held: Mods }
+
+pub fn Recorder.new() -> Recorder { Recorder { held: Mods.none() } }
+
+/// Adds one line, or nothing for a key pressed without a modifier: the times of those would show how someone types.
+pub fn Recorder.push(mut r: Recorder, mut out: str, i: Input) {
+    if i.event is .Keys(held) { r.held = held }
+    if i.event is .OtherKey && r.held.is_empty() { return }
+    out.push_u64(i.at_ns)
+    match i.event {
+        .Frame(contacts) => {
+            out.push(" frame")
+            for k in 0..contacts.len() {
+                if k > 0 { out.push(" |") }
+                push_contact(mut out, contacts[k])
+            }
+        },
+        .Keys(held) => out.push(" keys ${held.text()}"),
+        .OtherKey => out.push(" other_key"),
+        .HoldRevoked => out.push(" hold_revoked"),
+        .FrontApp(id) => {
+            out.push(" app ")
+            push_escaped(mut out, id)
+        },
+        .Tick => out.push(" tick"),
+    }
+    out.push("\n")
+}
+
+priv fn push_contact(mut out: str, c: Contact) {
+    out.push(" ${c.id}")
+    for x in [c.at.x, c.at.y, c.pressure, c.size, c.width] {
+        out.push(" ")
+        out.push_f64_shortest(x)
+    }
+}
+
+/// Bundle ids are plain letters, digits, dots and hyphens. Any other byte becomes `%` and two hex digits.
+priv fn push_escaped(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b > ' ' && b < 127 && b != '%' {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_hex_u64(b.to_u64(), 2)
+        }
+    }
+}
+
+pub fn read_recording(text: str) -> Vec<Input> fails { RecordingError } {
+    let out: Vec<Input> = []
+    let lines = text.lines_views()
+    if lines.is_empty() || lines[0].trim_view() != RECORDING_HEADER { fail RecordingError { line: 1, reason: "the first line must be \"$RECORDING_HEADER\"" } }
+    for n in 1..lines.len() {
+        let line = lines[n].trim_view()
+        if line.is_empty() || line.starts_with("#") { continue }
+        out.push(read_input(line) catch { Unreadable { reason } => fail RecordingError { line: n + 1, reason } })
+    }
+    out
+}
+
+/// What is wrong with a line, before its number is known.
+priv struct Unreadable { reason: str }
+
+priv fn read_input(line: view str) -> Input fails { Unreadable } {
+    let words = line.words_views()
+    if words.len() < 2 { fail Unreadable { reason: "a line needs a time and an event" } }
+    let at_ns = std.num.parse_u64(words[0]) catch { _ => fail Unreadable { reason: "\"${words[0]}\" is not a time in ns" } }
+    let most: u64 = match words[1] {
+        "frame" => words.len(),
+        "other_key" | "hold_revoked" | "tick" => 2,
+        _ => 3,
+    }
+    if words.len() > most { fail Unreadable { reason: "\"${words[most]}\" is too much" } }
+    let event: Event = match words[1] {
+        "frame" => .Frame(read_contacts(words)?),
+        "keys" => {
+            if words.len() < 3 { fail Unreadable { reason: "keys needs a list like fn+left_option, or none" } }
+            let .Some(held) = Mods.parse(words[2]) else { fail Unreadable { reason: "\"${words[2]}\" is not a list of modifiers" } }
+            .Keys(held)
+        },
+        "other_key" => .OtherKey,
+        "hold_revoked" => .HoldRevoked,
+        // No bundle id at all stands for an app without one.
+        "app" => .FrontApp(if words.len() > 2 { unescaped(words[2])? } else { "" }),
+        "tick" => .Tick,
+        _ => fail Unreadable { reason: "there is no event called \"${words[1]}\"" },
+    }
+    Input { at_ns, event }
+}
+
+/// Six numbers for each contact, with a `|` between contacts.
+priv fn read_contacts(words: Vec<view str>) -> Vec<Contact> fails { Unreadable } {
+    let out: Vec<Contact> = []
+    let at: u64 = 2
+    while at < words.len() {
+        if at > 2 {
+            if words[at] != "|" { fail Unreadable { reason: "there should be a | instead of \"${words[at]}\"" } }
+            at += 1
+        }
+        if at + 6 > words.len() { fail Unreadable { reason: "a contact needs six numbers: id x y pressure size width" } }
+        let id = std.num.parse_i32(words[at]) catch { _ => fail Unreadable { reason: "\"${words[at]}\" is not a contact id" } }
+        let where_at = Point { x: read_number(words[at + 1])?, y: read_number(words[at + 2])? }
+        out.push(Contact {
+            id,
+            at: where_at,
+            pressure: read_number(words[at + 3])?,
+            size: read_number(words[at + 4])?,
+            width: read_number(words[at + 5])?,
+        })
+        at += 6
+    }
+    out
+}
+
+priv fn read_number(word: view str) -> f64 fails { Unreadable } {
+    std.num.parse_f64(word) catch { _ => fail Unreadable { reason: "\"$word\" is not a number" } }
+}
+
+priv fn unescaped(word: view str) -> str fails { Unreadable } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < word.len() {
+        if word.byte(i) != '%' {
+            out.push(word.byte(i))
+            i += 1
+            continue
+        }
+        let high = if i + 2 < word.len() { std.num.digit_value(word.byte(i + 1)) } else { 255 }
+        let low = if i + 2 < word.len() { std.num.digit_value(word.byte(i + 2)) } else { 255 }
+        if high > 15 || low > 15 { fail Unreadable { reason: "a % needs two hex digits after it" } }
+        out.push(high * 16 + low)
+        i += 3
+    }
+    out.to_str() catch { _ => fail Unreadable { reason: "the bundle id is not text" } }
+}

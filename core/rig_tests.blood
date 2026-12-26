@@ -1,0 +1,108 @@
+/// What the engine tests share: small layouts, fingers, and an engine that writes down what it does.
+namespace bloodpad.core
+
+priv const TEST_MS: u64 = 1_000_000
+/// The action of every test button, as a log shows it.
+priv const NEXT: str = "{\"do\":\"media\",\"key\":\"next\"}"
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+priv fn slider(name: str, at: Rect) -> Zone {
+    Zone { name: name.clone(), kind: .Slider, rect: at, controls: .Some(.Volume), step: 0.1, fine: false, ticks: false }
+}
+
+priv fn button(name: str, at: Rect, press: Press) -> Zone {
+    Zone { name: name.clone(), kind: .Button, rect: at, press, action: .Some(.Media(.Next)) }
+}
+
+priv fn canvas(name: str, at: Rect) -> Zone { Zone { name: name.clone(), kind: .Draw, rect: at } }
+
+priv fn layer(name: str, hold: [Modifier], move zones: Vec<Zone>) -> Layer {
+    Layer { name: name.clone(), hold: hold.to_vec(), zones, shapes: [] }
+}
+
+priv fn layout(move layers: Vec<Layer>) -> Layout { Layout { version: 1, layers, apps: [], macros: [] } }
+
+/// One layer called "pad", held open with right Cmd.
+priv fn pad_layout(move zones: Vec<Zone>) -> Layout { layout([layer("pad", [.RightCmd], move zones)]) }
+
+priv fn finger(id: i32, x: f64, y: f64) -> Contact { Contact { id, at: Point { x, y }, pressure: 0.5, size: 1.0, width: 10.0 } }
+
+priv fn firm_finger(id: i32, x: f64, y: f64) -> Contact { Contact { pressure: 2.0, ..finger(id, x, y) } }
+
+priv fn palm(id: i32, x: f64, y: f64) -> Contact { Contact { size: 6.0, ..finger(id, x, y) } }
+
+/// The test fingers press with 0.5 and 2.0.
+priv fn rig_settings() -> Settings { Settings { firm: FirmLevel { on: 1.4, off: 1.1 } } }
+
+priv struct Rig { e: Engine, box: Outbox, now: u64, log: str }
+
+priv fn rig(move l: Layout) -> Rig {
+    Rig { e: Engine.new(move l, rig_settings()), box: Outbox.new(), now: 5000 * TEST_MS, log: "" }
+}
+
+/// A rig whose layer "pad" is already open.
+priv fn open_rig(move zones: Vec<Zone>) -> Rig {
+    let r = rig(pad_layout(move zones))
+    hold(mut r, [.RightCmd])
+    assert said(mut r) == "open pad"
+    r
+}
+
+priv fn send(mut r: Rig, move event: Event) {
+    r.e.step(Input { at_ns: r.now, event }, mut r.box)
+    for o in r.box.events {
+        if !r.log.is_empty() { r.log.push("; ") }
+        push_output(mut r.log, r.e, o)
+    }
+}
+
+/// Everything the engine did since the last call.
+priv fn said(mut r: Rig) -> str { std.mem.replace(mut r.log, "") }
+
+priv fn hold(mut r: Rig, keys: [Modifier]) { send(mut r, .Keys(Mods.of(keys))) }
+
+/// A frame 8 ms after the last one.
+priv fn frame(mut r: Rig, contacts: [Contact]) {
+    r.now += 8 * TEST_MS
+    send(mut r, .Frame(contacts.to_vec()))
+}
+
+/// The same contacts for `ms` milliseconds.
+priv fn rest(mut r: Rig, contacts: [Contact], ms: u64) {
+    for _ in 0..ms / 8 { frame(mut r, contacts) }
+}
+
+/// One finger goes from one place to another in `count` frames and stays down.
+priv fn slide_to(mut r: Rig, id: i32, from: Point, to: Point, count: u64) {
+    for i in 0..=count {
+        let part = i.to_f64() / count.to_f64()
+        frame(mut r, [finger(id, from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)])
+    }
+}
+
+priv fn point(x: f64, y: f64) -> Point { Point { x, y } }
+
+/// A finger lands and moves just enough for a slider to start at `at`, from where its steps count.
+priv fn start_slide(mut r: Rig, id: i32, at: Point) {
+    frame(mut r, [finger(id, at.x, if at.y > 0.5 { at.y - 0.03 } else { at.y + 0.03 })])
+    frame(mut r, [finger(id, at.x, at.y)])
+}
+
+/// The slider steps in a log, added up.
+priv fn total_steps(log: str) -> i64 {
+    let sum: i64 = 0
+    for part in log.split("; ") {
+        let words = part.split_whitespace()
+        if words.len() > 3 && words[0] == "slide" { sum += std.num.parse_i64(words[3]) ?? 0 }
+    }
+    sum
+}
+
+priv fn count_of(log: str, word: str) -> u64 {
+    let n: u64 = 0
+    for part in log.split("; ") {
+        if part.starts_with(word) { n += 1 }
+    }
+    n
+}

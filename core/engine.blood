@@ -1,0 +1,143 @@
+/// Decides which layer is open and hands touches to it. Total: no input may trap, because the pointer may be frozen meanwhile.
+namespace bloodpad.core
+
+/// A longer gap between two inputs counts as this much.
+priv const LONGEST_GAP_NS: u64 = 10_000_000_000
+
+/// Going back further than this is not just inputs out of order.
+priv const CLOCK_RESTART_NS: u64 = 1_000_000_000
+
+pub struct Engine {
+    priv settings: Settings
+    priv layout: Layout
+    /// Waits until no modifier is held.
+    priv next_layout: Option<Layout>
+    priv front_app: str
+    /// The layers as the front app sees them, and the keys that open them.
+    priv layers: Vec<Layer>
+    priv holds: Vec<Mods>
+    priv is_stale: bool
+    priv held: Mods
+    /// No layer opens until all modifiers are up.
+    priv is_spoiled: bool
+    priv open: Option<u64>
+    /// The time of the input that opened the layer.
+    priv opened_at: u64
+    priv last_at: u64
+    /// Our own time: it never goes back, whatever the inputs say.
+    priv clock: u64
+    priv pad: Pad
+}
+
+pub fn Engine.new(move layout: Layout, move settings: Settings) -> Engine {
+    let e = Engine {
+        settings,
+        layout,
+        next_layout: .None,
+        front_app: "",
+        layers: [],
+        holds: [],
+        is_stale: true,
+        held: Mods.none(),
+        is_spoiled: false,
+        open: .None,
+        opened_at: 0,
+        last_at: 0,
+        clock: 0,
+        pad: new_pad(),
+    }
+    e.refresh()
+    e
+}
+
+/// Takes over `layout` as soon as no modifier is held. Check it with `Layout.problems` first.
+pub fn Engine.replace_layout(mut e: Engine, move layout: Layout) { e.next_layout = .Some(layout) }
+
+/// The layer at `index`, as it is for the app in front.
+pub fn Engine.layer(e: Engine, index: u64) -> Option<view Layer> { e.layers.get_view(index) }
+
+pub fn Engine.zone(e: Engine, id: ZoneId) -> Option<view Zone> {
+    if e.layers.get_view(id.layer) is .Some(l) { l.zones.get_view(id.zone) } else { .None }
+}
+
+/// Handles one input. `out` holds what came of it.
+pub fn Engine.step(mut e: Engine, input: Input, mut out: Outbox) {
+    out.events.clear()
+    e.refresh()
+    e.clock = e.clock.saturating_add(std.num.min(input.at_ns.saturating_sub(e.last_at), LONGEST_GAP_NS))
+    // Inputs come from several tasks and may be a little out of order. Only a big step back is a clock that started again.
+    if input.at_ns > e.last_at || e.last_at - input.at_ns > CLOCK_RESTART_NS { e.last_at = input.at_ns }
+    match input.event {
+        .Frame(contacts) => {
+            let layer: Option<view Layer> = if e.open is .Some(i) { e.layers.get_view(i) } else { .None }
+            // A frame from before the layer opened shows touches that began before it.
+            let may_begin = input.at_ns >= e.opened_at
+            track_frame(mut e.pad, contacts.view_of(), e.clock, layer, may_begin, e.settings, mut out.events)
+        },
+        .Keys(held) => e.keys(held, input.at_ns, mut out.events),
+        .OtherKey => e.spoil(.OtherKey, mut out.events),
+        .HoldRevoked => e.spoil(.Revoked, mut out.events),
+        .FrontApp(bundle_id) => if e.front_app != bundle_id {
+            e.front_app = bundle_id.clone()
+            e.is_stale = true
+        },
+        .Tick => {
+            let zones: [Zone] = if e.open is .Some(i) && i < e.layers.len() { e.layers[i].zones.view_of() } else { [] }
+            tick_pad(mut e.pad, e.clock, zones, e.settings, mut out.events)
+        },
+    }
+    out.live.layer = e.open
+    let zones: [Zone] = if e.open is .Some(i) && i < e.layers.len() { e.layers[i].zones.view_of() } else { [] }
+    show_touches(e.pad, e.clock, zones, e.settings, mut out.live.touches)
+}
+
+/// Takes over a new layout or front app. An open layer stays as it is until it closes.
+priv fn Engine.refresh(mut e: Engine) {
+    if e.held.is_empty() && e.next_layout is .Some(_) {
+        match move std.mem.replace(mut e.next_layout, .None) {
+            .Some(l) => e.layout = move l,
+            .None => {},
+        }
+        e.is_stale = true
+    }
+    if !e.is_stale || e.open is .Some(_) { return }
+    e.layers = e.layout.layers_for(e.front_app)
+    e.holds = [Mods.of(l.hold.view_of()) for l in e.layers]
+    e.is_stale = false
+}
+
+priv fn Engine.keys(mut e: Engine, held: Mods, at_ns: u64, mut out: Vec<Output>) {
+    if held == e.held { return }
+    let grew = held.contains_all(e.held)
+    // Only a hold that ends because a key goes up, and nothing else, still gives the tap that waits for a second one.
+    if e.held.contains_all(held) && e.open is .Some(i) && i < e.layers.len() { send_waiting(mut e.pad, e.layers[i].zones.view_of(), mut out) }
+    e.held = held
+    e.close(if grew { .OtherModifier } else { .KeyUp }, mut out)
+    // Only adding keys can open a layer, so letting go of fn+left_option one by one doesn't open "fn".
+    if held.is_empty() { e.is_spoiled = false } else if !grew { e.is_spoiled = true }
+    if held.is_empty() || e.is_spoiled { return }
+    for i in 0..e.holds.len() {
+        if e.holds[i] == held {
+            e.open = .Some(i)
+            e.pad.layer = i
+            e.opened_at = at_ns
+            out.push(.LayerOpened(i))
+            return
+        }
+    }
+}
+
+/// Closes the layer and opens none until all modifiers are up.
+priv fn Engine.spoil(mut e: Engine, reason: CloseReason, mut out: Vec<Output>) {
+    if e.held.is_empty() { return }
+    e.is_spoiled = true
+    e.close(reason, mut out)
+}
+
+priv fn Engine.close(mut e: Engine, reason: CloseReason, mut out: Vec<Output>) {
+    let .Some(layer) = e.open else { return }
+    cancel_all(mut e.pad, mut out)
+    e.pad.waiting = .None
+    e.open = .None
+    out.push(.LayerClosed { layer, reason })
+}

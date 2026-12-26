@@ -1,0 +1,300 @@
+/// Which shape a stroke is. Drawn shapes only count when they are clear: otherwise the answer says why not, and nothing happens.
+namespace bloodpad.core
+
+/// Found with made-up strokes only. Any values are safe.
+@derive(Copy, Eq, std.Show)
+pub struct ShapeLimits {
+    /// A smaller drawing says nothing. This is the diagonal of its box.
+    pub least_mm: f64 = 8.0,
+    /// Scores go from 0 to 1.
+    pub least_score: f64 = 0.75,
+    /// For learned shapes. They need more, because some are so simple that scribbles look like them.
+    pub least_learned_score: f64 = 0.80,
+    /// How much better than the second best shape the best one has to be. The same for learned shapes: scribbles that look
+    /// like one mostly have no second best shape near, so more margin doesn't stop them.
+    pub least_margin: f64 = 0.04,
+    /// Samples of one shape have to fit each other this well.
+    pub least_alike: f64 = 0.75,
+    /// A new shape that fits an existing one this well gets a warning.
+    pub close_score: f64 = 0.75,
+}
+
+/// Samples that a shape is learned from.
+pub const SHAPE_SAMPLES: u64 = 3
+
+/// How far a learned shape may be turned, in degrees, unless it says otherwise.
+pub const SHAPE_ROTATION: f64 = 25.0
+
+/// A shape the user drew: plain data, to be saved as it is.
+@derive(Eq, std.Show)
+pub struct LearnedShape {
+    pub name: str,
+    /// How far a stroke may be turned and still count: 0 is upright only, 180 any rotation.
+    pub rotation_degrees: f64 = SHAPE_ROTATION,
+    /// `SHAPE_SAMPLES` strokes in mm, reduced to a few points.
+    pub samples: Vec<Vec<Point>>,
+}
+
+/// Why samples can't become a shape. `sample` counts from 1.
+@derive(Copy, Eq, std.Show)
+pub enum LearnError {
+    /// See `is_shape_name`.
+    BadName,
+    WrongCount { found: u64 },
+    TooSmall { sample: u64 },
+    /// This one doesn't fit the others, which fit each other.
+    OneDiffers { sample: u64 },
+    AllDiffer,
+    /// The same closed shape, but begun at different places or drawn in different directions.
+    StartDiffers,
+}
+
+/// The reason in plain English.
+pub fn LearnError.reason(e: LearnError) -> str {
+    match e {
+        .BadName => "a shape name has 1 to $LONGEST_SHAPE_NAME letters, digits, _ or -",
+        .WrongCount(found) => "a shape needs $SHAPE_SAMPLES samples, but there are $found",
+        .TooSmall(sample) => "sample $sample is too small",
+        .OneDiffers(sample) => "sample $sample looks different from the others",
+        .AllDiffer => "the samples look too different from each other",
+        .StartDiffers => "the samples are the same shape, but start at different places or go different ways: always start at the same place and go the same way",
+    }
+}
+
+/// Why a stroke is no shape.
+@derive(Eq, std.Show)
+pub enum Unclear {
+    TooShort,
+    /// `nearest` is `None` when nothing looks like it at all.
+    LowScore { nearest: Option<str>, score: f64 },
+    /// It looks more like a built-in shape that the layer doesn't use, or that a learned one replaced.
+    OtherShape { name: str, score: f64 },
+    TooClose { first: str, second: str, margin: f64 },
+}
+
+@derive(Eq, std.Show)
+pub enum Recognition {
+    Recognized { name: str, score: f64 },
+    Unclear { why: Unclear },
+}
+
+/// An existing shape that a new one looks like.
+@derive(Eq, std.Show)
+pub struct CloseShape { pub name: str, pub score: f64 }
+
+/// All shapes that can be recognized. Make it once, not for every stroke.
+pub struct ShapeSet {
+    priv shapes: Vec<KnownShape>
+    /// Built-in shapes whose name a learned one took. They are never an answer, but still keep a square from being a circle.
+    priv replaced: Vec<KnownShape>
+}
+
+/// Points of a `Draw` zone, which are fractions, in mm: the trackpad isn't square.
+pub fn stroke_mm(points: [Point], s: Settings) -> Vec<Point> {
+    [Point { x: p.x * s.pad_width_mm, y: p.y * s.pad_height_mm } for p in points]
+}
+
+/// Makes a shape from strokes in mm.
+pub fn LearnedShape.learn(name: str, strokes: [Vec<Point>], rotation_degrees: f64, limits: ShapeLimits) -> LearnedShape fails { LearnError } {
+    if !is_shape_name(name) { fail .BadName }
+    if strokes.len() != SHAPE_SAMPLES { fail .WrongCount(strokes.len()) }
+    let rotation = if rotation_degrees.is_nan() { SHAPE_ROTATION } else { limited(rotation_degrees, 0.0, 180.0) }
+    let samples: Vec<Vec<Point>> = []
+    let traces: Vec<Trace> = []
+    for i in 0..strokes.len() {
+        let kept = resampled(usable_points(strokes[i]), TRACE_POINTS)
+        // Tested the wrong way round, so that a limit that is not a number refuses.
+        if !(diagonal_of(kept) >= limits.least_mm) { fail .TooSmall(i + 1) }
+        let .Some(t) = trace(kept) else { fail .TooSmall(i + 1) }
+        samples.push(move kept)
+        traces.push(move t)
+    }
+    let good = [false, false, false]
+    let count: u64 = 0
+    for i in 0..SHAPE_SAMPLES {
+        // The pair without sample `i`.
+        good[i] = sample_agreement(traces[(i + 1) % SHAPE_SAMPLES], traces[(i + 2) % SHAPE_SAMPLES], rotation) >= limits.least_alike
+        if good[i] { count += 1 }
+    }
+    if count < SHAPE_SAMPLES && is_same_ring(samples, traces, rotation, limits) { fail .StartDiffers }
+    if count == 0 { fail .AllDiffer }
+    if count == 1 {
+        for i in 0..SHAPE_SAMPLES {
+            if good[i] { fail .OneDiffers(i + 1) }
+        }
+    }
+    // Two good pairs share a sample in the middle that fits both others, but the others still differ.
+    if count == 2 { fail .AllDiffer }
+    LearnedShape { name: name.clone(), rotation_degrees: rotation, samples }
+}
+
+/// Whether all samples are one closed shape as long as start and direction don't matter.
+priv fn is_same_ring(samples: [Vec<Point>], traces: [Trace], rotation: f64, limits: ShapeLimits) -> bool {
+    for i in 0..samples.len() {
+        let ring = KnownShape { name: "", rotation, is_closed: true }
+        add_ring(mut ring, samples[i])
+        for t in traces {
+            if !(score_of(ring, t, rotation) >= limits.least_alike) { return false }
+        }
+    }
+    true
+}
+
+/// Two straight lines are compared by their direction, everything else by its whole way. So a line and a slight bow can fit.
+priv fn sample_agreement(a: Trace, b: Trace, rotation: f64) -> f64 {
+    if a.line is .Some(x) && b.line is .Some(y) { return line_agreement(x, y, std.f64.max(rotation, SHAPE_ROTATION)) }
+    agreement(a, b, rotation)
+}
+
+priv fn LearnedShape.known(l: LearnedShape) -> KnownShape {
+    let k = KnownShape { name: l.name.clone(), rotation: l.rotation_degrees }
+    for s in l.samples {
+        let .Some(t) = trace(s) else { continue }
+        if t.line is .Some(at) { k.lines.push(at) } else { k.traces.push(move t) }
+    }
+    k
+}
+
+/// The best score of any sample.
+priv fn score_of(k: KnownShape, t: Trace, rotation: f64) -> f64 {
+    if k.is_closed && t.gap > LARGEST_GAP { return 0.0 }
+    let best: f64 = 0.0
+    for sample in k.traces { best = std.f64.max(best, agreement(t, sample, rotation)) }
+    if t.line is .Some(at) {
+        for line in k.lines { best = std.f64.max(best, line_agreement(at, line, rotation)) }
+    }
+    best
+}
+
+/// The built-in shapes and the learned ones. A learned shape replaces a built-in one, or an earlier one, with the same name.
+pub fn ShapeSet.new(learned: [LearnedShape]) -> ShapeSet {
+    let shapes = [built_in_shape(name) for name in BUILT_IN_SHAPES]
+    let replaced: Vec<KnownShape> = []
+    for l in learned {
+        let k = l.known()
+        if shapes.find_index({ s => s.name == l.name }) is .Some(i) {
+            let old = std.mem.replace(mut shapes[i], move k)
+            if old.is_built_in { replaced.push(move old) }
+        } else {
+            shapes.push(move k)
+        }
+    }
+    ShapeSet { shapes, replaced }
+}
+
+/// All names, for `Layout.unknown_shapes`.
+pub fn ShapeSet.names(s: ShapeSet) -> Vec<str> { [k.name.clone() for k in s.shapes] }
+
+pub fn ShapeSet.contains(s: ShapeSet, name: str) -> bool { s.shapes.any({ k => k.name == name }) }
+
+/// Changes how far strokes of one shape may be turned: 0 is upright only, 180 any rotation. `false` when there is no such shape.
+pub fn ShapeSet.set_rotation(mut s: ShapeSet, name: str, degrees: f64) -> bool {
+    let .Some(i) = s.shapes.find_index({ k => k.name == name }) else { return false }
+    s.shapes[i].rotation = degrees
+    true
+}
+
+/// What a stroke in mm is. A stroke that was cancelled or got too long is not whole and has no business here. The answer is
+/// one of the shapes in `used`, those of the open layer. Built-in shapes that aren't used or were replaced only have a say against another
+/// built-in one: a square is no circle, although nothing in the layer looks more like it.
+pub fn ShapeSet.recognize(s: ShapeSet, stroke: [Point], used: [str], limits: ShapeLimits) -> Recognition {
+    if !(diagonal_of(usable_points(stroke)) >= limits.least_mm) { return .Unclear(.TooShort) }
+    let .Some(t) = trace(stroke) else { return .Unclear(.TooShort) }
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    let best: f64 = 0.0
+    let next: f64 = 0.0
+    // The best built-in shape that can't be the answer.
+    let other = ""
+    let other_score: f64 = 0.0
+    for k in s.replaced {
+        let score = score_of(k, t, k.rotation)
+        if score > other_score {
+            other = k.name.clone()
+            other_score = score
+        }
+    }
+    for i in 0..s.shapes.len() {
+        let k = s.shapes[i]
+        let is_used = used.any({ u => u == k.name })
+        if !is_used && !k.is_built_in { continue }
+        let score = score_of(k, t, k.rotation)
+        if !is_used {
+            if score > other_score {
+                other = k.name.clone()
+                other_score = score
+            }
+            continue
+        }
+        if score > best {
+            second = first
+            next = best
+            first = .Some(i)
+            best = score
+        } else if score > next {
+            second = .Some(i)
+            next = score
+        }
+    }
+    let .Some(i) = first else { return .Unclear(.LowScore { nearest: .None, score: 0.0 }) }
+    let name = s.shapes[i].name.clone()
+    let least = if s.shapes[i].is_built_in { limits.least_score } else { limits.least_learned_score }
+    if !(best >= least) { return .Unclear(.LowScore { nearest: .Some(name), score: best }) }
+    if s.shapes[i].is_built_in && other_score > best {
+        return .Unclear(.OtherShape { name: other, score: other_score })
+    }
+    if second is .Some(j) && !(best - next >= limits.least_margin) {
+        return .Unclear(.TooClose { first: name, second: s.shapes[j].name.clone(), margin: best - next })
+    }
+    .Recognized { name, score: best }
+}
+
+/// Why a stroke does nothing.
+@derive(Eq, std.Show)
+pub enum StrokeIgnored {
+    /// It didn't end by lifting the finger, so it isn't whole.
+    NotLifted { how: StrokeEnd },
+    Unclear { why: Unclear },
+}
+
+/// What a finished stroke does.
+@derive(Eq, std.Show)
+pub enum StrokeResult {
+    Act { shape: str, score: f64, action: Action },
+    Nothing { why: StrokeIgnored },
+}
+
+/// What a stroke that ended does in layer `l`. `points` are fractions, as the engine gives them. Take the layer that the
+/// stroke's `ZoneId` names before the next step, because it already is the one for the app in front.
+pub fn Layer.finish_stroke(l: Layer, set: ShapeSet, points: [Point], how: StrokeEnd, s: Settings, limits: ShapeLimits) -> StrokeResult {
+    if how != .Lifted { return .Nothing(.NotLifted(how)) }
+    let used = [x.shape.clone() for x in l.shapes]
+    match set.recognize(stroke_mm(points, s), used, limits) {
+        .Recognized { name, score } => {
+            // The set only answers with names from `used`.
+            let .Some(i) = l.shapes.find_index({ x => x.shape == name }) else {
+                return .Nothing(.Unclear(.LowScore { nearest: .None, score: 0.0 }))
+            }
+            .Act { shape: name.clone(), score, action: l.shapes[i].action.clone() }
+        },
+        .Unclear(why) => .Nothing(.Unclear(why.clone())),
+    }
+}
+
+/// The existing shape that `new` could be mistaken for. One with the same name doesn't count, because `new` replaces it.
+pub fn ShapeSet.too_close(s: ShapeSet, new: LearnedShape, limits: ShapeLimits) -> Option<CloseShape> {
+    let closest: Option<CloseShape> = .None
+    let most = limits.close_score
+    for sample in new.samples {
+        let .Some(t) = trace(sample) else { continue }
+        for k in s.shapes {
+            if k.name == new.name { continue }
+            let score = score_of(k, t, std.f64.max(k.rotation, new.rotation_degrees))
+            if score >= most {
+                most = score
+                closest = .Some(CloseShape { name: k.name.clone(), score })
+            }
+        }
+    }
+    closest
+}

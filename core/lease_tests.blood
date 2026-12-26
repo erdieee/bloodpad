@@ -1,0 +1,962 @@
+/// The lease with injected time and a pointer that only remembers. Nothing here can freeze anything.
+namespace bloodpad.core
+
+priv const Lease.MS: u64 = 1_000_000
+/// An arbitrary start, well past zero so that a beat of 0 is stale.
+priv const Lease.T0: u64 = 10_000_000_000
+/// Short limits, so that the tests need few turns.
+priv const Lease.SHORT_NS: u64 = 3_000_000_000
+priv const Lease.SHORT: Lease.Limits = Lease.Limits.new(Lease.SHORT_NS, Lease.SHORT_NS)
+
+/// What the fake pointer was last told, and how often.
+priv struct Lease.Fake {
+    frozen: Atomic<bool>
+    freezes: Atomic<u64>
+    releases: Atomic<u64>
+    failing: Atomic<bool>
+    /// The number of the hold call during which `Pointer.Racing` revokes the lease.
+    race_at: Atomic<u64>
+}
+
+priv fn Lease.fake() -> Shared<Lease.Fake> {
+    Shared.new(Lease.Fake {
+        frozen: Atomic.new<bool>(false),
+        freezes: Atomic.new<u64>(0),
+        releases: Atomic.new<u64>(0),
+        failing: Atomic.new<bool>(false),
+        race_at: Atomic.new<u64>(1),
+    })
+}
+
+priv fn Lease.Fake.call(f: Lease.Fake, hold: bool) -> i32 {
+    if f.failing.load(.SeqCst) { return 1000 }
+    if hold { f.freezes.fetch_add(1, .SeqCst) } else { f.releases.fetch_add(1, .SeqCst) }
+    f.frozen.store(hold, .SeqCst)
+    0
+}
+
+priv layer Pointer.Fake(move f: Shared<Lease.Fake>): Pointer {
+    fn hold(x: f64, y: f64) -> i32 { f.with { f => f.call(true) } }
+    fn free() -> i32 { f.with { f => f.call(false) } }
+}
+
+/// Revokes the lease while a hold call is under way, as a watchdog would.
+priv layer Pointer.Racing(move f: Shared<Lease.Fake>, move l: Shared<Lease>): Pointer {
+    fn hold(x: f64, y: f64) -> i32 {
+        if Lease.Fake.freezes(f) + 1 == f.with({ f => f.race_at.load(.SeqCst) }) {
+            let _ = l.with { l => l.revoke(.MaxHold, false) }
+        }
+        f.with { f => f.call(true) }
+    }
+    fn free() -> i32 { f.with { f => f.call(false) } }
+}
+
+priv fn Lease.Fake.freezes(f: Shared<Lease.Fake>) -> u64 { f.with { f => f.freezes.load(.SeqCst) } }
+
+priv fn Lease.Fake.is_frozen(f: Shared<Lease.Fake>) -> bool { f.with { f => f.frozen.load(.SeqCst) } }
+
+priv fn Lease.beat_all(l: Lease, now: u64) {
+    l.pump_beat.store(now, .SeqCst)
+    l.touch_beat.store(now, .SeqCst)
+    l.watch_beat.store(now, .SeqCst)
+}
+
+priv fn Lease.ready() -> Lease {
+    let l = Lease.new(Lease.SHORT)
+    l.beat_all(Lease.T0)
+    l
+}
+
+priv fn Lease.all_notes(l: Lease) -> Vec<Lease.Note> {
+    let all: Vec<Lease.Note> = []
+    while l.note_at(all.len()) is .Some(entry) { all.push(entry.0) }
+    all
+}
+
+/// The first hold key goes down, alone, and the touch task wants a freeze for it.
+priv fn Lease.press(l: Lease, press: u64, now: u64) needs { Pointer } {
+    let keys = Lease.keys_id(press, 1)
+    l.set_keys(keys, .KeysChanged, now)
+    l.ask(keys)
+    l.answer(.Some((7.0, 8.0)), now)
+}
+
+test "key up, resync, a lost tap and one more key release" {
+    for (keys, why) in [
+        (Lease.keys_id(1, 0), Lease.Reason.KeyUp), (Lease.keys_id(1, 0), Lease.Reason.Resync),
+        (Lease.keys_id(1, 0), Lease.Reason.TapLost), (Lease.keys_id(2, 3), Lease.Reason.KeysChanged),
+    ] {
+        let f = Lease.fake()
+        let l = Lease.ready()
+        provide { Pointer.Fake(f.share()) } {
+            l.press(1, Lease.T0)
+            assert Lease.Fake.is_frozen(f) && l.phase() == .Frozen
+            l.set_keys(Lease.keys_id(1, 1), .KeyUp, Lease.T0 + Lease.MS)
+            assert Lease.Fake.is_frozen(f)
+            l.set_keys(keys, why, Lease.T0 + 2 * Lease.MS)
+        }
+        assert !Lease.Fake.is_frozen(f) && l.phase() == .Free
+        assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(why)]
+        Shared.release(move f)
+    }
+}
+
+test "pump stall" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        l.touch_beat.store(Lease.T0 + 499 * Lease.MS, .SeqCst)
+        l.watch(Lease.T0 + 499 * Lease.MS)
+        assert Lease.Fake.is_frozen(f)
+        l.watch(Lease.T0 + 500 * Lease.MS)
+        assert !Lease.Fake.is_frozen(f) && l.phase() == .Revoked
+        // The pump comes back.
+        l.tend(Lease.T0 + 900 * Lease.MS)
+    }
+    assert l.phase() == .Free && !Lease.Fake.is_frozen(f)
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.PumpStall)]
+    Shared.release(move f)
+}
+
+test "touch stall" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        for i in 1..25 {
+            let now = Lease.T0 + i * 20 * Lease.MS
+            l.tend(now)
+            l.watch(now)
+            assert Lease.Fake.is_frozen(f)
+        }
+        l.tend(Lease.T0 + 500 * Lease.MS)
+        l.watch(Lease.T0 + 500 * Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f)
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.TouchStall)]
+    Shared.release(move f)
+}
+
+test "the pump releases when the watchdog stalls" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        l.tend(Lease.T0 + 499 * Lease.MS)
+        assert Lease.Fake.is_frozen(f)
+        l.tend(Lease.T0 + 500 * Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f) && l.phase() == .Free
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.WatchdogStall)]
+    Shared.release(move f)
+}
+
+test "max hold ends a freeze that is still renewed" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        for i in 1..150 {
+            let now = Lease.T0 + i * 20 * Lease.MS
+            l.beat_all(now)
+            l.watch(now)
+            assert Lease.Fake.is_frozen(f)
+        }
+        l.beat_all(Lease.T0 + Lease.SHORT_NS)
+        l.watch(Lease.T0 + Lease.SHORT_NS)
+    }
+    assert !Lease.Fake.is_frozen(f)
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.MaxHold)]
+    Shared.release(move f)
+}
+
+test "a lost device releases and refuses" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        l.device_lost.store(true, .SeqCst)
+        l.watch(Lease.T0 + Lease.MS)
+        assert !Lease.Fake.is_frozen(f)
+        l.settle()
+        l.freeze(Lease.T0 + 2 * Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f)
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.DeviceLost), Lease.Note.Refused(.DeviceLost)]
+    Shared.release(move f)
+}
+
+test "panic and exit stop every later freeze" {
+    for reason in [Lease.Reason.Panic, Lease.Reason.Exit] {
+        for held in [true, false] {
+            let f = Lease.fake()
+            let l = Lease.ready()
+            provide { Pointer.Fake(f.share()) } {
+                if held { l.freeze(Lease.T0) }
+                l.end(reason, true, Lease.T0 + Lease.MS)
+                assert !Lease.Fake.is_frozen(f) && l.is_barred() && l.phase() == .Free
+                l.set_keys(Lease.keys_id(1, 0), .KeyUp, Lease.T0 + 2 * Lease.MS)
+                l.press(2, Lease.T0 + 3 * Lease.MS)
+            }
+            assert !Lease.Fake.is_frozen(f) && l.phase() == .Free
+            assert Lease.Fake.freezes(f) == if held { 1 } else { 0 }
+            let all = l.all_notes()
+            assert all[all.len() - 1] == .Refused(reason)
+            Shared.release(move f)
+        }
+    }
+}
+
+test "no freeze without a recent touch loop and watchdog" {
+    let f = Lease.fake()
+    let l = Lease.new(Lease.SHORT)
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        l.touch_beat.store(Lease.T0, .SeqCst)
+        l.freeze(Lease.T0)
+        l.watch_beat.store(Lease.T0, .SeqCst)
+        l.freeze(Lease.T0 + 500 * Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f) && Lease.Fake.freezes(f) == 0
+    assert l.all_notes() == [Lease.Note.Refused(.TouchStall), Lease.Note.Refused(.WatchdogStall), Lease.Note.Refused(.TouchStall)]
+    Shared.release(move f)
+}
+
+test "a freeze call that lands after the revoke is undone by the pump" {
+    let f = Lease.fake()
+    let l = Shared.new(Lease.ready())
+    provide { Pointer.Racing(f.share(), l.share()) } {
+        l.with { l => l.freeze(Lease.T0) }
+    }
+    assert !Lease.Fake.is_frozen(f) && l.with { l => l.phase() } == .Free
+    assert Lease.Fake.freezes(f) == 1
+    assert l.with { l => l.all_notes() } == [Lease.Note.Undone]
+    Shared.release(move l)
+    Shared.release(move f)
+}
+
+test "a freeze call that lands late in a pump that then hangs is undone by the watchdog" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        assert l.begin(Lease.T0).is_ok()
+        // The pump stalls before its call. The watchdog gives up on it, and then the call lands.
+        l.watch(Lease.T0 + 500 * Lease.MS)
+        assert l.phase() == .Revoked && !Lease.Fake.is_frozen(f)
+        Pointer.hold(0.0, 0.0)
+        assert Lease.Fake.is_frozen(f)
+        l.watch(Lease.T0 + 520 * Lease.MS)
+        assert !Lease.Fake.is_frozen(f) && l.phase() == .Revoked
+        // Later the pump goes on from there.
+        assert !l.confirm()
+        l.settle()
+    }
+    assert l.phase() == .Free && !Lease.Fake.is_frozen(f)
+    Shared.release(move f)
+}
+
+test "a failed release is tried again by both threads" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        f.with { f => f.failing.store(true, .SeqCst) }
+        l.end(.KeyUp, false, Lease.T0 + Lease.MS)
+        assert Lease.Fake.is_frozen(f) && l.phase() == .Revoked
+        l.watch(Lease.T0 + 2 * Lease.MS)
+        l.freeze(Lease.T0 + 3 * Lease.MS)
+        assert l.phase() == .Revoked
+        f.with { f => f.failing.store(false, .SeqCst) }
+        l.watch(Lease.T0 + 4 * Lease.MS)
+        assert !Lease.Fake.is_frozen(f) && l.phase() == .Revoked
+        l.tend(Lease.T0 + 5 * Lease.MS)
+    }
+    assert l.phase() == .Free
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.ReleaseFailed(.KeyUp), Lease.Note.Refused(.CallFailed)]
+    Shared.release(move f)
+}
+
+test "a failed freeze call is released" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    f.with { f => f.failing.store(true, .SeqCst) }
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        assert l.phase() == .Revoked
+        f.with { f => f.failing.store(false, .SeqCst) }
+        l.tend(Lease.T0 + Lease.MS)
+    }
+    assert l.phase() == .Free && !Lease.Fake.is_frozen(f)
+    Shared.release(move f)
+}
+
+test "warp renews at the anchor while the lease is good" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    l.set_anchor(-12.0, 340.5)
+    assert l.anchor().0 == -12.0 && l.anchor().1 == 340.5
+    provide { Pointer.Fake(f.share()) } {
+        l.renew(Lease.T0)
+        assert Lease.Fake.freezes(f) == 0
+        l.freeze(Lease.T0)
+        for i in 1..30 {
+            l.beat_all(Lease.T0 + i * 100 * Lease.MS)
+            l.renew(Lease.T0 + i * 100 * Lease.MS)
+            assert Lease.Fake.freezes(f) == i + 1 && Lease.Fake.is_frozen(f)
+        }
+        // The pump ends it by itself when the time is up, even without the watchdog.
+        l.beat_all(Lease.T0 + Lease.SHORT_NS)
+        l.renew(Lease.T0 + Lease.SHORT_NS)
+    }
+    assert Lease.Fake.freezes(f) == 30 && !Lease.Fake.is_frozen(f) && l.phase() == .Free
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.MaxHold)]
+    Shared.release(move f)
+}
+
+test "no warp after a revocation" {
+    for by_watchdog in [true, false] {
+        let f = Lease.fake()
+        let l = Lease.ready()
+        provide { Pointer.Fake(f.share()) } {
+            l.freeze(Lease.T0)
+            l.renew(Lease.T0 + 100 * Lease.MS)
+            let late = Lease.T0 + 600 * Lease.MS
+            if by_watchdog { l.watch(late) } else { l.end(.KeyUp, false, late) }
+            for i in 0..20 {
+                l.beat_all(late + i * Lease.MS)
+                l.renew(late + i * Lease.MS)
+                if i == 10 { l.tend(late + i * Lease.MS) }
+            }
+        }
+        assert Lease.Fake.freezes(f) == 2 && !Lease.Fake.is_frozen(f)
+        Shared.release(move f)
+    }
+}
+
+test "a warp already in flight at the revocation is undone, and is the last one" {
+    let f = Lease.fake()
+    f.with { f => f.race_at.store(2, .SeqCst) }
+    let l = Shared.new(Lease.ready())
+    provide { Pointer.Racing(f.share(), l.share()) } {
+        l.with { l =>
+            l.freeze(Lease.T0)
+            for i in 1..20 { l.renew(Lease.T0 + i * Lease.MS) }
+        }
+    }
+    assert Lease.Fake.freezes(f) == 2 && !Lease.Fake.is_frozen(f)
+    assert l.with { l => l.phase() } == .Free
+    Shared.release(move l)
+    Shared.release(move f)
+}
+
+test "no warp once exit or panic has begun" {
+    for reason in [Lease.Reason.Exit, Lease.Reason.Panic] {
+        let f = Lease.fake()
+        let l = Lease.ready()
+        provide { Pointer.Fake(f.share()) } {
+            l.freeze(Lease.T0)
+            // The main thread or the pump bars the lease. The pump may not have settled yet.
+            l.release(reason, true, Lease.T0 + Lease.MS)
+            l.renew(Lease.T0 + 2 * Lease.MS)
+            l.settle()
+            l.renew(Lease.T0 + 3 * Lease.MS)
+            l.press(1, Lease.T0 + 4 * Lease.MS)
+            l.renew(Lease.T0 + 5 * Lease.MS)
+        }
+        assert Lease.Fake.freezes(f) == 1 && !Lease.Fake.is_frozen(f)
+        Shared.release(move f)
+    }
+}
+
+test "a failed warp releases" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        f.with { f => f.failing.store(true, .SeqCst) }
+        l.renew(Lease.T0 + 100 * Lease.MS)
+        f.with { f => f.failing.store(false, .SeqCst) }
+        l.tend(Lease.T0 + 120 * Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f) && l.phase() == .Free
+    assert l.errors().0 >= 1 && l.errors().1 == 1000
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.ReleaseFailed(.CallFailed)]
+    Shared.release(move f)
+}
+
+/// Where the simulated pump is. Each step does one atomic operation or one call of the real code.
+@derive(Copy, Eq)
+priv enum Lease.PumpAt { Idle, Calling, Confirming, Holding, Warping, Settling, Settled }
+
+@derive(Copy, Eq)
+priv enum Lease.WatchAt { Looking, Releasing }
+
+priv struct Lease.Sim {
+    l: Lease
+    now: u64 = Lease.T0
+    frozen: bool = false
+    pump: Lease.PumpAt = .Idle
+    watch: Lease.WatchAt = .Looking
+    freezes: u64 = 0
+    late: u64 = 0
+    /// Warps that landed in this turn after its revocation, and in all turns.
+    late_warps: u64 = 0
+    all_late_warps: u64 = 0
+}
+
+/// `Lease.freeze`, `renew`, `end` and `settle`, one step at a time.
+priv fn Lease.Sim.step_pump(mut s: Lease.Sim, roll: u64) {
+    match s.pump {
+        .Idle => if s.l.begin(s.now).is_ok() {
+            s.pump = .Calling
+            s.late_warps = 0
+        }
+        .Calling => {
+            if s.l.phase() == .Revoked { s.late += 1 }
+            s.frozen = true
+            s.freezes += 1
+            s.pump = .Confirming
+        }
+        .Confirming => s.pump = if s.l.confirm() { .Holding } else { .Settling }
+        .Holding => {
+            if roll % 4 == 0 { let _ = s.l.revoke(.KeyUp, false) }
+            if roll % 4 == 1 { s.l.pump_beat.store(s.now, .SeqCst) }
+            if s.l.phase() == .Revoked {
+                s.pump = .Settling
+            } else if roll % 4 == 3 {
+                s.pump = .Warping
+            }
+        }
+        .Warping => {
+            if s.l.phase() == .Revoked {
+                s.late_warps += 1
+                s.all_late_warps += 1
+            }
+            s.frozen = true
+            s.pump = .Holding
+        }
+        .Settling => {
+            s.frozen = false
+            s.pump = .Settled
+        }
+        .Settled => {
+            s.l.settled()
+            s.pump = .Idle
+        }
+    }
+}
+
+/// `Lease.watch`, one step at a time.
+priv fn Lease.Sim.step_watch(mut s: Lease.Sim) {
+    match s.watch {
+        .Looking => {
+            s.l.watch_beat.store(s.now, .SeqCst)
+            let ended = if s.l.overdue(s.now) is .Some(reason) { s.l.revoke(reason, false) } else { false }
+            if ended || s.l.phase() == .Revoked { s.watch = .Releasing }
+        }
+        .Releasing => {
+            s.frozen = false
+            s.watch = .Looking
+        }
+    }
+}
+
+test "random interleavings always end in a release" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let late: u64 = 0
+    let late_warps: u64 = 0
+    let freezes: u64 = 0
+    for _round in 0..400 {
+        let s = Lease.Sim { l: Lease.ready() }
+        for _step in 0..200 {
+            let roll = rng.below(1000)
+            if roll < 400 {
+                s.step_pump(roll)
+            } else if roll < 800 {
+                s.step_watch()
+            } else if roll < 900 {
+                s.now += rng.below(700) * Lease.MS
+            } else if roll < 990 {
+                s.l.touch_beat.store(s.now, .SeqCst)
+            } else if roll < 993 {
+                let _ = s.l.revoke(.Panic, true)
+            }
+            // Free is a promise: the pointer is attached.
+            if s.l.phase() == .Free { assert !s.frozen }
+            assert s.late_warps <= 1
+        }
+        late += s.late
+        late_warps += s.all_late_warps
+        freezes += s.freezes
+        let _ = s.l.revoke(.Exit, true)
+        assert s.l.phase() == .Revoked || !s.frozen
+        if rng.below(2) == 0 {
+            // The pump dies here, at the worst after its call has landed. The watchdog is enough.
+            if s.pump == .Calling || s.pump == .Warping { s.step_pump(0) }
+            for _i in 0..3 { s.step_watch() }
+            assert !s.frozen
+        } else {
+            for _i in 0..12 {
+                if rng.below(2) == 0 { s.step_watch() }
+                s.step_pump(2)
+            }
+            assert s.l.phase() == .Free && !s.frozen
+        }
+        assert s.l.begin(s.now).is_err()
+    }
+    // The races under test did happen.
+    assert freezes > 0 && late > 0 && late_warps > 0
+}
+
+test "notes survive packing, and too many are counted" {
+    let l = Lease.new(Lease.SHORT)
+    let all: Vec<Lease.Note> = [Lease.Note.Frozen, Lease.Note.Undone, Lease.Note.Barred, Lease.Note.TapBack, Lease.Note.TapOff, Lease.Note.Woke, Lease.Note.TouchBack, Lease.Note.TouchOff]
+    for r in Lease.REASONS {
+        all.push(.Released(r))
+        all.push(.ReleaseFailed(r))
+        all.push(.Refused(r))
+    }
+    for n in all { l.note(n, Lease.T0) }
+    assert l.all_notes() == all
+    let .Some(first) = l.note_at(0) else { assert false; return }
+    assert first.1 == Lease.T0 / 1000
+    for _i in 0..Lease.NOTE_SLOTS { l.note(.Frozen, Lease.T0) }
+    assert l.notes_lost() == all.len()
+}
+
+
+test "limits can be shortened, and never lengthened or switched off" {
+    let most = Lease.Limits.new(Lease.MOST_IDLE_NS, Lease.MOST_HOLD_NS)
+    let least = Lease.Limits.new(Lease.LEAST_LIMIT_NS, Lease.LEAST_LIMIT_NS)
+    assert Lease.Limits.default() == most && Lease.Limits.new(std.u64.MAX, std.u64.MAX) == most
+    assert Lease.Limits.new(0, 0) == least
+    assert Lease.Limits.new(5_000_000_000, 20_000_000_000) != most
+    assert Lease.MOST_IDLE_NS == 10_000 * Lease.MS && Lease.MOST_HOLD_NS == 60_000 * Lease.MS && Lease.STALE_NS == 500 * Lease.MS
+}
+
+/// Freezes with `limits`, beats every 20 ms with a finger on the trackpad until `finger_until`, and returns when the
+/// watchdog ended it, in ms, and why. Later limits, if any, are set after 100 ms.
+priv fn Lease.lasts(limits: Lease.Limits, later: Option<Lease.Limits>, finger_until: u64) -> (u64, Lease.Reason) {
+    let f = Lease.fake()
+    let l = Lease.new(limits)
+    l.beat_all(Lease.T0)
+    let at: u64 = 0
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(Lease.T0)
+        while Lease.Fake.is_frozen(f) && at < 100_000 {
+            at += 20
+            let now = Lease.T0 + at * Lease.MS
+            l.pump_beat.store(now, .SeqCst)
+            l.beat_touch(now, at < finger_until)
+            if at == 100 && later is .Some(next) { l.set_limits(next) }
+            l.watch(now)
+        }
+    }
+    let all = l.all_notes()
+    Shared.release(move f)
+    if all.len() == 2 && all[1] is .Released(why) { (at, why) } else { (0, .Exit) }
+}
+
+test "a freeze ends 10 s after the last finger, and after 60 s in any case" {
+    let most = Lease.Limits.default()
+    assert Lease.lasts(most, .None, 0) == (10_000, .Idle)
+    // The finger was last seen at 4,980 ms.
+    assert Lease.lasts(most, .None, 5000) == (14_980, .Idle)
+    assert Lease.lasts(most, .None, 1_000_000) == (60_000, .MaxHold)
+    // The finger lifts so late that the other limit comes first.
+    assert Lease.lasts(most, .None, 55_000) == (60_000, .MaxHold)
+}
+
+test "shorter limits count, also during a freeze" {
+    let most = Lease.Limits.default()
+    let short = Lease.Limits.new(2000 * Lease.MS, 5000 * Lease.MS)
+    assert Lease.lasts(short, .None, 0) == (2000, .Idle) && Lease.lasts(short, .None, 1_000_000) == (5000, .MaxHold)
+    assert Lease.lasts(most, .Some(short), 0) == (2000, .Idle)
+    assert Lease.lasts(short, .Some(most), 0) == (10_000, .Idle)
+}
+
+test "a finger that was there long before the freeze gives no credit, and its time starts with the freeze" {
+    let f = Lease.fake()
+    let l = Lease.new(Lease.Limits.default())
+    l.beat_touch(Lease.T0, true)
+    let start = Lease.T0 + 30_000 * Lease.MS
+    l.beat_all(start)
+    provide { Pointer.Fake(f.share()) } {
+        l.freeze(start)
+        l.watch(start + Lease.MS)
+        assert Lease.Fake.is_frozen(f)
+        l.beat_all(start + 9999 * Lease.MS)
+        l.watch(start + 9999 * Lease.MS)
+        assert Lease.Fake.is_frozen(f)
+        l.beat_all(start + 10_000 * Lease.MS)
+        // The pump ends it too, without the watchdog.
+        l.tend(start + 10_000 * Lease.MS)
+    }
+    assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.Idle)] && l.phase() == .Free
+    Shared.release(move f)
+}
+
+test "one answer for each key-down, and only for the keys as they are" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    let one = Lease.keys_id(1, 1)
+    provide { Pointer.Fake(f.share()) } {
+        // Nothing asked, nothing held, or both keys up.
+        l.answer(.Some((0.0, 0.0)), Lease.T0)
+        l.ask(one)
+        l.answer(.Some((0.0, 0.0)), Lease.T0)
+        l.set_keys(Lease.keys_id(1, 0), .KeyUp, Lease.T0)
+        l.ask(Lease.keys_id(1, 0))
+        l.answer(.Some((0.0, 0.0)), Lease.T0)
+        assert Lease.Fake.freezes(f) == 0 && l.all_notes().is_empty()
+
+        l.press(2, Lease.T0)
+        assert Lease.Fake.is_frozen(f) && l.anchor().0 == 7.0 && l.anchor().1 == 8.0
+        // Asking again changes nothing, now or after the lease has ended while the key stays down.
+        l.ask(Lease.keys_id(2, 1))
+        assert !l.is_asked()
+        l.end(.Idle, false, Lease.T0 + Lease.MS)
+        l.press(2, Lease.T0 + Lease.MS)
+        assert Lease.Fake.freezes(f) == 1 && !Lease.Fake.is_frozen(f)
+        // A request that was made for the press before.
+        l.set_keys(Lease.keys_id(3, 0), .KeyUp, Lease.T0 + 2 * Lease.MS)
+        l.set_keys(Lease.keys_id(4, 1), .KeysChanged, Lease.T0 + 2 * Lease.MS)
+        l.ask(Lease.keys_id(3, 1))
+        assert !l.is_asked()
+        l.answer(.Some((0.0, 0.0)), Lease.T0 + 2 * Lease.MS)
+        assert Lease.Fake.freezes(f) == 1
+        // It didn't use up the new press.
+        l.press(4, Lease.T0 + 3 * Lease.MS)
+        assert Lease.Fake.freezes(f) == 2 && Lease.Fake.is_frozen(f)
+        l.end(.Exit, true, Lease.T0 + 4 * Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f)
+    Shared.release(move f)
+}
+
+test "a request that is taken back ends the freeze, before or after it began" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.press(1, Lease.T0)
+        l.cancel(Lease.T0 + Lease.MS)
+        assert !Lease.Fake.is_frozen(f)
+        l.settle()
+        assert l.all_notes() == [Lease.Note.Frozen, Lease.Note.Released(.Closed)]
+        l.set_keys(Lease.keys_id(2, 1), .KeysChanged, Lease.T0 + 2 * Lease.MS)
+        l.ask(Lease.keys_id(2, 1))
+        l.cancel(Lease.T0 + 2 * Lease.MS)
+        assert !l.is_asked()
+        l.answer(.Some((0.0, 0.0)), Lease.T0 + 2 * Lease.MS)
+        assert Lease.Fake.freezes(f) == 1
+        // Taken back without the release call getting through: the pump and the watchdog each notice.
+        for by_watchdog in [true, false] {
+            l.press(if by_watchdog { 3 } else { 4 }, Lease.T0 + 3 * Lease.MS)
+            assert Lease.Fake.is_frozen(f)
+            l.ask(0)
+            if by_watchdog { l.watch(Lease.T0 + 4 * Lease.MS) } else { l.tend(Lease.T0 + 4 * Lease.MS) }
+            assert !Lease.Fake.is_frozen(f)
+            l.settle()
+        }
+    }
+    Shared.release(move f)
+}
+
+/// Takes the request back while the hold call is under way, as a touch task whose own revoke came too early to find
+/// the lease.
+priv layer Pointer.TakenBack(move f: Shared<Lease.Fake>, move l: Shared<Lease>): Pointer {
+    fn hold(x: f64, y: f64) -> i32 {
+        l.with { l => l.ask(0) }
+        f.with { f => f.call(true) }
+    }
+    fn free() -> i32 { f.with { f => f.call(false) } }
+}
+
+test "a request taken back during the hold call is seen right after it" {
+    let f = Lease.fake()
+    let l = Shared.new(Lease.ready())
+    provide { Pointer.TakenBack(f.share(), l.share()) } { l.with { l => l.press(1, Lease.T0) } }
+    assert !Lease.Fake.is_frozen(f) && Lease.Fake.freezes(f) == 1 && l.with { l => l.phase() } == .Free
+    Shared.release(move l)
+    Shared.release(move f)
+}
+
+test "the watchdog too ends a freeze whose keys have changed" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.press(1, Lease.T0)
+        // The pump got as far as this and then hung.
+        l.keys.store(Lease.keys_id(1, 0), .SeqCst)
+        assert !l.is_asked()
+        l.watch(Lease.T0 + Lease.MS)
+    }
+    assert !Lease.Fake.is_frozen(f)
+    Shared.release(move f)
+}
+
+test "another key ends the freeze and uses up the press" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.press(1, Lease.T0)
+        l.spoil(.OtherKey, Lease.T0 + Lease.MS)
+        assert !Lease.Fake.is_frozen(f) && l.phase() == .Free
+        l.press(1, Lease.T0 + 2 * Lease.MS)
+        // The other key came before the request.
+        l.set_keys(Lease.keys_id(2, 1), .KeysChanged, Lease.T0 + 3 * Lease.MS)
+        l.spoil(.OtherKey, Lease.T0 + 3 * Lease.MS)
+        l.press(2, Lease.T0 + 4 * Lease.MS)
+        assert Lease.Fake.freezes(f) == 1
+        l.press(3, Lease.T0 + 5 * Lease.MS)
+        assert Lease.Fake.is_frozen(f)
+    }
+    Shared.release(move f)
+}
+
+test "no freeze without a pointer position" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        l.set_keys(Lease.keys_id(1, 1), .KeysChanged, Lease.T0)
+        l.ask(Lease.keys_id(1, 1))
+        l.answer(.None, Lease.T0)
+        assert !l.is_asked()
+    }
+    assert Lease.Fake.freezes(f) == 0 && l.all_notes() == [Lease.Note.Refused(.CallFailed)]
+    Shared.release(move f)
+}
+
+test "every reason, note and count keeps its own number" {
+    for i in 0..Lease.REASONS.len() {
+        for j in 0..i { assert Lease.REASONS[i] != Lease.REASONS[j] && Lease.REASONS[i].text() != Lease.REASONS[j].text() }
+        assert Lease.Reason.at(Lease.REASONS[i].code()) == Lease.REASONS[i]
+    }
+    let l = Lease.new(Lease.SHORT)
+    for i in 0u64..3000 {
+        l.note(.Frozen, i)
+        l.note(.Released(if i % 3 == 0 { .MaxHold } else { .KeyUp }), i)
+    }
+    assert l.notes_lost() == 6000 - Lease.NOTE_SLOTS && l.count(.Frozen) == 3000
+    assert l.count(.Released(.KeyUp)) == 2000 && l.count(.Released(.MaxHold)) == 1000 && l.count(.Released(.Panic)) == 0
+    let all: Vec<Lease.Note> = [.Frozen, .Undone, .Barred, .TapBack, .TapOff, .Woke, .TouchBack, .TouchOff]
+    for reason in Lease.REASONS {
+        all.push(.Released(reason))
+        all.push(.ReleaseFailed(reason))
+        all.push(.Refused(reason))
+    }
+    let slots = [note.slot() for note in all]
+    slots.sort_u64()
+    for i in 1..slots.len() { assert slots[i] > slots[i - 1] }
+    assert slots[slots.len() - 1] < Lease.COUNT_SLOTS
+}
+
+/// The pump of `Lease.answer`, `renew` and `set_keys`, and the touch task of `Lease.ask` and `cancel`, one atomic step
+/// or one call at a time.
+@derive(Copy, Eq)
+priv enum Lease.AskAt { Idle, Beginning, Calling, Confirming, Rechecking, Holding, Warping, Settling, Settled }
+
+@derive(Copy, Eq)
+priv enum Lease.TouchAt { Looking, Revoking, Freeing }
+
+priv struct Lease.Asking {
+    l: Lease
+    now: u64 = Lease.T0
+    frozen: bool = false
+    pump: Lease.AskAt = .Idle
+    touch: Lease.TouchAt = .Looking
+    watch: Lease.WatchAt = .Looking
+    press: u64 = 0
+    mine: u64 = 0
+    /// The press of the last freeze, and how many it got.
+    freezes: u64 = 0
+    late_cancels: u64 = 0
+}
+
+/// A key goes up or down: a new press only for down.
+priv fn Lease.Asking.change_keys(mut s: Lease.Asking, down: u16) {
+    if down != 0 { s.press += 1 }
+    let keys = Lease.keys_id(s.press, down)
+    s.l.keys.store(keys, .SeqCst)
+    if keys != s.l.frozen_for.load(.SeqCst) && s.l.revoke(.KeyUp, false) { s.pump = .Settling }
+}
+
+priv fn Lease.Asking.step_pump(mut s: Lease.Asking, roll: u64) {
+    match s.pump {
+        .Idle => {
+            s.l.pump_beat.store(s.now, .SeqCst)
+            if roll % 5 == 0 { s.change_keys((roll % 3).to_u16()) } else if s.l.is_asked() {
+                s.mine = s.l.asked.load(.SeqCst)
+                if s.mine == s.l.keys.load(.SeqCst) {
+                    assert s.mine >> 16 != s.l.answered.load(.SeqCst)
+                    s.l.answered.store(s.mine >> 16, .SeqCst)
+                    s.l.frozen_for.store(s.mine, .SeqCst)
+                    s.pump = .Beginning
+                }
+            }
+        }
+        .Beginning => s.pump = if s.l.begin(s.now).is_ok() { .Calling } else { .Idle }
+        .Calling => {
+            s.frozen = true
+            s.freezes += 1
+            s.pump = .Confirming
+        }
+        .Confirming => s.pump = if s.l.confirm() { .Rechecking } else { .Settling }
+        .Rechecking => {
+            if s.l.asked.load(.SeqCst) != s.mine && s.l.revoke(.Closed, false) { s.late_cancels += 1 }
+            s.pump = if s.l.phase() == .Revoked { .Settling } else { .Holding }
+        }
+        .Holding => {
+            if roll % 4 == 0 { s.change_keys((roll % 3).to_u16()) }
+            s.l.pump_beat.store(s.now, .SeqCst)
+            if s.l.overdue(s.now) is .Some(why) { let _ = s.l.revoke(why, false) }
+            s.pump = if s.l.phase() != .Frozen { .Settling } else if roll % 4 == 1 { .Warping } else { .Holding }
+        }
+        .Warping => {
+            s.frozen = true
+            s.pump = .Holding
+        }
+        .Settling => {
+            s.frozen = false
+            s.pump = .Settled
+        }
+        .Settled => {
+            s.l.settled()
+            s.pump = .Idle
+        }
+    }
+}
+
+priv fn Lease.Asking.step_touch(mut s: Lease.Asking, roll: u64) {
+    match s.touch {
+        .Looking => {
+            s.l.beat_touch(s.now, roll % 2 == 0)
+            if roll % 3 == 0 { s.l.ask(s.l.keys.load(.SeqCst)) }
+            if roll % 7 == 0 {
+                s.l.asked.store(0, .SeqCst)
+                s.touch = .Revoking
+            }
+        }
+        .Revoking => s.touch = if s.l.revoke(.Closed, false) { .Freeing } else { .Looking }
+        .Freeing => {
+            s.frozen = false
+            s.touch = .Looking
+        }
+    }
+}
+
+priv fn Lease.Asking.step_watch(mut s: Lease.Asking) {
+    if s.watch == .Releasing {
+        s.frozen = false
+        s.watch = .Looking
+        return
+    }
+    s.l.watch_beat.store(s.now, .SeqCst)
+    let ended = if s.l.overdue(s.now) is .Some(why) { s.l.revoke(why, false) } else { false }
+    if ended || s.l.phase() == .Revoked { s.watch = .Releasing }
+}
+
+test "random requests, key changes and stalls always end in a release" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let freezes: u64 = 0
+    let late: u64 = 0
+    for _round in 0..300 {
+        let s = Lease.Asking { l: Lease.ready() }
+        for _step in 0..300 {
+            let roll = rng.below(1000)
+            let pick = rng.below(100)
+            if pick < 45 {
+                s.step_pump(roll)
+            } else if pick < 75 {
+                s.step_touch(roll)
+            } else if pick < 95 {
+                s.step_watch()
+            } else {
+                s.now += rng.below(300) * Lease.MS
+            }
+            if s.l.phase() == .Free { assert !s.frozen }
+        }
+        freezes += s.freezes
+        late += s.late_cancels
+        assert s.freezes <= s.press
+        // From here one of the three is enough, whichever it is, and wherever the others stopped.
+        match rng.below(3) {
+            0 => {
+                // The touch task lets go and never comes back. The keys stay down.
+                while s.touch != .Looking { s.step_touch(1) }
+                s.l.ask(0)
+                for _i in 0..12 { s.step_pump(2) }
+                assert s.l.phase() == .Free && !s.frozen
+            }
+            1 => {
+                // Every loop but the pump hangs, and the keys go up.
+                while s.pump != .Idle && s.pump != .Holding { s.step_pump(2) }
+                s.change_keys(0)
+                for _i in 0..4 { s.step_pump(2) }
+                assert s.l.phase() == .Free && !s.frozen
+            }
+            _ => {
+                // Only the watchdog goes on, after a call of the pump that was already under way.
+                if s.pump == .Calling || s.pump == .Warping { s.step_pump(2) }
+                s.now += Lease.STALE_NS
+                for _i in 0..3 { s.step_watch() }
+                assert !s.frozen
+            }
+        }
+    }
+    assert freezes > 0 && late > 0
+}
+
+test "why a freeze is over, for the key-down it belonged to" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    let one = Lease.keys_id(1, 1)
+    provide { Pointer.Fake(f.share()) } {
+        assert l.why_over(0) is .None && l.why_over(one) is .None
+        for reason in Lease.REASONS {
+            if reason == .Panic || reason == .Exit { continue }
+            let press = reason.code() * 2 + 1
+            l.press(press, Lease.T0)
+            assert Lease.Fake.is_frozen(f) && l.why_over(Lease.keys_id(press, 1)) is .None
+            l.end(reason, false, Lease.T0)
+            // Also when the keys have changed since, but not for the next key-down.
+            assert l.why_over(Lease.keys_id(press, 1)) == .Some(reason) && l.why_over(Lease.keys_id(press, 0)) == .Some(reason)
+            assert l.why_over(Lease.keys_id(press + 1, 1)) is .None
+        }
+        // Refused: no position, a lost trackpad, and after a panic.
+        l.set_keys(Lease.keys_id(50, 1), .KeyUp, Lease.T0)
+        l.ask(Lease.keys_id(50, 1))
+        l.answer(.None, Lease.T0)
+        assert l.why_over(Lease.keys_id(50, 1)) == .Some(.CallFailed)
+        l.set_device_lost(true)
+        l.press(51, Lease.T0)
+        assert l.why_over(Lease.keys_id(51, 1)) == .Some(.DeviceLost)
+        l.set_device_lost(false)
+        l.end(.Panic, true, Lease.T0)
+        l.press(52, Lease.T0)
+        assert l.why_over(Lease.keys_id(52, 1)) == .Some(.Panic) && !Lease.Fake.is_frozen(f)
+    }
+    Shared.release(move f)
+}
+
+test "after giving up nothing freezes before the next key-down, whoever asks" {
+    let f = Lease.fake()
+    let l = Lease.ready()
+    provide { Pointer.Fake(f.share()) } {
+        // Before the freeze was answered, and during one.
+        for press in [1u64, 2] {
+            l.set_keys(Lease.keys_id(press, 1), .KeyUp, Lease.T0)
+            if press == 2 { l.press(2, Lease.T0) }
+            l.give_up(Lease.T0)
+            assert !Lease.Fake.is_frozen(f) && l.why_over(Lease.keys_id(press, 1)) == .Some(.Closed)
+            l.press(press, Lease.T0)
+            assert !Lease.Fake.is_frozen(f)
+        }
+        l.press(3, Lease.T0)
+        assert Lease.Fake.is_frozen(f)
+        l.end(.Exit, true, Lease.T0)
+    }
+    assert Lease.Fake.freezes(f) == 2
+    Shared.release(move f)
+}

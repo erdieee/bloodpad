@@ -1,0 +1,556 @@
+/// The lease that lets the pointer stay frozen, and the rules for ending it. No device, no clock of its
+/// own, no output: callers pass the time, and `Pointer` makes the call.
+///
+/// One atomic word holds the phase, so no thread waits for another:
+///
+///     Free     --pump: begin-->    Arming    the hold call is about to be made, or is under way
+///     Arming   --pump: confirm-->  Frozen    the call returned and nobody had revoked the lease
+///     Arming, Frozen --anyone: revoke--> Revoked    the pointer must be free
+///     Revoked  --pump: settle-->   Free      only after a release call of the pump's own
+///
+/// Only the pump makes the hold call, and only while Arming. If the call lands late, after a revoke,
+/// `confirm` fails and the pump undoes it. If the pump stalls before it can, the phase stays Revoked, and
+/// the watchdog releases again on every tick until the pump settles.
+///
+/// Who may freeze: the touch task asks (`ask`), the pump answers (`answer`). It does so only while the hold keys are
+/// exactly as they were when the touch task decided, and once for each key-down. So a request that comes late is
+/// ignored, and a key that stays down after a release can't freeze again. A new lease also needs Free, a recent beat
+/// from the touch loop and the watchdog, a trackpad, and the barred bit clear. A lease ends when the hold keys change
+/// in any way, whatever the touch task does.
+///
+/// A watchdog release can also land late, in the next freeze. That only frees the pointer too early.
+///
+/// Longest freeze: 10 s without a finger on the trackpad and 60 s in any case (`Lease.Limits`, which users can only
+/// shorten), plus one watchdog tick and the release call. A hold call that lands after the revoke adds at most one
+/// more tick and call. This holds while the watchdog gets to run: a stopped or killed process is outside it.
+///
+/// A freeze is a warp that has to be renewed: the pump puts the pointer back every 100 ms, and checks right before
+/// each warp that the lease is still Frozen. WindowServer frees the pointer by itself some time after the last warp
+/// (0.25 s by default). That adds up to 0.25 s to the longest freeze. One warp can already be past its check when the
+/// lease is revoked, and holds the pointer for up to 0.25 s from when it lands. If the process is stopped or killed,
+/// the freeze ends 0.25 s after the last warp.
+namespace bloodpad.core
+
+/// A loop whose last beat is this old no longer renews the lease. Not a setting.
+pub const Lease.STALE_NS: u64 = 500_000_000
+/// The longest freeze without a finger on the trackpad, and the longest one of all.
+pub const Lease.MOST_IDLE_NS: u64 = 10_000_000_000
+pub const Lease.MOST_HOLD_NS: u64 = 60_000_000_000
+/// Shorter limits than this would make a freeze useless.
+pub const Lease.LEAST_LIMIT_NS: u64 = 1_000_000_000
+
+/// The two calls that matter. Each returns a CGError; 0 is success.
+pub shareable service Pointer {
+    /// Stops the pointer at this place on the screen, or keeps it there. Pump only.
+    fn hold(x: f64, y: f64) -> i32
+    /// Lets the pointer follow the trackpad again. Any thread.
+    fn free() -> i32
+}
+
+/// How long a freeze may last. There is no way to make one that is longer than the safe limits, or none at all.
+@derive(Copy, Eq, std.Show)
+pub struct Lease.Limits { priv idle_ns: u64, priv hold_ns: u64 }
+
+/// `idle_ns` counts from the last moment a finger was on the trackpad, `hold_ns` from the start. Both are cut to
+/// what is allowed.
+pub fn Lease.Limits.new(idle_ns: u64, hold_ns: u64) -> Lease.Limits {
+    Lease.Limits {
+        idle_ns: std.num.clamp(idle_ns, Lease.LEAST_LIMIT_NS, Lease.MOST_IDLE_NS),
+        hold_ns: std.num.clamp(hold_ns, Lease.LEAST_LIMIT_NS, Lease.MOST_HOLD_NS),
+    }
+}
+
+pub fn Lease.Limits.default() -> Lease.Limits { Lease.Limits.new(Lease.MOST_IDLE_NS, Lease.MOST_HOLD_NS) }
+
+@derive(Copy, Eq, std.Show)
+pub enum Lease.Reason {
+    KeyUp
+    Resync
+    PumpStall
+    TouchStall
+    WatchdogStall
+    MaxHold
+    Panic
+    DeviceLost
+    TapLost
+    CallFailed
+    Exit
+    /// The Mac slept. The clocks here stand still during sleep, so no beat goes stale and no limit ends it.
+    Slept
+    /// No finger on the trackpad for too long.
+    Idle
+    /// Another hold key went down.
+    KeysChanged
+    /// A key that is no hold key was pressed.
+    OtherKey
+    /// The touch task or the app let go.
+    Closed
+}
+
+pub const Lease.REASONS: [Lease.Reason; 16] = [
+    .KeyUp, .Resync, .PumpStall, .TouchStall, .WatchdogStall, .MaxHold, .Panic, .DeviceLost, .TapLost, .CallFailed, .Exit,
+    .Slept, .Idle, .KeysChanged, .OtherKey, .Closed,
+]
+
+pub fn Lease.Reason.text(r: Lease.Reason) -> str {
+    match r {
+        .KeyUp => "key up"
+        .Resync => "key up, seen before its event"
+        .PumpStall => "pump stall"
+        .TouchStall => "touch stall"
+        .WatchdogStall => "watchdog stall"
+        .MaxHold => "max hold"
+        .Panic => "panic"
+        .DeviceLost => "device lost"
+        .TapLost => "event tap lost"
+        .CallFailed => "the call failed"
+        .Exit => "exit"
+        .Slept => "the Mac slept"
+        .Idle => "no finger on the trackpad"
+        .KeysChanged => "another hold key"
+        .OtherKey => "another key"
+        .Closed => "closed"
+    }
+}
+
+pub fn Lease.Reason.code(reason: Lease.Reason) -> u64 {
+    for i in 0..Lease.REASONS.len() {
+        if Lease.REASONS[i] == reason { return i }
+    }
+    0
+}
+
+pub fn Lease.Reason.at(code: u64) -> Lease.Reason { Lease.REASONS[std.num.min(code, Lease.REASONS.len() - 1)] }
+
+@derive(Copy, Eq, std.Show)
+pub enum Lease.Phase { Free, Arming, Frozen, Revoked }
+
+/// The word: phase in bits 0 to 1, barred in bit 2, the last reason in bits 8 to 15, the turn above.
+priv const Lease.PHASE_MASK: u64 = 3
+priv const Lease.ARMING: u64 = 1
+priv const Lease.FROZEN: u64 = 2
+priv const Lease.REVOKED: u64 = 3
+priv const Lease.BARRED: u64 = 4
+priv const Lease.REASON_SHIFT: u64 = 8
+priv const Lease.REASON_MASK: u64 = 0xff00
+priv const Lease.TURN: u64 = 0x1_0000
+
+priv fn Lease.Phase.of(word: u64) -> Lease.Phase {
+    let phase = word & Lease.PHASE_MASK
+    if phase == Lease.ARMING { return .Arming }
+    if phase == Lease.FROZEN { return .Frozen }
+    if phase == Lease.REVOKED { return .Revoked }
+    .Free
+}
+
+priv fn Lease.Phase.is_held(p: Lease.Phase) -> bool { p == .Arming || p == .Frozen }
+
+priv fn Lease.with_phase(word: u64, phase: u64) -> u64 { word - (word & Lease.PHASE_MASK) + phase }
+
+/// Something that happened to the lease.
+@derive(Copy, Eq, std.Show)
+pub enum Lease.Note {
+    Frozen
+    Released(Lease.Reason)
+    ReleaseFailed(Lease.Reason)
+    /// The hold call returned after the lease was revoked, so it was undone.
+    Undone
+    Refused(Lease.Reason)
+    Barred
+    TapBack
+    TapOff
+    Woke
+    /// The trackpad was started again, or could not be.
+    TouchBack
+    TouchOff
+}
+
+pub const Lease.NOTE_SLOTS: u64 = 1024
+/// One counter for each kind of note and reason: `Lease.Note.slot` is below this.
+pub const Lease.COUNT_SLOTS: u64 = 384
+
+/// The kind of a note, and its reason if it has one. A reason is below 32.
+priv fn Lease.Note.code(note: Lease.Note) -> (u64, u64) {
+    match note {
+        .Frozen => (1, 0)
+        .Released(r) => (2, r.code())
+        .ReleaseFailed(r) => (3, r.code())
+        .Undone => (4, 0)
+        .Refused(r) => (5, r.code())
+        .Barred => (6, 0)
+        .TapBack => (7, 0)
+        .TapOff => (8, 0)
+        .Woke => (9, 0)
+        .TouchBack => (10, 0)
+        .TouchOff => (11, 0)
+    }
+}
+
+/// Where the note is counted.
+pub fn Lease.Note.slot(note: Lease.Note) -> u64 {
+    let (kind, detail) = note.code()
+    kind * 32 + detail
+}
+
+priv fn Lease.Note.pack(note: Lease.Note, now: u64) -> u64 {
+    let (kind, detail) = note.code()
+    ((now / 1000) << 16) | (detail << 8) | kind
+}
+
+/// A note and its time in microseconds, or `None` for a slot not written yet.
+priv fn Lease.Note.unpack(word: u64) -> Option<(Lease.Note, u64)> {
+    let reason = Lease.Reason.at((word >> 8) & 0xff)
+    let note: Lease.Note = match word & 0xff {
+        1 => .Frozen
+        2 => .Released(reason)
+        3 => .ReleaseFailed(reason)
+        4 => .Undone
+        5 => .Refused(reason)
+        6 => .Barred
+        7 => .TapBack
+        8 => .TapOff
+        9 => .Woke
+        10 => .TouchBack
+        11 => .TouchOff
+        _ => { return .None }
+    }
+    .Some((note, word >> 16))
+}
+
+pub struct Lease {
+    priv word: Atomic<u64>
+    /// When the current turn began. The pump writes it before the word says Arming.
+    priv since: Atomic<u64>
+    priv idle_ns: Atomic<u64>
+    priv hold_ns: Atomic<u64>
+    /// When a finger was last on the trackpad.
+    priv finger_at: Atomic<u64>
+    priv pump_beat: Atomic<u64>
+    priv touch_beat: Atomic<u64>
+    priv watch_beat: Atomic<u64>
+    priv device_lost: Atomic<bool>
+    /// Three `Lease.keys_id`: the hold keys now (pump), what the touch task wants a freeze for, or 0 (touch task or
+    /// app), and what the last freeze was for (pump).
+    priv keys: Atomic<u64>
+    priv asked: Atomic<u64>
+    priv frozen_for: Atomic<u64>
+    /// The key-down that had its answer. Pump only.
+    priv answered: Atomic<u64>
+    /// The key-down whose freeze is over or was refused, above the reason's code + 1 in bits 0 to 7. 0 before the first.
+    priv over: Atomic<u64>
+    /// Where the pointer is held, as the bits of two f64. The pump sets it before a lease begins.
+    priv anchor_x: Atomic<u64>
+    priv anchor_y: Atomic<u64>
+    priv renewals: Atomic<u64>
+    /// Pointer calls that failed, and the bits of the last CGError.
+    priv errors: Atomic<u64>
+    priv last_error: Atomic<u32>
+    /// Fixed storage, so noting something neither allocates nor waits.
+    priv notes: Vec<Atomic<u64>>
+    priv noted: Atomic<u64>
+    /// How often each note was made. Unlike `notes`, these never run out.
+    priv counts: Vec<Atomic<u64>>
+}
+
+pub fn Lease.new(limits: Lease.Limits) -> Lease {
+    Lease {
+        word: Atomic.new<u64>(0),
+        since: Atomic.new<u64>(0),
+        idle_ns: Atomic.new<u64>(limits.idle_ns),
+        hold_ns: Atomic.new<u64>(limits.hold_ns),
+        finger_at: Atomic.new<u64>(0),
+        pump_beat: Atomic.new<u64>(0),
+        touch_beat: Atomic.new<u64>(0),
+        watch_beat: Atomic.new<u64>(0),
+        device_lost: Atomic.new<bool>(false),
+        keys: Atomic.new<u64>(0),
+        asked: Atomic.new<u64>(0),
+        frozen_for: Atomic.new<u64>(0),
+        answered: Atomic.new<u64>(0),
+        over: Atomic.new<u64>(0),
+        anchor_x: Atomic.new<u64>(0),
+        anchor_y: Atomic.new<u64>(0),
+        renewals: Atomic.new<u64>(0),
+        errors: Atomic.new<u64>(0),
+        last_error: Atomic.new<u32>(0),
+        notes: Vec.zeroed_atomic_u64(Lease.NOTE_SLOTS),
+        noted: Atomic.new<u64>(0),
+        counts: Vec.zeroed_atomic_u64(Lease.COUNT_SLOTS),
+    }
+}
+
+/// Any thread. Counts at once, also for a freeze that is on.
+pub fn Lease.set_limits(l: Lease, limits: Lease.Limits) {
+    l.idle_ns.store(limits.idle_ns, .SeqCst)
+    l.hold_ns.store(limits.hold_ns, .SeqCst)
+}
+
+pub fn Lease.note(l: Lease, note: Lease.Note, now: u64) {
+    let at = l.noted.fetch_add(1, .Relaxed)
+    let slots: [Atomic<u64>] = l.notes.view_of()
+    if at < slots.len() { slots[at].store(note.pack(now), .Release) }
+    let counts: [Atomic<u64>] = l.counts.view_of()
+    let slot = note.slot()
+    if slot < counts.len() { let _ = counts[slot].fetch_add(1, .Relaxed) }
+}
+
+/// How often `note` was made, with that very reason if it has one.
+pub fn Lease.count(l: Lease, note: Lease.Note) -> u64 {
+    let counts: [Atomic<u64>] = l.counts.view_of()
+    let slot = note.slot()
+    if slot < counts.len() { counts[slot].load(.Relaxed) } else { 0 }
+}
+
+/// Note number `index` with its time in microseconds, or `None` if it is not there yet.
+pub fn Lease.note_at(l: Lease, index: u64) -> Option<(Lease.Note, u64)> {
+    let slots: [Atomic<u64>] = l.notes.view_of()
+    if index >= slots.len() { return .None }
+    Lease.Note.unpack(slots[index].load(.Acquire))
+}
+
+pub fn Lease.notes_lost(l: Lease) -> u64 { l.noted.load(.Relaxed).saturating_sub(Lease.NOTE_SLOTS) }
+
+pub fn Lease.renewals(l: Lease) -> u64 { l.renewals.load(.Relaxed) }
+
+/// How many pointer calls failed, and the last CGError.
+pub fn Lease.errors(l: Lease) -> (u64, i32) { (l.errors.load(.Relaxed), l.last_error.load(.Relaxed).to_i32()) }
+
+pub fn Lease.phase(l: Lease) -> Lease.Phase { Lease.Phase.of(l.word.load(.SeqCst)) }
+
+pub fn Lease.is_barred(l: Lease) -> bool { l.word.load(.SeqCst) & Lease.BARRED != 0 }
+
+/// Whether the pointer may be frozen by a lease that nobody has ended yet.
+pub fn Lease.is_held(l: Lease) -> bool { l.phase().is_held() }
+
+/// How long the pointer has been frozen, or 0.
+pub fn Lease.frozen_ns(l: Lease, now: u64) -> u64 {
+    if l.phase() == .Frozen { now.saturating_sub(l.since.load(.SeqCst)) } else { 0 }
+}
+
+/// Pump only, before a lease begins.
+pub fn Lease.set_anchor(l: Lease, x: f64, y: f64) {
+    l.anchor_x.store(x.to_bits(), .SeqCst)
+    l.anchor_y.store(y.to_bits(), .SeqCst)
+}
+
+pub fn Lease.anchor(l: Lease) -> (f64, f64) {
+    (std.f64.from_bits(l.anchor_x.load(.SeqCst)), std.f64.from_bits(l.anchor_y.load(.SeqCst)))
+}
+
+/// One number for the state of the hold keys: `press` counts key-downs, from 1, and `down` has a bit for each key that
+/// is held. No key held gives an id that never freezes.
+pub fn Lease.keys_id(press: u64, down: u16) -> u64 { (press << 16) | down.to_u64() }
+
+/// The hold keys now.
+pub fn Lease.keys(l: Lease) -> u64 { l.keys.load(.SeqCst) }
+
+/// Touch task only. `finger` is whether one is on the trackpad.
+pub fn Lease.beat_touch(l: Lease, now: u64, finger: bool) {
+    if finger { l.finger_at.store(now, .SeqCst) }
+    l.touch_beat.store(now, .SeqCst)
+}
+
+/// Touch task only. While the trackpad is lost a freeze ends, and none can begin.
+pub fn Lease.set_device_lost(l: Lease, lost: bool) { l.device_lost.store(lost, .SeqCst) }
+
+/// Touch task only: a freeze is wanted for the hold keys as in `keys`. The pump looks at it on every turn.
+pub fn Lease.ask(l: Lease, keys: u64) { l.asked.store(keys, .SeqCst) }
+
+/// Any thread: no freeze is wanted any more. Ends one at once. If the pump is just beginning one, it sees this
+/// right after its call.
+pub fn Lease.cancel(l: Lease, now: u64) needs { Pointer } {
+    l.asked.store(0, .SeqCst)
+    l.release(.Closed, false, now)
+}
+
+/// Any thread. The same, and there will be no freeze before the next key-down of a hold key.
+pub fn Lease.give_up(l: Lease, now: u64) needs { Pointer } {
+    l.set_over(l.keys(), .Closed)
+    l.cancel(now)
+}
+
+priv fn Lease.set_over(l: Lease, keys: u64, reason: Lease.Reason) {
+    l.over.store(((keys >> 16) << 8) | (reason.code() + 1), .SeqCst)
+}
+
+/// Why the freeze for the key-down in `keys` ended or was refused; `None` if neither has happened.
+pub fn Lease.why_over(l: Lease, keys: u64) -> Option<Lease.Reason> {
+    let over = l.over.load(.SeqCst)
+    if over == 0 || over >> 8 != keys >> 16 { return .None }
+    .Some(Lease.Reason.at((over & 0xff).saturating_sub(1)))
+}
+
+/// Whether a pointer call worked. Failures are counted.
+priv fn Lease.worked(l: Lease, error: i32) -> bool {
+    if error == 0 { return true }
+    l.last_error.store(error.to_u32(), .Relaxed)
+    let _ = l.errors.fetch_add(1, .Relaxed)
+    false
+}
+
+priv fn Lease.is_stale(beat: Atomic<u64>, now: u64) -> bool { now.saturating_sub(beat.load(.SeqCst)) >= Lease.STALE_NS }
+
+/// Pump only. Free to Arming, or the reason there can be no freeze now.
+pub fn Lease.begin(l: Lease, now: u64) -> Result<(), Lease.Reason> {
+    let word = l.word.load(.SeqCst)
+    if word & Lease.BARRED != 0 { return .Err(Lease.Reason.at((word & Lease.REASON_MASK) >> Lease.REASON_SHIFT)) }
+    if Lease.Phase.of(word) != .Free { return .Err(.CallFailed) }
+    if l.device_lost.load(.SeqCst) { return .Err(.DeviceLost) }
+    if Lease.is_stale(l.touch_beat, now) { return .Err(.TouchStall) }
+    if Lease.is_stale(l.watch_beat, now) { return .Err(.WatchdogStall) }
+    l.since.store(now, .SeqCst)
+    // Only barring can change a Free word under the pump, and then this fails.
+    let (_, won) = l.word.compare_exchange(word, Lease.with_phase(word, Lease.ARMING) + Lease.TURN, .SeqCst, .SeqCst)
+    if won { .Ok(()) } else { .Err(.Exit) }
+}
+
+/// Pump only. Arming to Frozen; false if the lease was revoked during the call.
+pub fn Lease.confirm(l: Lease) -> bool {
+    let word = l.word.load(.SeqCst)
+    if Lease.Phase.of(word) != .Arming { return false }
+    let (_, won) = l.word.compare_exchange(word, Lease.with_phase(word, Lease.FROZEN), .SeqCst, .SeqCst)
+    won
+}
+
+/// Any thread. Ends a held lease, and with `bar` also refuses every later one. True if this call ended it.
+pub fn Lease.revoke(l: Lease, reason: Lease.Reason, bar: bool) -> bool {
+    loop {
+        let word = l.word.load(.SeqCst)
+        let held = Lease.Phase.of(word).is_held()
+        if !held && (!bar || word & Lease.BARRED != 0) { return false }
+        let next = if held { Lease.with_phase(word, Lease.REVOKED) } else { word }
+        next = next - (next & Lease.REASON_MASK) + (reason.code() << Lease.REASON_SHIFT)
+        if bar { next = next | Lease.BARRED }
+        let (_, won) = l.word.compare_exchange(word, next, .SeqCst, .SeqCst)
+        if won { return held }
+    }
+}
+
+/// Pump only, after its own release call returned. Revoked to Free.
+pub fn Lease.settled(l: Lease) {
+    loop {
+        let word = l.word.load(.SeqCst)
+        if Lease.Phase.of(word) != .Revoked { return }
+        let (_, won) = l.word.compare_exchange(word, Lease.with_phase(word, 0), .SeqCst, .SeqCst)
+        if won { return }
+    }
+}
+
+/// Why a held lease must end now, or `None`.
+pub fn Lease.overdue(l: Lease, now: u64) -> Option<Lease.Reason> {
+    if !l.is_held() { return .None }
+    if l.device_lost.load(.SeqCst) { return .Some(.DeviceLost) }
+    if Lease.is_stale(l.pump_beat, now) { return .Some(.PumpStall) }
+    if Lease.is_stale(l.touch_beat, now) { return .Some(.TouchStall) }
+    let wanted = l.frozen_for.load(.SeqCst)
+    if l.keys.load(.SeqCst) != wanted { return .Some(.KeysChanged) }
+    if l.asked.load(.SeqCst) != wanted { return .Some(.Closed) }
+    let since = l.since.load(.SeqCst)
+    if now.saturating_sub(since) >= l.hold_ns.load(.SeqCst) { return .Some(.MaxHold) }
+    if now.saturating_sub(std.num.max(since, l.finger_at.load(.SeqCst))) >= l.idle_ns.load(.SeqCst) { return .Some(.Idle) }
+    .None
+}
+
+/// Any thread. Revokes first, so a hold call still under way is undone, then releases.
+pub fn Lease.release(l: Lease, reason: Lease.Reason, bar: bool, now: u64) needs { Pointer } {
+    let keys = l.frozen_for.load(.SeqCst)
+    if !l.revoke(reason, bar) { return }
+    l.set_over(keys, reason)
+    l.note(if l.worked(Pointer.free()) { .Released(reason) } else { .ReleaseFailed(reason) }, now)
+}
+
+/// Pump only. Confirms a revoked lease with a release call of its own. If that fails the lease stays
+/// Revoked, and both the pump and the watchdog try again.
+pub fn Lease.settle(l: Lease) needs { Pointer } {
+    if l.phase() == .Revoked && l.worked(Pointer.free()) { l.settled() }
+}
+
+/// Pump only. `answer` is the way in; this is the part that begins the lease and makes the call.
+pub fn Lease.freeze(l: Lease, now: u64) needs { Pointer } {
+    if l.begin(now) is .Err(reason) {
+        l.set_over(l.frozen_for.load(.SeqCst), reason)
+        l.note(.Refused(reason), now)
+        return
+    }
+    let (x, y) = l.anchor()
+    if !l.worked(Pointer.hold(x, y)) { l.release(.CallFailed, false, now) }
+    l.note(if l.confirm() { .Frozen } else { .Undone }, now)
+    l.settle()
+}
+
+/// Pump only. Holds the pointer again if the lease is still good.
+pub fn Lease.renew(l: Lease, now: u64) needs { Pointer } {
+    if l.overdue(now) is .Some(reason) { l.end(reason, false, now) }
+    // Nothing may come between this check and the call. The watchdog can still revoke in between: that is the
+    // one warp that can land late.
+    if l.phase() != .Frozen { return }
+    let (x, y) = l.anchor()
+    let held = Pointer.hold(x, y)
+    let _ = l.renewals.fetch_add(1, .Relaxed)
+    if !l.worked(held) { l.release(.CallFailed, false, now) }
+    l.settle()
+}
+
+/// Pump only. Ends the lease and confirms it.
+pub fn Lease.end(l: Lease, reason: Lease.Reason, bar: bool, now: u64) needs { Pointer } {
+    l.release(reason, bar, now)
+    l.settle()
+}
+
+/// Pump only, on every turn of its loop: renews the lease, and stands in for a dead watchdog.
+pub fn Lease.tend(l: Lease, now: u64) needs { Pointer } {
+    l.pump_beat.store(now, .SeqCst)
+    if Lease.is_stale(l.watch_beat, now) { l.release(.WatchdogStall, false, now) }
+    if l.overdue(now) is .Some(reason) { l.release(reason, false, now) }
+    l.settle()
+}
+
+/// Pump only. The hold keys are now as in `keys`. If that is a change, a freeze ends for `reason`.
+pub fn Lease.set_keys(l: Lease, keys: u64, reason: Lease.Reason, now: u64) needs { Pointer } {
+    l.keys.store(keys, .SeqCst)
+    if keys != l.frozen_for.load(.SeqCst) { l.end(reason, false, now) }
+}
+
+/// Pump only. Ends a freeze, and refuses another one until the next key-down of a hold key.
+pub fn Lease.spoil(l: Lease, reason: Lease.Reason, now: u64) needs { Pointer } {
+    l.answered.store(l.keys.load(.SeqCst) >> 16, .SeqCst)
+    l.end(reason, false, now)
+}
+
+/// Pump only. Whether there is a request that still fits the hold keys and had no answer yet.
+pub fn Lease.is_asked(l: Lease) -> bool {
+    let asked = l.asked.load(.SeqCst)
+    asked & 0xffff != 0 && asked == l.keys() && asked >> 16 != l.answered.load(.SeqCst) && l.why_over(asked) is .None
+}
+
+/// Pump only. Answers a request with a freeze at `at`, where the pointer is, or with a refusal. Each key-down gets one
+/// answer.
+pub fn Lease.answer(l: Lease, at: Option<(f64, f64)>, now: u64) needs { Pointer } {
+    if !l.is_asked() { return }
+    // A freeze that is still on or not settled would be a mistake here. It ends.
+    l.end(.Closed, false, now)
+    let asked = l.asked.load(.SeqCst)
+    // The touch task took it back just now.
+    if asked != l.keys.load(.SeqCst) { return }
+    l.answered.store(asked >> 16, .SeqCst)
+    let .Some((x, y)) = at else {
+        l.set_over(asked, .CallFailed)
+        l.note(.Refused(.CallFailed), now)
+        return
+    }
+    l.set_anchor(x, y)
+    l.frozen_for.store(asked, .SeqCst)
+    l.freeze(now)
+    if l.asked.load(.SeqCst) != asked { l.end(.Closed, false, now) }
+}
+
+/// Watchdog only, on every tick.
+pub fn Lease.watch(l: Lease, now: u64) needs { Pointer } {
+    l.watch_beat.store(now, .SeqCst)
+    if l.phase() == .Revoked {
+        // The pump has not confirmed yet, so its hold call may have landed after the last release.
+        let _ = l.worked(Pointer.free())
+    } else if l.overdue(now) is .Some(reason) {
+        l.release(reason, false, now)
+    }
+}

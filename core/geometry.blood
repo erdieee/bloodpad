@@ -1,0 +1,32 @@
+/// Positions and sizes on the trackpad.
+namespace bloodpad.core
+
+/// A position on the trackpad: 0,0 is the top left corner, next to the keyboard.
+@derive(Copy, Eq, std.Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// Fractions of the trackpad: 0,0 is the top left corner, next to the keyboard.
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// 0.2 + 0.6 is not exactly 0.8, so edges that touch may cross by this much.
+priv const EDGE_SLACK: f64 = 0.000001
+
+/// How far outside 0 to 1 a finger at the edge may be reported. Anything further is not a position.
+priv const OVERSHOOT: f64 = 0.1
+
+/// Whether `p` is in `r`, edges included.
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x - EDGE_SLACK && p.x <= r.x + r.w + EDGE_SLACK && p.y >= r.y - EDGE_SLACK && p.y <= r.y + r.h + EDGE_SLACK
+}
+
+/// `p` moved onto the trackpad, or `None` when it is not a number or too far away to be a finger.
+pub fn Point.on_pad(p: Point) -> Option<Point> {
+    let low = -OVERSHOOT
+    let high = 1.0 + OVERSHOOT
+    if !(p.x >= low && p.x <= high && p.y >= low && p.y <= high) { return .None }
+    .Some(Point { x: limited(p.x, 0.0, 1.0), y: limited(p.y, 0.0, 1.0) })
+}
+
+/// `x` kept between `low` and `high`; `low` when `x` is not a number.
+priv fn limited(x: f64, low: f64, high: f64) -> f64 { if x > high { high } else if x > low { x } else { low } }

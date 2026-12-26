@@ -1,0 +1,37 @@
+/// When a press is firm. `platform` picks the number that stands for pressure.
+namespace bloodpad.core
+
+/// A press becomes firm at `on` and stops being firm below `off`. The defaults were measured on one Mac, with one hand and the pressure that
+/// `bloodpad.session` uses. "How hard a firm press is > Set up" in the app adjusts them.
+@derive(Copy, Eq, std.Show)
+pub struct FirmLevel { pub on: f64 = 157.0, pub off: f64 = 128.0 }
+
+/// Whether a contact is firm now. A pressure that is not a number changes nothing.
+pub fn FirmLevel.is_firm(l: FirmLevel, was: bool, pressure: f64) -> bool {
+    if was { !(pressure < l.off) } else { pressure >= l.on }
+}
+
+/// Why sample presses gave no usable level.
+@derive(Copy, Eq, std.Show)
+pub enum CalibrationError { TooFew, TooAlike }
+
+/// Fewer sample presses than this of one kind say nothing.
+pub const LEAST_PRESSES: u64 = 3
+
+/// The level between light and firm sample presses. Each sample is the highest pressure of one press.
+pub fn FirmLevel.calibrate(light: Vec<f64>, firm: Vec<f64>) -> FirmLevel fails { CalibrationError } {
+    let low = middle(light)?
+    let high = middle(firm)?
+    let gap = high - low
+    // Presses whose middles are this close can't be told apart later.
+    if !(gap > low.abs() * 0.2 && gap > 0.0 && gap.is_finite()) { fail .TooAlike }
+    FirmLevel { on: low + gap * 0.6, off: low + gap * 0.35 }
+}
+
+/// The median, which one odd press can't move much.
+priv fn middle(samples: Vec<f64>) -> f64 fails { CalibrationError } {
+    let usable = [x for x in samples if x.is_finite()]
+    if usable.len() < LEAST_PRESSES { fail .TooFew }
+    usable.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    usable.get(usable.len() / 2) ?? 0.0
+}

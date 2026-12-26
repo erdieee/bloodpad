@@ -1,0 +1,212 @@
+/// A made-up hand that draws shapes and scribbles, always the same for the same seed. It doesn't use the shapes of
+/// `shape_builtin.blood`. Its faults are guesses, so what it scores says nothing certain about real fingers.
+namespace bloodpad.core
+
+/// Splitmix64.
+@derive(Copy)
+priv struct Pen { state: u64 }
+
+@overflow(wrap)
+priv fn pen_roll(mut p: Pen) -> u64 {
+    p.state += 0x9e37_79b9_7f4a_7c15
+    let z = p.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+priv fn pen_between(mut p: Pen, low: f64, high: f64) -> f64 {
+    low + (high - low) * (pen_roll(mut p) % 1_000_001).to_f64() / 1_000_000.0
+}
+
+priv fn pen_chance(mut p: Pen, percent: u64) -> bool { pen_roll(mut p) % 100 < percent }
+
+/// How badly the hand draws.
+@derive(Copy)
+priv struct Hand {
+    /// Degrees a drawing may lean to either side.
+    lean: f64
+    /// Slow bends, as a part of the size.
+    warp: f64
+    tremor_mm: f64
+    /// How much of a closed shape may be missing or drawn twice, as a part of its length.
+    closing: f64
+}
+
+priv const NEAT: Hand = Hand { lean: 8.0, warp: 0.02, tremor_mm: 0.15, closing: 0.04 }
+priv const SLOPPY: Hand = Hand { lean: 16.0, warp: 0.045, tremor_mm: 0.4, closing: 0.08 }
+
+/// The learned shapes of the tests. The last ones look like others on purpose.
+priv const DRAWN_SHAPES: [str; 8] = ["ess", "ell", "star", "spiral", "slash", "arrow", "eight", "pee"]
+
+/// The corners of a shape with random proportions, y downwards. Closed shapes end where they start.
+priv fn ideal(name: str, mut p: Pen) -> Vec<Point> {
+    let w = pen_between(mut p, 0.8, 1.25)
+    match name {
+        "circle" => [corner(w * turn_cos(i, 48), turn_sin(i, 48)) for i in 0..=48u64],
+        "triangle" => {
+            let top = pen_between(mut p, 0.35, 0.65)
+            [corner(top * w, 0.0), corner(w, 0.9), corner(0.0, 0.9), corner(top * w, 0.0)]
+        },
+        "square" => [corner(0.0, 0.0), corner(w, 0.0), corner(w, 1.0), corner(0.0, 1.0), corner(0.0, 0.0)],
+        // Any proportions that still are a check, and below the usual ones.
+        "check" => {
+            let short = pen_between(mut p, 0.15, 0.75)
+            let lean = pen_between(mut p, 0.25, 1.3)
+            [corner(-short * pen_between(mut p, 0.3, 1.4), -short), corner(0.0, 0.0), corner(lean, -1.0)]
+        },
+        "usual_check" => {
+            let short = pen_between(mut p, 0.25, 0.55)
+            [corner(-short * pen_between(mut p, 0.5, 1.1), -short), corner(0.0, 0.0), corner(pen_between(mut p, 0.4, 1.0), -1.0)]
+        },
+        "caret" => {
+            let open = pen_between(mut p, 0.3, 0.7)
+            let side = if pen_chance(mut p, 50) { 1.0 } else { -1.0 }
+            [corner(-open * side, 1.0), corner(0.0, 0.0), corner(open * side, pen_between(mut p, 0.85, 1.15))]
+        },
+        // The last two are for measuring only: with two strokes it is a caret or a V.
+        "zigzag" | "zigzag_2" | "zigzag_6" => {
+            let count = match name {
+                "zigzag_2" => 2,
+                "zigzag_6" => 6 + pen_roll(mut p) % 3,
+                _ => 3 + pen_roll(mut p) % 6,
+            }
+            let step = pen_between(mut p, 0.3, 0.8)
+            let up = pen_roll(mut p) % 2
+            [corner(i.to_f64() * step, if (i + up) % 2 == 0 { pen_between(mut p, 0.9, 1.1) } else { pen_between(mut p, -0.1, 0.1) }) for i in 0..=count]
+        },
+        "line_left" => [corner(1.0, 0.0), corner(0.0, 0.0)],
+        "line_right" => [corner(0.0, 0.0), corner(1.0, 0.0)],
+        "line_up" => [corner(0.0, 1.0), corner(0.0, 0.0)],
+        "line_down" => [corner(0.0, 0.0), corner(0.0, 1.0)],
+        "ess" => {
+            let top: Vec<Point> = [corner(w * 0.5 * turn_cos(i, 32), 0.5 * -turn_sin(i, 32)) for i in 2..=24u64]
+            for i in 0..=22u64 { top.push(corner(w * 0.5 * turn_sin(i, 32), 1.0 - 0.5 * turn_cos(i, 32))) }
+            top
+        },
+        "ell" => [corner(0.0, 0.0), corner(0.0, 1.0), corner(0.65 * w, 1.0)],
+        "star" => [corner(turn_sin(i * 2 % 5, 5), -turn_cos(i * 2 % 5, 5)) for i in 0..=5u64],
+        "spiral" => [corner(i.to_f64() * turn_cos(i, 24), i.to_f64() * turn_sin(i, 24)) for i in 2..=60u64],
+        "slash" => [corner(0.0, 1.0), corner(w, 0.0)],
+        "arrow" => [corner(0.0, 0.0), corner(0.6 * w, 0.5), corner(0.0, 1.0)],
+        "eight" => [corner(0.45 * w * turn_sin(i * 2, 48), 1.0 - turn_cos(i, 48)) for i in 0..=48u64],
+        "pee" => {
+            let out: Vec<Point> = [corner(0.0, 1.0), corner(0.0, 0.0)]
+            for i in 0..=12u64 { out.push(corner(0.55 * w * turn_sin(i, 24), 0.25 - 0.25 * turn_cos(i, 24))) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn turn_sin(i: u64, count: u64) -> f64 { std.f64.sin(i.to_f64() * 2.0 * std.f64.PI / count.to_f64()) }
+
+priv fn turn_cos(i: u64, count: u64) -> f64 { std.f64.cos(i.to_f64() * 2.0 * std.f64.PI / count.to_f64()) }
+
+/// A closed shape from another starting point and maybe the other way round, with a gap or an overlap at the end.
+priv fn started_anywhere(corners: [Point], h: Hand, mut p: Pen) -> Vec<Point> {
+    let ring = resampled(corners, 241)
+    let first = pen_roll(mut p) % 240
+    let count = (240.0 * (1.0 + pen_between(mut p, -h.closing, h.closing))).to_u64()
+    let out = [ring[(first + i) % 240] for i in 0..=count]
+    if pen_chance(mut p, 50) { out.reverse() }
+    out
+}
+
+/// Draws along `corners` as a finger would: `size_mm` big, faster on straight parts, trembling, rounding corners.
+priv fn drawn(corners: [Point], size_mm: f64, degrees: f64, h: Hand, mut p: Pen) -> Vec<Point> {
+    let fine = resampled(corners, 400)
+    let scale = size_mm / diagonal_of(fine)
+    let (sin, cos) = std.f64.sin_cos(degrees * std.f64.PI / 180.0)
+    let bend_x = (pen_between(mut p, 0.0, h.warp) * size_mm, pen_between(mut p, 0.5, 2.0), pen_between(mut p, 0.0, 6.3))
+    let bend_y = (pen_between(mut p, 0.0, h.warp) * size_mm, pen_between(mut p, 0.5, 2.0), pen_between(mut p, 0.0, 6.3))
+    let shake = pen_between(mut p, 0.0, h.tremor_mm)
+    let origin = corner(pen_between(mut p, 20.0, 60.0), pen_between(mut p, 20.0, 40.0))
+    let out: Vec<Point> = []
+    let place: f64 = 0.0
+    let frames: f64 = 0.0
+    let pen_at: Option<Point> = .None
+    let total: f64 = 0.0
+    for i in 1..fine.len() { total += length_between(fine[i - 1], fine[i]) * scale }
+    // Big drawings are made faster, so that every one takes from a quarter of a second to one and a half.
+    let pace = total / pen_between(mut p, 30.0, 150.0)
+    while place <= 399.0 {
+        let i = place.to_u64()
+        let part = place / 399.0
+        let c = fine[i]
+        let x = (c.x * cos - c.y * sin) * scale + bend_x.0 * std.f64.sin(bend_x.1 * part * 6.283 + bend_x.2)
+        let y = (c.x * sin + c.y * cos) * scale + bend_y.0 * std.f64.sin(bend_y.1 * part * 6.283 + bend_y.2)
+        // The finger lags a little behind, which rounds the corners.
+        let was = pen_at ?? corner(x, y)
+        let now = corner(was.x + (x - was.x) * 0.7, was.y + (y - was.y) * 0.7)
+        pen_at = .Some(now)
+        let seen = Point {
+            x: origin.x + now.x + shake * std.f64.sin(frames * 0.5) + pen_between(mut p, -0.08, 0.08),
+            y: origin.y + now.y + shake * std.f64.cos(frames * 0.57) + pen_between(mut p, -0.08, 0.08),
+        }
+        // The engine leaves out points nearer than this.
+        if out.is_empty() || length_between(out[out.len() - 1], seen) >= 0.4 { out.push(seen) }
+        // Slower at corners: compare the directions just before and just after.
+        let back = fine[i.saturating_sub(10)]
+        let ahead = fine[std.num.min(i + 10, 399)]
+        let straight = length_between(back, ahead) / std.f64.max(length_between(back, c) + length_between(c, ahead), 0.000001)
+        place += std.f64.max(pace * straight * straight * pen_between(mut p, 0.8, 1.2) * 399.0 / std.f64.max(total, 1.0), 0.05)
+        frames += 1.0
+    }
+    if pen_chance(mut p, 20) && !out.is_empty() {
+        // A small slip while the finger lifts.
+        let last = out[out.len() - 1]
+        out.push(corner(last.x + pen_between(mut p, -1.0, 1.0), last.y + pen_between(mut p, -1.0, 1.0)))
+    }
+    out
+}
+
+/// One drawing of a shape in mm with random size, lean, speed and proportions, and where it makes sense start and direction.
+priv fn sketch(name: str, h: Hand, mut p: Pen) -> Vec<Point> {
+    let corners = ideal(name, mut p)
+    if name == "circle" || name == "triangle" || name == "square" { corners = started_anywhere(corners, h, mut p) }
+    let size = pen_between(mut p, 14.0, 60.0)
+    let lean = pen_between(mut p, -h.lean, h.lean)
+    drawn(corners, size, lean, h, mut p)
+}
+
+/// The kinds of strokes that are no shape.
+priv const SCRIBBLES: [str; 7] = ["wander", "corners", "to_and_fro", "retrace", "slide", "arc", "blob"]
+
+priv fn scribble(kind: str, mut p: Pen) -> Vec<Point> {
+    let corners: Vec<Point> = match kind {
+        // A line that keeps changing its mind.
+        "wander" => {
+            let out: Vec<Point> = [corner(0.0, 0.0)]
+            let heading = pen_between(mut p, 0.0, 6.28)
+            let bend: f64 = 0.0
+            for i in 0..120u64 {
+                bend = bend * 0.9 + pen_between(mut p, -0.12, 0.12)
+                heading += bend
+                let last = out[i]
+                out.push(corner(last.x + std.f64.cos(heading), last.y + std.f64.sin(heading)))
+            }
+            out
+        },
+        "corners" => [corner(pen_between(mut p, 0.0, 1.0), pen_between(mut p, 0.0, 1.0)) for _ in 0..5 + pen_roll(mut p) % 5],
+        "to_and_fro" => {
+            let out: Vec<Point> = [corner(0.0, 0.0)]
+            for i in 0..2 + pen_roll(mut p) % 4 { out.push(corner(pen_between(mut p, -0.04, 0.04), if i % 2 == 0 { pen_between(mut p, 0.7, 1.0) } else { pen_between(mut p, 0.0, 0.3) })) }
+            out
+        },
+        // A little the wrong way first, then the slide that was meant, on nearly the same line.
+        "retrace" => {
+            let up = if pen_chance(mut p, 50) { 1.0 } else { -1.0 }
+            [corner(pen_between(mut p, -0.05, 0.05), -up * pen_between(mut p, 0.1, 0.6)), corner(0.0, 0.0), corner(pen_between(mut p, -0.05, 0.05), -up)]
+        },
+        "slide" => [corner(0.0, 0.0), corner(pen_between(mut p, -0.1, 0.1), if pen_chance(mut p, 50) { 1.0 } else { -1.0 })],
+        // A part of a circle, up to 230 degrees.
+        "arc" => [corner(turn_cos(i, 48), turn_sin(i, 48)) for i in 0..=8 + pen_roll(mut p) % 23],
+        // Filling a small area round and round.
+        "blob" => [corner(turn_cos(i * 7, 48) * pen_between(mut p, 0.5, 1.0), turn_sin(i * 5, 48)) for i in 0..=48u64],
+        _ => [],
+    }
+    let size = pen_between(mut p, 14.0, 60.0)
+    let degrees = if kind == "slide" || kind == "to_and_fro" || kind == "retrace" { pen_between(mut p, -8.0, 8.0) } else { pen_between(mut p, 0.0, 360.0) }
+    drawn(corners, size, degrees, SLOPPY, mut p)
+}

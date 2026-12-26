@@ -1,0 +1,52 @@
+/// The numbers that decide what a finger means.
+namespace bloodpad.core
+
+/// How strong a haptic tick should be. `platform` knows which tick of the trackpad that is.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HapticStrength { Off, Light, Medium, Strong }
+
+/// Most defaults were chosen, not measured, and none was tried with many hands. The engine stays safe with any values.
+@derive(Eq, std.Show)
+pub struct Settings {
+    /// Size of the trackpad; `platform` knows the real one.
+    pub pad_width_mm: f64 = 124.8,
+    pub pad_height_mm: f64 = 76.8,
+    /// Fingers that land this soon after the first one count together.
+    pub landing_ns: u64 = 60_000_000,
+    /// A finger that went further than this really moved.
+    pub move_mm: f64 = 1.5,
+    /// Where a button shares its place with a slider or a drawing area, going further than `move_mm` could still be a sloppy tap. There the
+    /// finger only slides or draws once it went this far, or was down for this long.
+    pub share_mm: f64 = 3.0,
+    pub share_ns: u64 = 200_000_000,
+    /// A finger that went further than this didn't tap.
+    pub tap_mm: f64 = 4.0,
+    /// A finger that stayed this long rested, and didn't tap.
+    pub tap_ns: u64 = 1_500_000_000,
+    /// For a button with `double`: how soon after a tap the second one has to land, and how soon after that it has to lift.
+    pub double_ns: u64 = 300_000_000,
+    /// A finger that lands sooner than this after the first tap isn't the second one: the contact only dropped out for a frame or two, or it is
+    /// another finger. Real fast double taps leave more time.
+    pub double_gap_ns: u64 = 20_000_000,
+    /// For a button with `long`: how long a finger has to rest.
+    pub long_ns: u64 = 500_000_000,
+    /// Further than this between two frames is another finger with the same id.
+    pub jump_mm: f64 = 40.0,
+    /// Touches are lost when no frame came for this long.
+    pub lost_ns: u64 = 250_000_000,
+    /// `size` and `width` of a contact that is a palm. Measured on one Mac, with one hand.
+    pub palm_size: f64 = 5.2,
+    pub palm_width: f64 = 21.0,
+    pub firm: FirmLevel = FirmLevel {},
+    /// Below this speed fine mode slows a slider down, at most to `fine_least` of its normal amount.
+    pub fine_mm_per_s: f64 = 40.0,
+    pub fine_least: f64 = 0.25,
+    /// How much a new frame counts in the finger's speed, from 0 to 1.
+    pub speed_weight: f64 = 0.3,
+    /// Shortest time between two haptic ticks.
+    pub tick_gap_ns: u64 = 25_000_000,
+    /// Shortest distance between two points of a stroke, and the most points one stroke may have.
+    pub point_mm: f64 = 0.4,
+    pub stroke_points: u64 = 1024,
+}

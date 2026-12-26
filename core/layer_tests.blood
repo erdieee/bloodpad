@@ -1,0 +1,279 @@
+/// When layers open and close, for which app, and when a new layout counts.
+namespace bloodpad.core
+
+priv fn whole_pad() -> Rect { rect(0.0, 0.0, 1.0, 1.0) }
+
+priv fn two_layers() -> Layout {
+    layout([
+        layer("one", [.Fn], [button("a", whole_pad(), .Any)]),
+        layer("two", [.Fn, .LeftOption], [button("b", whole_pad(), .Any)]),
+    ])
+}
+
+test "a layer opens with exactly its key and closes when it is up" {
+    let r = rig(two_layers())
+    hold(mut r, [.LeftCmd])
+    hold(mut r, [])
+    assert said(mut r) == ""
+    hold(mut r, [.Fn])
+    assert said(mut r) == "open one" && r.box.live.layer == .Some(0)
+    hold(mut r, [.Fn])
+    assert said(mut r) == ""
+    hold(mut r, [])
+    assert said(mut r) == "close one key_up" && r.box.live.layer is .None
+}
+
+test "fn and fn+left_option are separate layers" {
+    let r = rig(two_layers())
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == "open two"
+    hold(mut r, [])
+    assert said(mut r) == "close two key_up"
+    hold(mut r, [.Fn])
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == "open one; close one other_modifier; open two"
+    // Letting go one by one doesn't open "one" on the way, nor "two" again.
+    hold(mut r, [.Fn])
+    assert said(mut r) == "close two key_up"
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == ""
+    hold(mut r, [])
+    hold(mut r, [.LeftOption])
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == "open two"
+}
+
+test "another modifier closes the layer until all keys are up" {
+    let r = rig(two_layers())
+    hold(mut r, [.Fn])
+    hold(mut r, [.Fn, .LeftShift])
+    assert said(mut r) == "open one; close one other_modifier"
+    hold(mut r, [.Fn])
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == ""
+    hold(mut r, [])
+    hold(mut r, [.Fn])
+    assert said(mut r) == "open one"
+}
+
+test "a layer doesn't open when a modifier too many goes away" {
+    let r = rig(two_layers())
+    hold(mut r, [.LeftShift])
+    hold(mut r, [.LeftShift, .Fn])
+    hold(mut r, [.Fn])
+    assert said(mut r) == ""
+}
+
+test "another key closes the layer until all keys are up" {
+    let r = rig(two_layers())
+    send(mut r, .OtherKey)
+    hold(mut r, [.Fn])
+    assert said(mut r) == "open one"
+    send(mut r, .OtherKey)
+    assert said(mut r) == "close one other_key"
+    send(mut r, .OtherKey)
+    hold(mut r, [.Fn, .LeftOption])
+    hold(mut r, [.Fn])
+    assert said(mut r) == ""
+    hold(mut r, [])
+    hold(mut r, [.Fn])
+    assert said(mut r) == "open one"
+}
+
+test "a revoked hold closes the layer until all keys are up" {
+    let r = rig(two_layers())
+    send(mut r, .HoldRevoked)
+    hold(mut r, [.Fn])
+    assert said(mut r) == "open one"
+    send(mut r, .HoldRevoked)
+    assert said(mut r) == "close one revoked"
+    send(mut r, .HoldRevoked)
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == ""
+    hold(mut r, [])
+    hold(mut r, [.Fn])
+    assert said(mut r) == "open one"
+}
+
+test "inputs a little out of order don't speed up the clock" {
+    let r = open_rig([])
+    let before = r.e.clock
+    let real = r.now
+    for _ in 0..100u64 {
+        frame(mut r, [finger(1, 0.5, 0.5)])
+        r.now += 14 * TEST_MS
+        send(mut r, .Tick)
+        r.now -= 14 * TEST_MS
+    }
+    assert r.e.clock - before == r.now + 14 * TEST_MS - real
+    // A clock that starts again goes on from there.
+    r.now = 3 * TEST_MS
+    send(mut r, .Tick)
+    let restarted = r.e.clock
+    frame(mut r, [])
+    assert r.e.clock - restarted == 8 * TEST_MS
+}
+
+test "another key before the second hold key spoils the combination" {
+    let r = rig(layout([layer("two", [.Fn, .LeftOption], [])]))
+    hold(mut r, [.Fn])
+    send(mut r, .OtherKey)
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == ""
+}
+
+test "closing a layer ends its gesture for good" {
+    let r = open_rig([canvas("draw", whole_pad())])
+    slide_to(mut r, 1, point(0.2, 0.2), point(0.8, 0.8), 20)
+    let log = said(mut r)
+    assert log.starts_with("stroke draw 0.2 0.2; point ") && !log.contains("stroke_end")
+    send(mut r, .OtherKey)
+    assert said(mut r) == "stroke_end draw cancelled; close pad other_key"
+    // The same touch does nothing any more, also in the layer after this one.
+    slide_to(mut r, 1, point(0.8, 0.8), point(0.2, 0.2), 20)
+    hold(mut r, [])
+    hold(mut r, [.RightCmd])
+    assert said(mut r) == "open pad"
+    slide_to(mut r, 1, point(0.2, 0.2), point(0.8, 0.8), 20)
+    frame(mut r, [])
+    assert said(mut r) == ""
+    slide_to(mut r, 1, point(0.2, 0.2), point(0.8, 0.8), 20)
+    frame(mut r, [])
+    assert said(mut r).ends_with("stroke_end draw lifted")
+}
+
+test "an ignored touch doesn't disturb a new one" {
+    let r = open_rig([canvas("draw", whole_pad())])
+    slide_to(mut r, 1, point(0.1, 0.1), point(0.1, 0.4), 20)
+    send(mut r, .OtherKey)
+    hold(mut r, [])
+    hold(mut r, [.RightCmd])
+    let _ = said(mut r)
+    rest(mut r, [finger(1, 0.1, 0.4), finger(2, 0.5, 0.5)], 80)
+    frame(mut r, [finger(1, 0.1, 0.5), finger(2, 0.7, 0.5)])
+    assert said(mut r) == "stroke draw 0.5 0.5; point 0.7 0.5"
+}
+
+test "a stroke keeps its zone when its layer makes way for another" {
+    let r = rig(layout([layer("one", [.Fn], [canvas("draw", whole_pad())]), layer("two", [.Fn, .LeftOption], [button("b", whole_pad(), .Any)])]))
+    hold(mut r, [.Fn])
+    slide_to(mut r, 1, point(0.2, 0.2), point(0.8, 0.8), 20)
+    let _ = said(mut r)
+    hold(mut r, [.Fn, .LeftOption])
+    assert said(mut r) == "stroke_end draw cancelled; close one other_modifier; open two"
+    frame(mut r, [])
+    assert said(mut r) == ""
+}
+
+test "a touch that began before the layer opened belongs to no zone" {
+    let r = rig(pad_layout([button("a", whole_pad(), .Any)]))
+    frame(mut r, [finger(1, 0.5, 0.5)])
+    hold(mut r, [.RightCmd])
+    rest(mut r, [finger(1, 0.5, 0.5)], 80)
+    frame(mut r, [])
+    assert said(mut r) == "open pad"
+    // It doesn't count as a finger either.
+    hold(mut r, [])
+    frame(mut r, [finger(1, 0.1, 0.9)])
+    hold(mut r, [.RightCmd])
+    rest(mut r, [finger(1, 0.1, 0.9), finger(2, 0.5, 0.5)], 80)
+    frame(mut r, [finger(1, 0.1, 0.9)])
+    assert said(mut r) == "close pad key_up; open pad; press a $NEXT"
+}
+
+test "where an app removes the button, a tap does nothing and the slider under it still works" {
+    let l = pad_layout(sample_zones())
+    l.apps.push(App { name: "a", bundle_id: "a.b", layers: [LayerChange { name: "pad", remove: ["next"], zones: [], shapes: [] }] })
+    let r = rig(move l)
+    for (front, want) in [("", "press next $NEXT"), ("a.b", "")] {
+        send(mut r, .FrontApp(front.clone()))
+        hold(mut r, [.RightCmd])
+        assert said(mut r) == "open pad"
+        tap(mut r, 0.95, 0.05)
+        assert said(mut r) == want
+        slide_to(mut r, 1, point(0.95, 0.05), point(0.95, 0.5), 20)
+        frame(mut r, [])
+        assert count_of(said(mut r), "slide volume volume -") > 0
+        hold(mut r, [])
+        assert said(mut r) == "close pad key_up"
+    }
+}
+
+test "a late frame from before the layer opened starts nothing" {
+    let r = open_rig([button("a", whole_pad(), .Any)])
+    r.now -= 20 * TEST_MS
+    frame(mut r, [finger(1, 0.5, 0.5)])
+    r.now += 20 * TEST_MS
+    rest(mut r, [finger(1, 0.5, 0.5)], 80)
+    frame(mut r, [])
+    assert said(mut r) == ""
+}
+
+priv fn app_layout() -> Layout {
+    let l = pad_layout([button("a", rect(0.0, 0.0, 0.5, 1.0), .Any), button("b", rect(0.5, 0.0, 0.5, 1.0), .Any)])
+    let changes: LayerChange = LayerChange {
+        name: "pad",
+        remove: ["b"],
+        zones: [ZoneChange { name: "a", action: .Some(.Keys("cmd+t")) }, ZoneChange { name: "c", kind: .Some(.Draw), rect: .Some(rect(0.6, 0.0, 0.4, 1.0)) }],
+        shapes: [],
+    }
+    l.apps.push(App { name: "safari", bundle_id: "com.apple.Safari", layers: [changes] })
+    l
+}
+
+priv fn tap(mut r: Rig, x: f64, y: f64) {
+    frame(mut r, [finger(9, x, y)])
+    frame(mut r, [finger(9, x, y)])
+    frame(mut r, [])
+}
+
+test "an app changes only its own zones" {
+    let r = rig(app_layout())
+    hold(mut r, [.RightCmd])
+    tap(mut r, 0.2, 0.5)
+    tap(mut r, 0.7, 0.5)
+    hold(mut r, [])
+    assert said(mut r) == "open pad; press a $NEXT; press b $NEXT; close pad key_up"
+    send(mut r, .FrontApp("com.apple.Safari"))
+    hold(mut r, [.RightCmd])
+    tap(mut r, 0.2, 0.5)
+    tap(mut r, 0.7, 0.5)
+    hold(mut r, [])
+    assert said(mut r) == "open pad; press a {\"do\":\"keys\",\"keys\":\"cmd+t\"}; close pad key_up"
+}
+
+test "an open layer stays as it is when the app changes" {
+    let r = rig(app_layout())
+    hold(mut r, [.RightCmd])
+    send(mut r, .FrontApp("com.apple.Safari"))
+    tap(mut r, 0.7, 0.5)
+    assert said(mut r) == "open pad; press b $NEXT"
+    hold(mut r, [])
+    hold(mut r, [.RightCmd])
+    tap(mut r, 0.7, 0.5)
+    assert said(mut r) == "close pad key_up; open pad"
+}
+
+test "a new layout waits until no key is held" {
+    let r = open_rig([button("a", whole_pad(), .Any)])
+    r.e.replace_layout(layout([layer("new", [.RightCmd], [button("n", whole_pad(), .Any)])]))
+    tap(mut r, 0.5, 0.5)
+    assert said(mut r) == "press a $NEXT"
+    // Closed, but the key is still down.
+    send(mut r, .OtherKey)
+    send(mut r, .Tick)
+    assert said(mut r) == "close pad other_key"
+    assert (if r.e.layer(0) is .Some(l) { l.name == "pad" } else { false })
+    hold(mut r, [])
+    hold(mut r, [.RightCmd])
+    tap(mut r, 0.5, 0.5)
+    assert said(mut r) == "open new; press n $NEXT"
+}
+
+test "a layout without layers is fine" {
+    let r = rig(layout([]))
+    hold(mut r, [.Fn])
+    slide_to(mut r, 1, point(0.0, 0.0), point(1.0, 1.0), 10)
+    hold(mut r, [])
+    assert said(mut r) == ""
+}
