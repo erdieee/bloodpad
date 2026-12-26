@@ -1,0 +1,102 @@
+# Decisions
+
+Why Bloodpad works the way it does, and what is known about the parts of macOS that Apple doesn't document.
+[How Bloodpad is built](docs/architecture.md) explains the parts.
+
+The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
+
+- [Decisions](#decisions)
+- [How macOS behaves](#how-macos-behaves)
+- [Known limits](#known-limits)
+- [Blood 0.0.22](#blood-0022)
+
+## Decisions
+
+| Decision | Why |
+|---|---|
+| Written in [Blood](https://github.com/anomalyco/blood) | To see whether this young language can carry a real Mac app. `core` makes no macOS calls, so a move to another language stays possible |
+| Blood pinned to v0.0.22 | Version 0.0.x changes quickly. An update is a step of its own, with all tests run again. The archive's checksum is in `scripts/setup-dev.sh`; Blood's releases are not signed |
+| macOS 15 or later, Apple silicon | The oldest macOS that Blood supports, and the only kind of Mac this was built for |
+| The pointer is held by warping it back (`CGWarpMouseCursorPosition`) about every 0.1 s | It works from a background app, and it wears off by itself when Bloodpad dies. `CGAssociateMouseAndMouseCursorPosition` reports success from the background but does nothing |
+| The hold key is left Option by default | It can be changed. Option also types characters and moves by words, so any other key closes the layer until Option is up |
+| A freeze is a lease, checked by a separate watchdog | Whatever hangs, somebody else lets go |
+| A freeze ends after 10 s without a finger, and after 60 s in any case | Users can shorten both limits, never lengthen them |
+| Any doubt about a key means "not held" | A wrong "held" would keep the pointer frozen |
+| Where a button lies over a slider or a drawing area, a finger only slides or draws after 3 mm, or after 1.5 mm if it was down for 0.2 s. Less is a tap | Asked to tap left, middle and right in the top row, a finger landed in the outer corners, which belonged to the sliders then. So the buttons reach into the corners now |
+| Settings are plain TOML files, and the settings window edits the same files | Nobody needs a compiler to change something. `config.blood` is an extra for people who write code |
+| Shell and AppleScript are off, and only `settings.toml` can turn them on | A layout may come from a stranger |
+| Volume and brightness sliders press the Mac's own keys | So macOS shows its own bar. Without Accessibility access they set the level directly, and Bloodpad shows its own card. |
+| Blocking clicks and scrolling is off by default, and called experimental | An error there would be felt in every app, and one case is still open (see [Known limits](#known-limits)) |
+| The Dock icon is only there while a window is open | Bloodpad works in the background, but an open window has to be easy to find again. A switch keeps the icon there |
+| No Developer ID and no notarization | There is no paid developer account. The README says what that means |
+
+## How macOS behaves
+
+### The pointer
+
+- After each `CGWarpMouseCursorPosition`, macOS ignores the trackpad for about 0.25 s. So a freeze has to be renewed, and letting go means not warping any
+  more. It takes no call that could fail.
+- That also holds when the process can't do anything: after Ctrl-C, SIGTERM, `kill -9`, a crash or SIGSTOP the pointer moved again within 0.32 s.
+- If only the touch task hangs, the watchdog lets go after 500 ms, and the pointer moves after about 0.7 s.
+
+### Keys
+
+- `CGEventSourceKeyState` is wrong for the Cmd keys: never true for right Cmd, true for left Cmd when either is down. `CGEventSourceFlagsState` is right, so
+  that is what Bloodpad reads. For Esc the first one is right.
+- Every hold key is recognised on both sides. A MacBook has no right Ctrl; its numbers come from Apple's headers.
+- Key events carry the uptime in nanoseconds.
+- Bloodpad only asks for key presses of the real keyboard. The keys it presses itself are not among them, so a slider that presses keys doesn't close the layer.
+- Turning an event tap off and on again makes macOS send one "disabled by user input" notice. It doesn't mean that events were lost.
+
+### The trackpad
+
+- A finger is a record of 96 bytes, and a frame comes about every 8 ms, also while a finger rests.
+- x grows to the right. y grows towards the keyboard; Bloodpad turns it around, so that 0 is at the top.
+- The number at offset 16 stays the same while a finger is down, so it tells the fingers apart. The one at offset 24 can change.
+- The number at offset 52 tells light presses (70 to 108) from firm ones (166 to 311) best, and Bloodpad uses it as the pressure. In which unit it is, is not
+  known. A press is firm from 157 and stops being firm below 128.
+- A contact is a palm from size 5.2 and 21 mm width.
+- After sleep the trackpad has to be started again.
+
+### Haptic ticks, volume and brightness
+
+- Ticks 3, 4 and 6 feel light, medium and strong. 15 can't be felt.
+- One press of the volume key is 1/16. With Shift and Option it is 1/64, for brightness too. Option alone with these keys opens System Settings, so the
+  sliders only use the small steps.
+- The flags `0xa00` on a posted media key stand for no modifier key.
+
+### Windows
+
+- For a window of Bloodpad itself, `AXUIElementSetAttributeValue` runs AppKit on the calling thread, and AppKit stops the app when that isn't the main
+  thread. So the main thread makes every Accessibility call on an own window (`system/own_windows.blood`).
+- An overlay that is kept hidden shows about 1 ms after a request, and after 10 ms if it is opened each time.
+
+### Permissions
+
+- A running app doesn't notice that it got Input Monitoring. It has to be started again, so the welcome window has a Reopen button.
+- Without a Developer ID, macOS ties the permissions to the hash of one build. After an update they look on but don't count, so the install script
+  removes the old entries with `tccutil reset`.
+
+## Known limits
+
+- **Private macOS calls.** The trackpad and the haptic engine have no public interface. The layouts and types come from tests and from disassembling macOS
+  27.2.1. Bloodpad compares the layout with what macOS says in every frame. It copies 96 bytes for each finger before that check, so a macOS with smaller
+  records could make it read too far.
+- **WindowServer.** If it hangs, no program can move or free the pointer.
+- **A crash skips all cleanup.** A Blood trap ends the process at once, like `kill -9`. The freeze is built so that this is safe.
+- **A busy Mac.** With pretend hardware and a load of about 20, warps came up to 230 ms apart, and in some runs the pretend pointer moved during a freeze.
+  Whether that happens on a real Mac is open.
+- **Stopping the trackpad** (`MTDeviceStop`) may wait without a limit. So the pointer is freed first, and the watchdog ends a process that takes too long.
+- **Layouts can type.** Even with scripts off, a layout can press keys in Terminal or run one of your own Shortcuts. Only use layouts you trust.
+- **`config.blood`** can't reach files, programs or C functions, but the compiler ensures that, not macOS, and its memory has no limit.
+- **Brightness without Accessibility access** is set directly, which was only tested with a pretend Mac.
+- **Saving.** A new file replaces the old one in one step. A crash in the middle of a save and a full disk were not tried for real.
+- **Blocking clicks.** A press that begins while the key is held and ends after it: the late button-up is not always seen by the event tap that should
+  swallow it.
+
+## Blood 0.0.22
+
+- Builds repeat byte for byte with the same tools. Without `BLOOD_CC`, Blood silently uses another LLVM if it finds one, so always source `env.sh` first.
+- Blood's `pkg/objc` can't be used from outside its own repository. Bloodpad binds the few calls it needs itself.
+- `blood pkg fetch` from a shallow or partial clone of Blood's repository makes git start itself without end. `scripts/setup-dev.sh` makes a full clone,
+  and `env.sh` refuses any other.
