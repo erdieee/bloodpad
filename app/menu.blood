@@ -13,7 +13,7 @@ pub fn State.menu_facts(s: State) -> MenuFacts {
     let layer = if s.live.layer is .Some(l) { pretty(l.name) } else { "" }
     MenuFacts {
         icon: if !s.is_on { .Off } else if !layer.is_empty() { .Active } else if !warning.is_empty() { .Error } else { .Plain },
-        status: if !s.is_on { "Off" } else if s.health is .Running { "On" } else if s.health is .Starting { "Starting…" } else { "Not working" },
+        status: if !s.is_on { "Off" } else if s.health is .Running { "On" } else if s.health is .Starting { "Starting…" } else if s.health is .Failed(_) { "Not working, trying again" } else { "Not working" },
         layer: if layer.is_empty() { "No pad open" } else { "Pad: $layer" },
         problem: "${short(warning, 70)}${if s.older > 0 && warning == s.trouble { " (and ${s.older} more)" } else { "" }}",
         is_on: s.is_on,

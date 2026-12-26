@@ -293,7 +293,8 @@ test "a permission that comes later starts the engine" {
 
 priv fn check_permission(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
     assert follow(w, mut s, mut l, 3000, { s => s.health is .NoAccess })
-    assert runs_of(r) == 0 && s.is_on
+    // Only a failure is tried again.
+    assert runs_of(r) == 0 && s.is_on && s.menu_facts().status == "Not working"
     r.with_mutex { mut x => x.listen = true }
     assert starts(w, mut s, mut l)
     assert runs_of(r) == 1
@@ -309,6 +310,7 @@ priv fn check_failure(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>
     // It fails again and again, and stays on.
     assert follow(w, mut s, mut l, 4000, { s => s.health is .Failed(_) && runs_of(r) >= 3 })
     assert s.is_on && s.warning().contains("run loop source is gone")
+    assert s.menu_facts().status == "Not working, trying again" && s.menu_facts().problem.contains("run loop source is gone")
     r.with_mutex { mut x => x.is_broken = false }
     assert starts(w, mut s, mut l)
     assert !follow(w, mut s, mut l, 600, { s => !s.is_on || !(s.health is .Running) }) && s.warning() == ""
@@ -432,6 +434,7 @@ priv fn check_menu(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) n
     let _ = s.catch_up(w, mut l, 1u64 << REOPEN.to_u64(), std.sys.Clock.now())
     assert !s.settings_open
     s.is_on = true
+    assert s.health is .Panic && s.menu_facts().status == "Not working"
     s.health = .Running
     s.trouble = "Open Winamp: there is no app with this name"
     let _ = s.catch_up(w, mut l, 1u64 << PROBLEM.to_u64(), std.sys.Clock.now())
