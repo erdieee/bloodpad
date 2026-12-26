@@ -46,9 +46,7 @@ jobs:
           "$BLOOD_BIN" pkg fetch
 
       - name: Test
-        run: |
-          . ./env.sh
-          "$BLOOD_BIN" test
+        run: sh .github/run-as-app.sh '. ./env.sh && "$BLOOD_BIN" test'
 
       - name: Build the app
         run: |
