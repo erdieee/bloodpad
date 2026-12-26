@@ -1,0 +1,158 @@
+/// The haptic tick of the built-in trackpad.
+namespace bloodpad.platform
+
+/// The dynamic loader. The trackpad's haptic calls are private, so they are looked up when needed.
+pub shareable extern service Loader {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn release(object: u64) = "CFRelease"
+}
+
+priv const RTLD_NOW: i32 = 2
+
+/// Calls through the addresses `Loader.symbol` found; `f` is the address. No header declares these. The types come
+/// from disassembling MultitouchSupport on macOS 27.2.1 (DECISIONS.md), so a macOS update can make them wrong.
+pub shareable extern service Actuators {
+    @indirect priv fn default_device(f: u64) -> u64
+    @indirect priv fn device_id(f: u64, device: u64, mut id: u64) -> i32
+    @indirect priv fn create(f: u64, id: u64) -> u64
+    /// `options` is stored and not used by anything seen there.
+    @indirect priv fn open(f: u64, actuator: u64, options: u32) -> i32
+    /// `flags` 0 and both scales 0 mean the strength macOS has in its own table.
+    @indirect priv fn actuate(f: u64, actuator: u64, id: u32, flags: u32, scale: f32, tone_scale: f32) -> i32
+    @indirect priv fn close(f: u64, actuator: u64) -> i32
+}
+
+/// A haptic engine, and the addresses of its calls so that a tick looks nothing up.
+@derive(Copy)
+pub struct HapticEngine {
+    pub actuator: u64
+    pub open: u64 = 0
+    pub actuate: u64 = 0
+    pub close: u64 = 0
+}
+
+/// The results are IOReturn codes; 0 is success.
+pub shareable service Haptics {
+    /// `None` if this Mac or this macOS has none.
+    fn find() -> Option<HapticEngine>
+    fn open(engine: HapticEngine) -> i32
+    fn tick(engine: HapticEngine, id: u32) -> i32
+    fn close(engine: HapticEngine) -> i32
+    fn free(engine: HapticEngine)
+}
+
+priv fn haptic_symbol(name: std.ffi.CStr) -> u64 needs { Loader } {
+    // Once loaded, a framework stays, so opening it again only finds it.
+    let library = Loader.open(c"/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW)
+    if library == 0 { 0 } else { Loader.symbol(library, name) }
+}
+
+pub layer Haptics.Live: Haptics needs { Actuators, Loader } {
+    fn find() -> Option<HapticEngine> {
+        let default_device = haptic_symbol(c"MTDeviceCreateDefault")
+        let device_id = haptic_symbol(c"MTDeviceGetDeviceID")
+        let create = haptic_symbol(c"MTActuatorCreateFromDeviceID")
+        let open = haptic_symbol(c"MTActuatorOpen")
+        let actuate = haptic_symbol(c"MTActuatorActuate")
+        let close = haptic_symbol(c"MTActuatorClose")
+        for f in [default_device, device_id, create, open, actuate, close] {
+            if f == 0 { return .None }
+        }
+        let device = Actuators.default_device(default_device)
+        if device == 0 { return .None }
+        let id: u64 = 0
+        let code = Actuators.device_id(device_id, device, mut id)
+        Loader.release(device)
+        if code != 0 || id == 0 { return .None }
+        let actuator = Actuators.create(create, id)
+        if actuator == 0 { return .None }
+        .Some(HapticEngine { actuator, open, actuate, close })
+    }
+    fn open(engine: HapticEngine) -> i32 { Actuators.open(engine.open, engine.actuator, 0) }
+    fn tick(engine: HapticEngine, id: u32) -> i32 { Actuators.actuate(engine.actuate, engine.actuator, id, 0, 0.0, 0.0) }
+    fn close(engine: HapticEngine) -> i32 { Actuators.close(engine.close, engine.actuator) }
+    fn free(engine: HapticEngine) { Loader.release(engine.actuator) }
+}
+
+/// The ids in macOS's own table for these trackpads. 6 is the strongest; 15 and 16 have no main pulse.
+pub const TICK_IDS: [u32; 8] = [1, 2, 3, 4, 5, 6, 15, 16]
+/// The strongest one (DECISIONS.md).
+pub const DEFAULT_TICK: u32 = 6
+
+/// The only place that says which tick is which strength. Felt on a real trackpad with `bloodpad-check haptics` (DECISIONS.md).
+/// In the table that macOS 27.2.1 has for each of its trackpads, the main pulse of 3 is never larger than that of 5, 5 than 4, and 4 than 6.
+/// 1 is much like 3, and 2 like 4. `None` for no tick.
+pub fn tick_for(strength: bloodpad.core.HapticStrength) -> Option<u32> {
+    match strength {
+        .Off => .None
+        .Light => .Some(3)
+        .Medium => .Some(4)
+        .Strong => .Some(6)
+    }
+}
+
+/// Closing the engine this soon after a tick might cut the tick short.
+priv const TICK_NS: u64 = 100_000_000
+priv const TICKER_RETRY_NS: u64 = 1_000_000_000
+
+/// Keeps the haptic engine open and ticks. Belongs to the touch task. Without an engine it does nothing: a tick is
+/// never worth an error.
+pub struct Ticker {
+    priv id: u32
+    priv engine: Option<HapticEngine> = .None
+    priv ticked_at: u64 = 0
+    priv retry_at: u64 = 0
+    pub sent: u64 = 0
+    pub failed: u64 = 0
+}
+
+/// An unknown `id` becomes the default one.
+pub fn Ticker.new(id: u32) -> Ticker {
+    for known in TICK_IDS {
+        if id == known { return Ticker { id } }
+    }
+    Ticker { id: DEFAULT_TICK }
+}
+
+pub fn Ticker.is_open(t: Ticker) -> bool { t.engine is .Some(_) }
+
+/// Finds and opens the engine, at most once a second.
+pub fn Ticker.open(mut t: Ticker, now: u64) needs { Haptics } {
+    if t.is_open() || now < t.retry_at { return }
+    t.retry_at = now + TICKER_RETRY_NS
+    let .Some(engine) = Haptics.find() else { return }
+    if Haptics.open(engine) == 0 { t.engine = .Some(engine) } else { Haptics.free(engine) }
+}
+
+/// One tick with the usual id, see `tick_as`.
+pub fn Ticker.tick(mut t: Ticker, now: u64) needs { Haptics } { t.tick_as(t.id, now) }
+
+/// One tick; an unknown `id` becomes the usual one. If the engine refuses, for example after sleep, it is opened again for a later one.
+pub fn Ticker.tick_as(mut t: Ticker, id: u32, now: u64) needs { Haptics } {
+    t.open(now)
+    let .Some(engine) = t.engine else {
+        t.failed += 1
+        return
+    }
+    t.ticked_at = now
+    if Haptics.tick(engine, if TICK_IDS.any({ known => known == id }) { id } else { t.id }) == 0 {
+        t.sent += 1
+    } else {
+        t.failed += 1
+        t.close()
+    }
+}
+
+/// Closes and frees the engine.
+pub fn Ticker.close(mut t: Ticker) needs { Haptics } {
+    let .Some(engine) = t.engine else { return }
+    t.engine = .None
+    let _ = Haptics.close(engine)
+    Haptics.free(engine)
+}
+
+/// How long to wait before `close`, so that the last tick is felt.
+pub fn Ticker.rest_ns(t: Ticker, now: u64) -> u64 {
+    if t.is_open() { TICK_NS.saturating_sub(now.saturating_sub(t.ticked_at)) } else { 0 }
+}

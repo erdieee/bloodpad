@@ -1,0 +1,58 @@
+/// The clocks, sleeping, and the way out. Everything here goes through `Machine`, so tests can replace it.
+namespace bloodpad.platform
+
+pub shareable extern service Timer {
+    fn now_ns() -> u64 = "bp_now_ns"
+    /// One of the CLOCK_ values in time.h.
+    fn read_ns(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    fn sleep_us(us: u32) -> i32 = "usleep"
+    /// Skips `atexit`, so nothing can hold it up.
+    fn exit_now(code: i32) = "_exit"
+    fn thread() -> u64 = "pthread_self"
+}
+
+pub shareable service Machine {
+    /// Awake time since boot: it stands still while the Mac sleeps.
+    fn now_ns() -> u64
+    /// How long the Mac has slept since boot.
+    fn asleep_ns() -> u64
+    fn sleep_us(us: u32)
+    /// Ends the process at once.
+    fn exit_now(code: i32)
+    /// The calling thread, never 0.
+    fn thread() -> u64
+}
+
+/// CLOCK_MONOTONIC_RAW runs on during sleep, unlike the clock behind `Timer.now_ns`.
+priv const CLOCK_MONOTONIC_RAW: u32 = 4
+
+pub layer Machine.Live: Machine needs { Timer } {
+    fn now_ns() -> u64 { Timer.now_ns() }
+    fn asleep_ns() -> u64 {
+        // This order of the two reads can make it too small, never too large.
+        let with_sleep = Timer.read_ns(CLOCK_MONOTONIC_RAW)
+        with_sleep.saturating_sub(Timer.now_ns())
+    }
+    fn sleep_us(us: u32) { let _ = Timer.sleep_us(us) }
+    fn exit_now(code: i32) { Timer.exit_now(code) }
+    fn thread() -> u64 { Timer.thread() }
+}
+
+/// The two clocks are read one after the other, so they never agree exactly.
+pub const NAP_NS: u64 = 100_000_000
+
+/// Notices that the Mac has slept. Each thread has its own.
+@derive(Copy)
+pub struct Naps { priv asleep: u64 }
+
+pub fn Naps.new(asleep: u64) -> Naps { Naps { asleep } }
+
+/// Whether the Mac has slept since the last `woke`.
+pub fn Naps.is_due(n: Naps, asleep: u64) -> bool { asleep.saturating_sub(n.asleep) >= NAP_NS }
+
+/// Whether there was a sleep since the last call that said so.
+pub fn Naps.woke(mut n: Naps, asleep: u64) -> bool {
+    if !n.is_due(asleep) { return false }
+    n.asleep = asleep
+    true
+}

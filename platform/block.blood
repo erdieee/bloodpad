@@ -1,0 +1,529 @@
+/// Blocks clicks, drags, moves, scrolling and whatever gesture events reach a tap, while the pointer is held. Optional,
+/// and off unless `RunOptions.blocks_input` is set: then no tap is made, and `Pointer.Blocking` only passes its calls on.
+///
+/// It hangs on the one service that every release goes through: `Pointer.Blocking` turns the tap on before the first
+/// warp of a hold, and off before it lets the pointer go. So whatever ends a freeze ends the blocking first, on
+/// whichever thread. The other way round nothing depends on the tap: refused, turned off or dead, it blocks nothing,
+/// and the freeze goes by the lease alone.
+///
+/// The taps have a thread of their own. macOS holds back each event until the answer comes, so the callback only reads
+/// and writes a few atomic words: no lock, no memory, no output, no call to WindowServer. If this process dies, its
+/// taps go with it. If it is stopped during a hold, input waits until macOS turns the tap off by itself.
+///
+/// macOS sends the same notice for a tap that it turned off and for one that we did, and it may come when the next hold
+/// is on already. So for the callback it is only a hint. `find_loss` decides, on the taps' thread but after the callback.
+///
+/// A second tap sees only button downs and ups. It is on only after a hold in which a button went down unseen by the
+/// apps and is still down, so that its up is swallowed too, and for OWED_NS at most.
+namespace bloodpad.platform
+
+/// Button downs and ups: CGEventTypes.h.
+priv const CLICKS: [u32; 6] = [1, 2, 3, 4, 25, 26]
+/// Move, three kinds of drag, scroll (CGEventTypes.h), zoom (28, IOLLEvent.h), and from NSEvent.h rotate, gesture begins
+/// and ends (18 to 20), gesture, magnify, swipe, smart magnify, quick look, pressure (29 to 34). CoreGraphics doesn't
+/// document the gestures; whether a tap gets them is up to macOS. No key event may ever be added: the shim refuses such a mask.
+priv const OTHERS: [u32; 15] = [5, 6, 7, 27, 22, 18, 19, 20, 28, 29, 30, 31, 32, 33, 34]
+
+priv const OTHER_DOWN: u32 = 25
+priv const OTHER_UP: u32 = 26
+priv const SCROLL_WHEEL: u32 = 22
+/// kCGEventTapDisabledByTimeout and kCGEventTapDisabledByUserInput.
+priv const TAP_TIMED_OUT: u32 = 0xffff_fffe
+priv const TAP_CUT_OFF: u32 = 0xffff_ffff
+
+/// CGEventMask for everything, or only for the button downs and ups.
+priv fn tap_mask(only_clicks: bool) -> u64 {
+    let mask: u64 = 0
+    for kind in CLICKS { mask = mask | (1u64 << kind.to_u64()) }
+    if only_clicks { return mask }
+    for kind in OTHERS { mask = mask | (1u64 << kind.to_u64()) }
+    mask
+}
+
+/// The bit for a button. A button without one is never blocked, so it can't lose half a click.
+priv fn button_bit(button: u64) -> u64 { if button < 64 { 1u64 << button } else { 0 } }
+
+/// Whether to swallow an event, and the buttons that owe an up afterwards: their down was swallowed.
+///
+/// An up is swallowed exactly if its button owes one, held or not. So the up of a button that was down before the hold
+/// gets through, and one whose down nobody saw doesn't.
+priv fn decide(kind: u32, button: u64, blocking: bool, owed: u64) -> (bool, u64) {
+    let bit = button_bit(button)
+    let others = owed & ~bit
+    match kind {
+        1 | 3 | 25 => if blocking && bit != 0 { (true, others | bit) } else { (false, others) }
+        2 | 4 | 26 => (owed & bit != 0, others)
+        _ => (blocking, owed)
+    }
+}
+
+/// kCGScrollWheelEventScrollPhase and kCGScrollWheelEventMomentumPhase
+priv const SCROLL_PHASE: u32 = 99
+priv const MOMENTUM_PHASE: u32 = 123
+
+/// Bits of BEGUN.
+priv const FINGERS: u64 = 1
+priv const MOMENTUM: u64 = 2
+
+/// Whether to swallow a scroll event during a hold, and which of the two parts of a scroll have begun in this hold and
+/// not ended, given the values of its two phase fields.
+///
+/// The end of a part that didn't begin in this hold gets through: the app has seen it begin and waits for that. The tap
+/// was off then, so not having seen the beginning is how we know. CoreGraphics documents these fields for scrolling
+/// only. For gestures it documents phases but no field to read them from, so their ends are swallowed.
+priv fn decide_scroll(phase: i64, momentum: i64, begun: u64) -> (bool, u64) {
+    let (part, begins, ends) = if phase != 0 {
+        // CGScrollPhase: began or may begin, ended or cancelled.
+        (FINGERS, phase == 1 || phase == 128, phase == 4 || phase == 8)
+    } else {
+        // CGMomentumScrollPhase: begin, end.
+        (MOMENTUM, momentum == 1, momentum == 3)
+    }
+    let others = begun & ~part
+    if begins { return (true, others | part) }
+    if ends { return (begun & part != 0, others) }
+    (true, begun)
+}
+
+/// The words in shim.c that the callback shares with the other threads. Blood has no global variables, and a callback
+/// gets no state of its own.
+priv const BLOCKING: u32 = 0
+priv const OWED: u32 = 1
+priv const MAIN_TAP: u32 = 2
+priv const LEFTOVER_TAP: u32 = 3
+priv const LEFTOVER_ON: u32 = 4
+/// Whether the taps exist and are answered.
+priv const ARMED: u32 = 5
+/// The parts of a scroll that began in this hold.
+priv const BEGUN: u32 = 6
+/// For `BlockReport`.
+priv const TIMEOUTS: u32 = 7
+priv const CUT_OFF: u32 = 8
+priv const REFUSED: u32 = 9
+priv const LATE_UPS: u32 = 10
+priv const FREE_UPS: u32 = 11
+priv const FREE_ENDS: u32 = 12
+/// Events swallowed during a hold, one word for each `EventGroup`.
+priv const BLOCKED: u32 = 13
+/// Events that `Passed` saw, in the same way, and the button downs among them.
+priv const PASSED: u32 = 17
+priv const PASSED_DOWNS: u32 = 21
+/// One word for each of the two taps, in the order of their roles: how often we began to switch it, the number of the
+/// switch after which it was seen to be on, and whether there was a notice that it is off.
+priv const SWITCHES: u32 = 22
+priv const SEEN_ON: u32 = 28
+priv const NOTICE: u32 = 30
+/// How many words the shim has.
+priv const WORDS: u32 = 32
+
+/// Kinds of events, for counting.
+@derive(Copy, Eq, std.Show)
+pub enum EventGroup { Clicks, Moves, Scrolling, Gestures }
+
+/// Where a group is counted, from the first word of its table.
+priv fn EventGroup.index(g: EventGroup) -> u32 {
+    match g {
+        .Clicks => 0
+        .Moves => 1
+        .Scrolling => 2
+        .Gestures => 3
+    }
+}
+
+priv fn group_of(kind: u32) -> EventGroup {
+    match kind {
+        1 | 2 | 3 | 4 | 25 | 26 => .Clicks
+        5 | 6 | 7 | 27 => .Moves
+        SCROLL_WHEEL => .Scrolling
+        _ => .Gestures
+    }
+}
+
+pub shareable extern service BlockShim {
+    fn get(word: u32) -> u64 = "bp_block_get"
+    fn set(word: u32, value: u64) = "bp_block_set"
+    fn add(word: u32, value: u64) = "bp_block_add"
+    /// Adds one and returns the new value.
+    fn next(word: u32) -> u64 = "bp_block_next"
+    /// Makes an active tap that is off, on this thread's run loop. 0 if macOS refuses, or for a mask with key events.
+    fn start(mask: u64, answer: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, role: u64) -> u64 = "bp_block_start"
+    /// The same, but listen-only, behind every active tap, and on.
+    fn start_count(mask: u64, answer: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, role: u64) -> u64 = "bp_count_start"
+    @c_symbol("bp_block_event")
+    fn answer() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn set_quality(class: u32, priority: i32) -> i32 = "pthread_set_qos_class_self_np"
+}
+
+/// Reads from the event itself, in this process.
+pub shareable extern service EventFields { fn number(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField" }
+
+/// kCGMouseEventButtonNumber and kCGEventSourceUserData
+priv const BUTTON_NUMBER: u32 = 3
+priv const USER_DATA: u32 = 42
+
+/// What a tap is for. The callback gets this as its user info.
+priv const BLOCKER: u64 = 0
+priv const LEFTOVER: u64 = 1
+priv const COUNTER: u64 = 2
+
+/// What NOTICE says: turned off, by whomever, or because an answer came too late.
+priv const CUT: u64 = 1
+priv const TIMED_OUT: u64 = 2
+
+/// Which word of a pair belongs to a tap that blocks. Total, because the callback uses it.
+priv fn role_index(role: u64) -> u32 { if role == LEFTOVER { 1 } else { 0 } }
+
+priv fn button_of(kind: u32, event: u64) -> u64 needs { EventFields } {
+    match kind {
+        3 | 4 => 1
+        OTHER_DOWN | OTHER_UP => {
+            let n = EventFields.number(event, BUTTON_NUMBER)
+            if n < 0 { 64 } else { n.to_u64() }
+        }
+        _ => 0
+    }
+}
+
+/// The callback's work. Returns whether to swallow the event. Total for every input: a trap here ends the process.
+priv fn answer_event(kind: u32, event: u64, role: u64) -> bool needs { BlockShim, EventFields } {
+    if role == COUNTER {
+        if kind == TAP_TIMED_OUT || kind == TAP_CUT_OFF {
+            // Nobody but macOS turns it off, or sends the first kind. `Passed.wait` looks into the second.
+            if kind == TAP_TIMED_OUT { BlockShim.add(TIMEOUTS, 1) }
+            BlockShim.set(NOTICE, std.num.max(BlockShim.get(NOTICE), if kind == TAP_TIMED_OUT { TIMED_OUT } else { CUT }))
+        } else {
+            BlockShim.add(PASSED + group_of(kind).index(), 1)
+            if kind == 1 || kind == 3 || kind == OTHER_DOWN { BlockShim.add(PASSED_DOWNS, 1) }
+        }
+        return false
+    }
+    if kind == TAP_TIMED_OUT {
+        // Downs may have got through meanwhile, so let every up through as well.
+        BlockShim.set(OWED, 0)
+        BlockShim.add(TIMEOUTS, 1)
+        return false
+    }
+    // This may be about our own switching.
+    if kind == TAP_CUT_OFF {
+        BlockShim.set(NOTICE + role_index(role), CUT)
+        return false
+    }
+    let blocking = BlockShim.get(BLOCKING) == 1
+    // Our own actions scroll and click for the user, and owe nothing.
+    if EventFields.number(event, USER_DATA) == bloodpad.core.EVENT_MARK { return false }
+    if role == LEFTOVER && blocking {
+        // During a hold the main tap decides, whichever of the two macOS asks first. But if macOS didn't turn that one on,
+        // this down gets to an app, and its up must follow. If it did, the main tap notes the debt again.
+        let (_, owed) = decide(kind, button_of(kind, event), false, BlockShim.get(OWED))
+        if kind == 1 || kind == 3 || kind == OTHER_DOWN { BlockShim.set(OWED, owed) }
+        return false
+    }
+    if kind == SCROLL_WHEEL && blocking {
+        let phase = EventFields.number(event, SCROLL_PHASE)
+        let (swallow, begun) = decide_scroll(phase, EventFields.number(event, MOMENTUM_PHASE), BlockShim.get(BEGUN))
+        BlockShim.set(BEGUN, begun)
+        BlockShim.add(if swallow { BLOCKED + EventGroup.Scrolling.index() } else { FREE_ENDS }, 1)
+        return swallow
+    }
+    let (swallow, owed) = decide(kind, button_of(kind, event), blocking, BlockShim.get(OWED))
+    BlockShim.set(OWED, owed)
+    if swallow {
+        BlockShim.add(if role == LEFTOVER { LATE_UPS } else { BLOCKED + group_of(kind).index() }, 1)
+    } else if blocking {
+        BlockShim.add(FREE_UPS, 1)
+    }
+    swallow
+}
+
+/// macOS calls this from the run loop on the taps' thread. 0 swallows the event.
+@c_fn("bp_block_event")
+pub fn on_block_event(_proxy: u64, kind: u32, event: u64, role: u64) -> u64 {
+    provide { BlockShim, EventFields } { if answer_event(kind, event, role) { 0 } else { event } }
+}
+
+/// The two taps, as the threads that hold and release see them.
+pub shareable service Gate {
+    /// Whether there are taps to block with. Without the option there never are.
+    fn is_armed() -> bool
+    fn is_blocking() -> bool
+    /// The callback goes by this at once, whatever macOS makes of the switches below. On also starts a new hold.
+    fn set_blocking(on: bool)
+    fn switch_main(on: bool)
+    fn switch_leftover(on: bool)
+    fn leftover_is_on() -> bool
+    /// The buttons whose up is still to be swallowed.
+    fn owed() -> u64
+    fn forget_owed()
+}
+
+/// macOS's two calls about a tap that is on or off. Never used by the callback: they may ask WindowServer.
+priv shareable service TapSwitch {
+    fn turn(tap: u64, on: bool)
+    fn is_on(tap: u64) -> bool
+}
+
+priv layer TapSwitch.Live: TapSwitch needs { KeySystem } {
+    fn turn(tap: u64, on: bool) { KeySystem.tap_enable(tap, on) }
+    fn is_on(tap: u64) -> bool { KeySystem.tap_enabled(tap) }
+}
+
+/// Switches one of the two taps that block. Returns whether it now is as wanted. Without a tap there is nothing to do.
+priv fn switch_tap(role: u64, on: bool) -> bool needs { BlockShim, TapSwitch } {
+    let i = role_index(role)
+    let tap = BlockShim.get(MAIN_TAP + i)
+    if tap == 0 { return !on }
+    let number = BlockShim.next(SWITCHES + i)
+    TapSwitch.turn(tap, on)
+    if !on { return true }
+    let is_on = TapSwitch.is_on(tap)
+    if is_on { BlockShim.set(SEEN_ON + i, number) }
+    is_on
+}
+
+/// Whether macOS turned this tap off although we want it on. Asks macOS only after a notice, and never in the callback.
+///
+/// It was seen on after switch number n. If it is off now and there still was no switch after n, then it wasn't us: every
+/// switch takes its number before it does anything. While that can't be said, because the tap is meant to be off or is just
+/// being switched, the notice waits. It does no harm later, because only the state of the tap counts.
+priv fn find_loss(role: u64) -> bool needs { BlockShim, TapSwitch } {
+    let i = role_index(role)
+    if BlockShim.get(NOTICE + i) == 0 { return false }
+    let number = BlockShim.get(SEEN_ON + i)
+    if number == 0 || BlockShim.get(SWITCHES + i) != number { return false }
+    let is_on = TapSwitch.is_on(BlockShim.get(MAIN_TAP + i))
+    if BlockShim.get(SWITCHES + i) != number { return false }
+    BlockShim.set(NOTICE + i, 0)
+    // Once for each time that it was on.
+    if !is_on { BlockShim.set(SEEN_ON + i, 0) }
+    !is_on
+}
+
+/// Counts what macOS turned off. Downs may have got through meanwhile, so every up gets through as well.
+priv fn note_losses() needs { BlockShim, TapSwitch } {
+    for role in [BLOCKER, LEFTOVER] {
+        if find_loss(role) {
+            BlockShim.set(OWED, 0)
+            BlockShim.add(CUT_OFF, 1)
+        }
+    }
+}
+
+priv fn switch_main_tap(on: bool) needs { BlockShim, TapSwitch } { if !switch_tap(BLOCKER, on) { BlockShim.add(REFUSED, 1) } }
+
+priv fn switch_leftover_tap(on: bool) needs { BlockShim, TapSwitch } {
+    BlockShim.set(LEFTOVER_ON, if on { 1 } else { 0 })
+    let _ = switch_tap(LEFTOVER, on)
+}
+
+pub layer Gate.Live: Gate needs { BlockShim, KeySystem } {
+    fn is_armed() -> bool { BlockShim.get(ARMED) == 1 }
+    fn is_blocking() -> bool { BlockShim.get(BLOCKING) == 1 }
+    fn set_blocking(on: bool) {
+        if on { BlockShim.set(BEGUN, 0) }
+        BlockShim.set(BLOCKING, if on { 1 } else { 0 })
+    }
+    fn switch_main(on: bool) { provide { TapSwitch.Live } { switch_main_tap(on) } }
+    fn switch_leftover(on: bool) { provide { TapSwitch.Live } { switch_leftover_tap(on) } }
+    fn leftover_is_on() -> bool {
+        let tap = BlockShim.get(LEFTOVER_TAP)
+        BlockShim.get(LEFTOVER_ON) == 1 && tap != 0 && KeySystem.tap_enabled(tap)
+    }
+    fn owed() -> u64 { BlockShim.get(OWED) }
+    fn forget_owed() { BlockShim.set(OWED, 0) }
+}
+
+/// Blocks for as long as the pointer below it is held, if there are taps.
+///
+/// `hold` runs again for every warp and only the first one switches the tap on, so a tap that macOS turned off stays
+/// off until the next hold. A hold that lands late, after a release, is undone by the lease like a late warp.
+pub layer bloodpad.core.Pointer.Blocking: bloodpad.core.Pointer needs { Gate, bloodpad.core.Pointer } {
+    fn hold(x: f64, y: f64) -> i32 {
+        if Gate.is_armed() && !Gate.is_blocking() {
+            // With that tap off, ups went by unseen. An old debt would swallow the up of a click that got through.
+            if !Gate.leftover_is_on() { Gate.forget_owed() }
+            Gate.set_blocking(true)
+            Gate.switch_main(true)
+        }
+        bloodpad.core.Pointer.hold(x, y)
+    }
+    fn free() -> i32 {
+        // The taps may have been given up while this hold was on.
+        let was_used = Gate.is_armed() || Gate.is_blocking()
+        if was_used {
+            Gate.set_blocking(false)
+            Gate.switch_main(false)
+        }
+        let error = bloodpad.core.Pointer.free()
+        if was_used && Gate.is_armed() && Gate.owed() != 0 { Gate.switch_leftover(true) }
+        error
+    }
+}
+
+/// How long the second tap waits for an up. After that the up gets through, alone.
+priv const OWED_NS: u64 = 5_000_000_000
+
+/// Turns the second tap off as soon as nothing is owed. Runs on the taps' thread.
+@derive(Copy)
+pub struct Minder { since: Option<u64> = .None }
+
+pub fn Minder.step(mut m: Minder, now: u64) needs { Gate } {
+    if Gate.is_blocking() || Gate.owed() == 0 {
+        if !Gate.is_blocking() && Gate.leftover_is_on() { Gate.switch_leftover(false) }
+        m.since = .None
+        return
+    }
+    let since = m.since ?? now
+    m.since = .Some(since)
+    if now.saturating_sub(since) >= OWED_NS {
+        Gate.switch_leftover(false)
+        Gate.forget_owed()
+        m.since = .None
+    } else if !Gate.leftover_is_on() {
+        Gate.switch_leftover(true)
+    }
+}
+
+/// How blocking went, for logs.
+@derive(Eq, std.Json, std.Show)
+pub struct BlockReport {
+    /// Times macOS turned a tap off because no answer came in time.
+    pub timeouts: u64 = 0
+    /// Times macOS turned a tap off for another reason, while we wanted it on.
+    pub cut_off: u64 = 0
+    /// Times the tap would not turn on.
+    pub refused: u64 = 0
+    /// Ups swallowed after the hold.
+    pub late_ups: u64 = 0
+    /// Ups and scroll ends let through during a hold, because they began before it.
+    pub free_ups: u64 = 0
+    pub free_ends: u64 = 0
+    /// Events swallowed during holds.
+    pub clicks: u64 = 0
+    pub moves: u64 = 0
+    pub scrolling: u64 = 0
+    pub gestures: u64 = 0
+}
+
+/// Both taps, for the thread that owns and answers them.
+pub shareable service Blocker {
+    /// Makes both taps, off. False if macOS refuses.
+    fn open() -> bool
+    /// Answers events for a while. False if there will never be another one.
+    fn wait(timeout_ns: u64) -> bool
+    /// Leaves both taps off for good. Another thread may still use them, so they stay until `close`.
+    fn disarm()
+    fn report() -> BlockReport
+    fn close()
+}
+
+/// QOS_CLASS_USER_INTERACTIVE, so that a busy Mac delays the answers as little as possible.
+priv const QUICK: u32 = 0x21
+
+priv fn close_tap(tap: u64) needs { KeySystem } {
+    if tap == 0 { return }
+    KeySystem.port_invalidate(tap)
+    KeySystem.release(tap)
+}
+
+/// One round of `Blocker.wait`: the callback answers an event, and what it was told about the taps is looked into after it.
+priv fn answer_once(timeout_ns: u64) -> bool needs { BlockShim, KeyShim, TapSwitch } {
+    let is_alive = KeyShim.pump(timeout_ns) != RUN_FINISHED
+    note_losses()
+    is_alive
+}
+
+pub layer Blocker.Live: Blocker needs { BlockShim, KeyShim, KeySystem } {
+    fn open() -> bool {
+        let _ = BlockShim.set_quality(QUICK, 0)
+        for word in 0u32..WORDS { BlockShim.set(word, 0) }
+        // The later tap goes in front, so that the main tap is asked first.
+        let leftover = BlockShim.start(tap_mask(true), BlockShim.answer(), LEFTOVER)
+        let main = if leftover == 0 { 0 } else { BlockShim.start(tap_mask(false), BlockShim.answer(), BLOCKER) }
+        if main == 0 {
+            close_tap(leftover)
+            return false
+        }
+        BlockShim.set(LEFTOVER_TAP, leftover)
+        BlockShim.set(MAIN_TAP, main)
+        BlockShim.set(ARMED, 1)
+        true
+    }
+    fn wait(timeout_ns: u64) -> bool { provide { TapSwitch.Live } { answer_once(timeout_ns) } }
+    fn disarm() {
+        BlockShim.set(ARMED, 0)
+        BlockShim.set(BLOCKING, 0)
+        BlockShim.set(OWED, 0)
+        BlockShim.set(LEFTOVER_ON, 0)
+        provide { TapSwitch.Live } {
+            let _ = switch_tap(BLOCKER, false)
+            let _ = switch_tap(LEFTOVER, false)
+        }
+    }
+    fn report() -> BlockReport {
+        BlockReport {
+            timeouts: BlockShim.get(TIMEOUTS), cut_off: BlockShim.get(CUT_OFF), refused: BlockShim.get(REFUSED), late_ups: BlockShim.get(LATE_UPS),
+            free_ups: BlockShim.get(FREE_UPS), free_ends: BlockShim.get(FREE_ENDS), clicks: BlockShim.get(BLOCKED + EventGroup.Clicks.index()),
+            moves: BlockShim.get(BLOCKED + EventGroup.Moves.index()), scrolling: BlockShim.get(BLOCKED + EventGroup.Scrolling.index()),
+            gestures: BlockShim.get(BLOCKED + EventGroup.Gestures.index()),
+        }
+    }
+    fn close() {
+        let main = BlockShim.get(MAIN_TAP)
+        let leftover = BlockShim.get(LEFTOVER_TAP)
+        BlockShim.set(MAIN_TAP, 0)
+        BlockShim.set(LEFTOVER_TAP, 0)
+        close_tap(main)
+        close_tap(leftover)
+    }
+}
+
+/// Counts the events that get to the apps, past every tap that blocks. It can't hold anything up. For the hardware test, in
+/// a process other than the one that blocks: both use the same words of the shim.
+pub shareable service Passed {
+    /// Makes the tap. Needs the thread that calls `wait`. False if macOS refuses.
+    fn open() -> bool
+    /// Takes one event, or waits this long, and turns the tap on again if macOS turned it off. False if there will never be
+    /// another event.
+    fn wait(timeout_ns: u64) -> bool
+    fn count(group: EventGroup) -> u64
+    /// Button downs only.
+    fn downs() -> u64
+    /// Times macOS turned the tap off. Events from before the last `wait` may be missing in the counts then.
+    fn gaps() -> u64
+    fn close()
+}
+
+/// Turns the counting tap on if it is off, and only then: it is never turned off here, so no notice is about us.
+priv fn keep_on(tap: u64) -> bool needs { TapSwitch } {
+    if TapSwitch.is_on(tap) { return true }
+    TapSwitch.turn(tap, true)
+    TapSwitch.is_on(tap)
+}
+
+/// After a notice: counts a loss that the callback couldn't be sure of, and ends it. False if the tap stays off.
+priv fn mend_count() -> bool needs { BlockShim, TapSwitch } {
+    let notice = BlockShim.get(NOTICE)
+    if notice == 0 { return true }
+    BlockShim.set(NOTICE, 0)
+    let tap = BlockShim.get(MAIN_TAP)
+    if notice == CUT && !TapSwitch.is_on(tap) { BlockShim.add(CUT_OFF, 1) }
+    keep_on(tap)
+}
+
+pub layer Passed.Live: Passed needs { BlockShim, KeyShim, KeySystem } {
+    fn open() -> bool {
+        for word in 0u32..WORDS { BlockShim.set(word, 0) }
+        let tap = BlockShim.start_count(tap_mask(false), BlockShim.answer(), COUNTER)
+        BlockShim.set(MAIN_TAP, tap)
+        tap != 0 && provide { TapSwitch.Live } { keep_on(tap) }
+    }
+    fn wait(timeout_ns: u64) -> bool { KeyShim.pump(timeout_ns) != RUN_FINISHED && provide { TapSwitch.Live } { mend_count() } }
+    fn count(group: EventGroup) -> u64 { BlockShim.get(PASSED + group.index()) }
+    fn downs() -> u64 { BlockShim.get(PASSED_DOWNS) }
+    fn gaps() -> u64 { BlockShim.get(TIMEOUTS) + BlockShim.get(CUT_OFF) }
+    fn close() {
+        let tap = BlockShim.get(MAIN_TAP)
+        BlockShim.set(MAIN_TAP, 0)
+        close_tap(tap)
+    }
+}

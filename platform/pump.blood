@@ -1,0 +1,298 @@
+/// The pump task: owns the event tap from start to stop, publishes the hold keys, and is the only one that freezes the
+/// pointer. It prints nothing and waits for no other task.
+namespace bloodpad.platform
+
+pub struct KeyError { pub message: str }
+
+/// The keys and the tap are checked this often, apart from the events.
+priv const KEY_TICK_NS: u64 = 100_000_000
+/// The longest wait for an event.
+priv const PUMP_NS: u64 = 20_000_000
+/// After a key-down the touch task may ask for a freeze at any moment: look for that more often for a while.
+priv const EAGER_NS: u64 = 100_000_000
+priv const EAGER_WAIT_NS: u64 = 2_000_000
+/// How often the warp is repeated, plus up to one turn of the pump. Well under 0.25 s.
+priv const RENEW_NS: u64 = 100_000_000
+
+pub struct Pump {
+    priv tap: u64
+    pub keys: Keys
+    /// The tap could not be turned back on.
+    pub blind: bool = false
+    priv naps: Naps
+    priv slot: std.bytes.Bytes
+    priv next_check: u64 = 0
+    priv held_at: u64 = 0
+    priv eager_until: u64 = 0
+    /// Counts key-downs of hold keys, and the moments when none was held any more.
+    priv press: u64 = 0
+    /// The touch task has missed changes.
+    priv behind: bool = false
+    /// `Keyboard.key_downs` when the first hold key went down, or at the last look.
+    priv key_downs: u32 = 0
+    /// How often the tap was turned off, and freezes by another key.
+    priv disables: u64 = 0
+    priv other_keys: u64 = 0
+    /// For the hardware test only: what was said about each key, the keys that are down going by the events alone, and how
+    /// many more looks at them are wanted.
+    priv heard: [KeyReport; 9] = [KeyReport {}; 9]
+    priv pressed: HoldSet = HoldSet {}
+    priv looks_left: u64 = 0
+}
+
+/// Looks after each key-down event: about a second.
+priv const LOOKS: u64 = 10
+
+/// What happened to one hold key, and what each source said about it. For the hardware test of the keys.
+@derive(Copy, Eq, std.Show)
+pub struct KeyReport {
+    pub downs: u32 = 0
+    pub ups: u32 = 0
+    /// Releases without a key-up event.
+    pub released: u32 = 0
+    /// Its events, and the CGEventFlags of the last one that said "down" and of the last one that said "up".
+    pub events: u32 = 0
+    pub down_flags: u64 = 0
+    pub up_flags: u64 = 0
+    /// Looks at the hardware's state between its down and its up event; how many showed it in the flags, and how many
+    /// in the state of its keycode. Then the flags of the last look.
+    pub looks: u32 = 0
+    pub in_flags: u32 = 0
+    pub in_state: u32 = 0
+    pub hid_flags: u64 = 0
+}
+
+/// Numbers for a log.
+@derive(Eq, std.Show)
+pub struct PumpReport {
+    pub tap_disables: u64 = 0
+    pub other_keys: u64 = 0
+    /// Whether the side bits fit the keycodes. For the hardware test of the keys.
+    pub bits: Tally = Tally {}
+    /// In the order of `HoldKey`.
+    pub keys: Vec<KeyReport> = []
+}
+
+pub fn Pump.report(p: Pump) -> PumpReport {
+    let keys: Vec<KeyReport> = []
+    for facts in KEY_FACTS {
+        let r = p.heard[facts.key.index()]
+        let state = p.keys.state(facts.key)
+        r.downs = std.num.min(state.downs, 0xffff_ffff).to_u32()
+        r.ups = std.num.min(state.ups, 0xffff_ffff).to_u32()
+        r.released = std.num.min(state.released, 0xffff_ffff).to_u32()
+        keys.push(r)
+    }
+    PumpReport { tap_disables: p.disables, other_keys: p.other_keys, bits: p.keys.bits, keys }
+}
+
+/// Keeps what an event said about its key.
+priv fn Pump.hear(mut p: Pump, event: KeyEvent) {
+    let .Modifier { key, down, agree: _ } = event else {
+        // Ups may have been missed.
+        p.pressed = HoldSet {}
+        return
+    }
+    let .Some(own) = key else { return }
+    let i = own.index()
+    let flags = std.bytes.load_u64_le(p.slot, 8)
+    p.heard[i].events += 1
+    if down.contains(own) {
+        p.heard[i].down_flags = flags
+        p.pressed = p.pressed.with(own)
+        p.looks_left = LOOKS
+    } else {
+        p.heard[i].up_flags = flags
+        p.pressed = HoldSet { bits: p.pressed.bits & ~own.bit() }
+    }
+}
+
+/// Compares the hardware's state with the keys that are down going by the events. Also after a key was released for want
+/// of that state, because then it matters most.
+priv fn Pump.look(mut p: Pump, flags: u64) needs { Keyboard } {
+    if p.looks_left == 0 || p.pressed.is_empty() { return }
+    p.looks_left -= 1
+    let shown = HoldSet.from_flags(flags)
+    for facts in KEY_FACTS {
+        if !p.pressed.contains(facts.key) { continue }
+        let i = facts.key.index()
+        p.heard[i].looks += 1
+        p.heard[i].hid_flags = flags
+        if shown.contains(facts.key) { p.heard[i].in_flags += 1 }
+        if Keyboard.is_down(facts.key) { p.heard[i].in_state += 1 }
+    }
+}
+
+/// Opens the tap. Until `stop` it has to be served by the thread that did this.
+pub fn Pump.start() -> Pump needs { Keyboard, Machine } fails { KeyError } {
+    let tap = Keyboard.open()
+    if tap == 0 { fail KeyError { message: "macOS refused the event tap (CGEventTapCreate returned NULL)" } }
+    let p = Pump { tap, keys: Keys.new(), naps: Naps.new(Machine.asleep_ns()), slot: std.bytes.Bytes.zeroed(KEY_SLOT_BYTES) }
+    // No key counts as held yet, so this can't release one.
+    let _ = p.recover()
+    if p.blind {
+        Keyboard.close(tap)
+        fail KeyError { message: "the event tap could not be turned on" }
+    }
+    p
+}
+
+/// Frees the pointer for good, then closes the tap. For every way out except a trap.
+pub fn Pump.stop(p: Pump, c: Control) needs { Keyboard, Machine, bloodpad.core.Pointer } {
+    c.lease.end(.Exit, true, Machine.now_ns())
+    Keyboard.close(p.tap)
+}
+
+/// Turns the tap on, then checks the keys, in that order: a key-up in between is either seen or read.
+priv fn Pump.recover(mut p: Pump) -> Step needs { Keyboard } {
+    p.blind = !Keyboard.turn_on(p.tap)
+    if p.blind { p.keys.lose_track() } else { p.keys.resync(HoldSet.from_flags(Keyboard.flags())) }
+}
+
+/// Queues a change for the touch task.
+priv fn Pump.tell(mut p: Pump, c: Control, id: u64, at: u64) { if p.behind || !c.changes.push(id, at) { p.behind = true } }
+
+/// Changes were lost because the touch task hangs. Once it has read all others it gets the keys as they are, and
+/// "another key" with them, so that nothing opens before the keys are up.
+priv fn Pump.catch_up(mut p: Pump, c: Control, now: u64) needs { Trackpad } {
+    if !p.behind || !c.changes.is_empty() { return }
+    p.behind = false
+    p.tell(c, bloodpad.core.Lease.keys_id(p.press, 0), now)
+    let held = p.keys.held()
+    if !held.is_empty() {
+        p.tell(c, bloodpad.core.Lease.keys_id(p.press, held.bits), now)
+        p.tell(c, bloodpad.core.Lease.keys_id(p.press, OTHER_KEY), now)
+    }
+    Trackpad.ring()
+}
+
+/// Tells the lease what the keys do now, and the touch task how they got there: each key by itself, those that went up
+/// first. A freeze ends with any change; `lost` is the reason if it was a release without a key-up event. `at` is
+/// when it happened.
+priv fn Pump.publish(mut p: Pump, c: Control, step: Step, lost: bloodpad.core.Lease.Reason, at: u64, now: u64) needs { Keyboard, Trackpad, bloodpad.core.Pointer } {
+    if step.is_nothing() { return }
+    let gone = step.up.bits | step.released.bits
+    let held = (p.keys.held().bits & ~step.down.bits) | gone
+    // One for each key that went up, and one for the key that went down.
+    let ids = [0u64; 10]
+    let n: u64 = 0
+    for facts in KEY_FACTS {
+        let bit = facts.key.bit()
+        if gone & bit == 0 || n >= HOLD_KEYS { continue }
+        held = held & ~bit
+        if held == 0 { p.press += 1 }
+        ids[n] = bloodpad.core.Lease.keys_id(p.press, held)
+        n += 1
+    }
+    if !step.down.is_empty() {
+        p.press += 1
+        p.eager_until = now + EAGER_NS
+        // The first one: other keys count from here.
+        if held == 0 { p.key_downs = Keyboard.key_downs() }
+        ids[n] = bloodpad.core.Lease.keys_id(p.press, held | step.down.bits)
+        n += 1
+    }
+    let why: bloodpad.core.Lease.Reason = if !step.up.is_empty() {
+        .KeyUp
+    } else if !step.released.is_empty() {
+        lost
+    } else {
+        .KeysChanged
+    }
+    c.lease.set_keys(ids[std.num.min(n.saturating_sub(1), HOLD_KEYS)], why, now)
+    for i in 0..std.num.min(n, HOLD_KEYS + 1) { p.tell(c, ids[i], at) }
+    Trackpad.ring()
+}
+
+/// Turns the tap on again and passes on what that did to the keys.
+priv fn Pump.repair(mut p: Pump, c: Control, now: u64) needs { Keyboard, Trackpad, bloodpad.core.Pointer } {
+    let was_blind = p.blind
+    let step = p.recover()
+    if p.blind != was_blind || !p.blind { c.lease.note(if p.blind { .TapOff } else { .TapBack }, now) }
+    p.publish(c, step, if p.blind { .TapLost } else { .Resync }, now, now)
+}
+
+/// Another key while a hold key is down: the freeze ends, and this press gets no other one. Only the count is read.
+priv fn Pump.watch_other_keys(mut p: Pump, c: Control, now: u64) needs { Keyboard, Trackpad, bloodpad.core.Pointer } {
+    if !p.keys.any_held() { return }
+    let count = Keyboard.key_downs()
+    if count == p.key_downs { return }
+    p.key_downs = count
+    p.other_keys += 1
+    c.lease.spoil(.OtherKey, now)
+    p.tell(c, bloodpad.core.Lease.keys_id(p.press, OTHER_KEY), now)
+    Trackpad.ring()
+}
+
+/// One turn of the loop. False when it is time to stop.
+pub fn Pump.turn(mut p: Pump, c: Control) -> bool needs { Cursor, Keyboard, Machine, Trackpad, bloodpad.core.Pointer } fails { KeyError } {
+    let now = Machine.now_ns()
+    if p.naps.woke(Machine.asleep_ns()) {
+        c.lease.end(.Slept, false, now)
+        c.lease.note(.Woke, now)
+        // Check the tap and the keys at once.
+        p.next_check = 0
+    }
+    c.lease.tend(now)
+    if c.is_stopping() { return false }
+    if !c.lease.is_barred() && panic_pressed() {
+        c.lease.end(.Panic, true, now)
+        c.lease.note(.Barred, now)
+    }
+    if now >= p.next_check {
+        p.next_check = now + KEY_TICK_NS
+        if p.blind || !Keyboard.is_on(p.tap) {
+            p.repair(c, now)
+        } else if p.keys.any_held() || (p.looks_left > 0 && !p.pressed.is_empty()) {
+            let flags = Keyboard.flags()
+            p.look(flags)
+            let step = p.keys.resync(HoldSet.from_flags(flags))
+            p.publish(c, step, .Resync, now, now)
+        }
+    }
+    p.catch_up(c, now)
+    p.watch_other_keys(c, now)
+    p.hold(c)
+    let wait = if p.keys.any_held() && now < p.eager_until { EAGER_WAIT_NS } else { PUMP_NS }
+    if !Keyboard.wait(wait) { fail KeyError { message: "the event tap's run loop source is gone" } }
+    p.drain(c)?
+    true
+}
+
+/// Begins a freeze if one is asked for, or renews the one that is on.
+priv fn Pump.hold(mut p: Pump, c: Control) needs { Cursor, Machine, bloodpad.core.Pointer } {
+    let asked = c.lease.is_asked()
+    // Read once for each freeze: every warp goes back to the same place.
+    let at: Option<(f64, f64)> = if asked { Cursor.position() } else { .None }
+    let now = Machine.now_ns()
+    // After a sleep that began during this turn, the next turn ends the lease before any warp.
+    if p.naps.is_due(Machine.asleep_ns()) { return }
+    if asked {
+        let place: Option<(f64, f64)> = if at is .Some(spot) { .Some((whole(spot.0), whole(spot.1))) } else { .None }
+        c.lease.answer(place, now)
+        p.held_at = now
+    } else if now.saturating_sub(p.held_at) >= RENEW_NS {
+        c.lease.renew(now)
+        p.held_at = now
+    }
+}
+
+/// Handles every queued event.
+priv fn Pump.drain(mut p: Pump, c: Control) needs { Keyboard, Machine, Trackpad, bloodpad.core.Pointer } fails { KeyError } {
+    loop {
+        let got = Keyboard.next(mut p.slot.slice_mut(0, KEY_SLOT_BYTES))
+        if got == 0 { return }
+        let event: Option<KeyEvent> = if got == 1 { KeyEvent.decode(p.slot) } else { .None }
+        let .Some(event) = event else {
+            fail KeyError { message: "the shim's key slot does not have the size Blood expects" }
+        }
+        let now = Machine.now_ns()
+        p.hear(event)
+        let step = p.keys.apply(event)
+        p.publish(c, step, .Resync, event_time(p.slot, now), now)
+        if event is .DisabledByTimeout | .DisabledByUserInput {
+            p.disables += 1
+            p.repair(c, now)
+        }
+    }
+}

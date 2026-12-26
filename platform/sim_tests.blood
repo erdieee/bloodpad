@@ -1,0 +1,306 @@
+/// A pretend Mac for the tests: keyboard, trackpad, pointer and clock. Nothing here touches the real ones.
+namespace bloodpad.platform
+
+priv const MS: u64 = 1_000_000
+/// An arbitrary start, well past zero so that a beat of 0 is stale.
+priv const T0: u64 = 10_000_000_000
+
+pub struct Mac {
+    now: u64 = T0
+    asleep: u64 = 0
+    /// The keys that are really down, and the events still on their way.
+    held: HoldSet = HoldSet {}
+    events: Vec<std.bytes.Bytes>
+    /// Keys that the hardware's flags never show.
+    unread: HoldSet = HoldSet {}
+    /// What our own events add to the hardware's flags, and whether they hide the real keys. macOS should do neither.
+    posted: u64 = 0
+    hides: bool = false
+    esc: bool = false
+    key_downs: u32 = 7
+    tap_refused: bool = false
+    tap_on: bool = false
+    /// The tap can't be turned on.
+    tap_dead: bool = false
+    source_gone: bool = false
+    closes: u64 = 0
+    pad_on: bool = false
+    /// What the trackpad says when it is started.
+    pad_code: i32 = 0
+    pad_starts: u64 = 0
+    /// Stops of the trackpad, and those while the pointer was still held.
+    pad_stops: u64 = 0
+    early_stops: u64 = 0
+    frames: Vec<std.bytes.Bytes>
+    frame: u32 = 0
+    /// Until the next free call.
+    frozen: bool = false
+    /// The last warp and where it went.
+    held_at: u64 = 0
+    spot: ScreenPoint = ScreenPoint {}
+    /// macOS doesn't say where the pointer is.
+    pointer_lost: bool = false
+    calls_fail: bool = false
+    warps: u64 = 0
+    exit: i32 = 0
+    /// It falls asleep while the pump asks for the position.
+    naps_at_position: bool = false
+    /// The haptic engine was closed after the trackpad.
+    late: bool = false
+    /// The taps of `block.blood`: whether they exist, whether the main one is on, and what macOS makes of them.
+    armed: bool = false
+    wants_block: bool = false
+    may_block: bool = true
+    blocks: bool = false
+    owed: u64 = 0
+    taps_opened: u64 = 0
+    taps_closed: u64 = 0
+    taps_refused: bool = false
+    taps_dead: bool = false
+    /// Frees of the pointer while something was still blocked.
+    early_frees: u64 = 0
+    /// Every task gets the same thread.
+    same_thread: bool = false
+    /// How long macOS takes to open the event tap, and to hand out the first frame. For the tests with the real clock.
+    tap_takes_ns: u64 = 0
+    frame_takes_ns: u64 = 0
+}
+
+priv fn mac() -> Shared<Mutex<Mac>> { Shared.new_mutex(Mac { events: [], frames: [] }) }
+
+/// A key event arrives, if the tap is on.
+pub fn Mac.send(mut m: Mac, kind: u32, code: u32) {
+    if !m.tap_on { return }
+    let slot = key_slot(kind, code, flags_of(m.held))
+    slot.put_u64_le(0, m.now)
+    m.events.push(move slot)
+}
+
+/// A hold key goes down or up, and its event arrives.
+pub fn Mac.press(mut m: Mac, key: HoldKey, down: bool) {
+    m.press_unseen(key, down)
+    for facts in KEY_FACTS {
+        if facts.key == key { m.send(12, facts.code) }
+    }
+}
+
+/// The same without its event.
+pub fn Mac.press_unseen(mut m: Mac, key: HoldKey, down: bool) {
+    let bits = if down { m.held.bits | key.bit() } else { m.held.bits & ~key.bit() }
+    m.held = HoldSet { bits }
+}
+
+/// A frame with this many fingers.
+pub fn Mac.touch(mut m: Mac, fingers: u64) {
+    if !m.pad_on || m.frames.len() >= RING_SLOTS { return }
+    m.frame += 1
+    let time = m.frame.to_f64() * 0.008
+    let slot = std.bytes.Bytes.zeroed(SLOT_BYTES)
+    slot.put_u64_le(0, m.now)
+    slot.put_u64_le(8, time.to_bits())
+    slot.put_u32_le(16, m.frame)
+    slot.put_u32_le(20, fingers.to_u32())
+    slot.put_u32_le(24, (fingers * RECORD_BYTES).to_u32())
+    for i in 0..fingers {
+        let bytes = record(m.frame, time, i.to_u32() + 1, 0.25, 0.75)
+        for b in 0..RECORD_BYTES / 4 {
+            slot.put_u32_le(SLOT_HEADER + i * RECORD_BYTES + b * 4, std.bytes.load_u32_le(bytes, b * 4))
+        }
+    }
+    m.frames.push(move slot)
+}
+
+priv fn take_first(mut queue: Vec<std.bytes.Bytes>) -> Option<std.bytes.Bytes> {
+    if queue.is_empty() { .None } else { .Some(queue.remove(0) ?? std.bytes.Bytes.new()) }
+}
+
+/// What the shim's `next` calls do: 1, 0, or -1 for a wrong size.
+priv fn copy_out(first: Option<std.bytes.Bytes>, mut out: [u8]) -> i32 {
+    let .Some(bytes) = first else { return 0 }
+    if bytes.len() != out.len() { return -1 }
+    let from = bytes.view_of()
+    for i in 0..out.len() { out[i] = from[i] }
+    1
+}
+
+/// Time stands still but for the test.
+pub layer Machine.Sim(move m: Shared<Mutex<Mac>>): Machine {
+    fn now_ns() -> u64 { m.with_mutex { mut m => m.now } }
+    fn asleep_ns() -> u64 { m.with_mutex { mut m => m.asleep } }
+    fn sleep_us(us: u32) {}
+    fn exit_now(code: i32) { m.with_mutex { mut m => m.exit = code } }
+    fn thread() -> u64 { 1 }
+}
+
+/// The real clock and real threads, for the tests that run them. It can't end the process.
+pub layer Machine.Real(move m: Shared<Mutex<Mac>>): Machine needs { Timer } {
+    fn now_ns() -> u64 {
+        // The waits of the other layers don't wait, so this keeps the loops from spinning.
+        let _ = Timer.sleep_us(100)
+        let now = Timer.now_ns()
+        m.with_mutex { mut m => m.now = now }
+        now
+    }
+    fn asleep_ns() -> u64 { m.with_mutex { mut m => m.asleep } }
+    fn sleep_us(us: u32) { let _ = Timer.sleep_us(std.num.min(us, 2000)) }
+    fn exit_now(code: i32) { m.with_mutex { mut m => m.exit = code } }
+    fn thread() -> u64 { if m.with_mutex({ mut m => m.same_thread }) { 1 } else { Timer.thread() } }
+}
+
+pub layer Keyboard.Sim(move m: Shared<Mutex<Mac>>): Keyboard {
+    fn open() -> u64 {
+        m.with_mutex { mut m =>
+            m.tap_on = !m.tap_refused
+            if m.tap_on { 5 } else { 0 }
+        }
+    }
+    fn close(tap: u64) {
+        m.with_mutex { mut m =>
+            m.tap_on = false
+            m.closes += 1
+        }
+    }
+    fn turn_on(tap: u64) -> bool {
+        m.with_mutex { mut m =>
+            m.tap_on = !m.tap_dead
+            m.tap_on
+        }
+    }
+    fn is_on(tap: u64) -> bool { m.with_mutex { mut m => m.tap_on } }
+    fn wait(timeout_ns: u64) -> bool { !m.with_mutex({ mut m => m.source_gone }) }
+    fn next(mut out: [u8]) -> i32 { copy_out(m.with_mutex({ mut m => take_first(mut m.events) }), mut out) }
+    fn flags() -> u64 { m.with_mutex { mut m => if m.hides { m.posted } else { flags_of(HoldSet { bits: m.held.bits & ~m.unread.bits }) | m.posted } } }
+    fn is_esc_down() -> bool { m.with_mutex { mut m => m.esc } }
+    fn is_down(key: HoldKey) -> bool { m.with_mutex { mut m => m.held.contains(key) } }
+    fn key_downs() -> u32 { m.with_mutex { mut m => m.key_downs } }
+}
+
+/// Takes its time to open the tap.
+pub layer Keyboard.Slow(move m: Shared<Mutex<Mac>>): Keyboard needs { Keyboard, Machine } {
+    fn open() -> u64 {
+        linger(m.with_mutex({ mut m => m.tap_takes_ns }))
+        Keyboard.open()
+    }
+    ..
+}
+
+/// Takes its time over the first frame.
+pub layer Trackpad.Slow(move m: Shared<Mutex<Mac>>): Trackpad needs { Machine, Trackpad } {
+    fn next(mut out: [u8]) -> i32 {
+        linger(m.with_mutex({ mut m => std.mem.replace(mut m.frame_takes_ns, 0) }))
+        Trackpad.next(mut out)
+    }
+    ..
+}
+
+/// However short a single sleep is.
+priv fn linger(ns: u64) needs { Machine } {
+    if ns == 0 { return }
+    let until = Machine.now_ns() + ns
+    while Machine.now_ns() < until { Machine.sleep_us(1000) }
+}
+
+pub layer Trackpad.Sim(move m: Shared<Mutex<Mac>>): Trackpad {
+    fn start() -> i32 {
+        m.with_mutex { mut m =>
+            m.pad_starts += 1
+            m.pad_on = m.pad_code == 0
+            m.pad_code
+        }
+    }
+    fn stop() {
+        m.with_mutex { mut m =>
+            m.pad_on = false
+            m.pad_stops += 1
+            if m.frozen { m.early_stops += 1 }
+        }
+    }
+    fn is_running() -> bool { m.with_mutex { mut m => m.pad_on } }
+    fn bell() -> u64 { 0 }
+    fn ring() {}
+    fn wait(seen: u64, timeout_ns: u64) {}
+    fn next(mut out: [u8]) -> i32 { copy_out(m.with_mutex({ mut m => take_first(mut m.frames) }), mut out) }
+    fn dropped() -> u64 { 0 }
+}
+
+pub layer Cursor.Sim(move m: Shared<Mutex<Mac>>): Cursor {
+    fn position() -> Option<(f64, f64)> {
+        m.with_mutex { mut m =>
+            if m.naps_at_position { m.asleep += 3000 * MS }
+        }
+        if m.with_mutex({ mut m => m.pointer_lost }) { .None } else { .Some((100.75, 200.25)) }
+    }
+}
+
+pub layer bloodpad.core.Pointer.Sim(move m: Shared<Mutex<Mac>>): bloodpad.core.Pointer {
+    fn hold(x: f64, y: f64) -> i32 {
+        m.with_mutex { mut m =>
+            if !m.calls_fail {
+                m.frozen = true
+                m.held_at = m.now
+                m.spot = ScreenPoint { x, y }
+                m.warps += 1
+            }
+            if m.calls_fail { 1000 } else { 0 }
+        }
+    }
+    fn free() -> i32 {
+        m.with_mutex { mut m =>
+            if m.blocks { m.early_frees += 1 }
+            if !m.calls_fail { m.frozen = false }
+            if m.calls_fail { 1000 } else { 0 }
+        }
+    }
+}
+
+/// Always there, and watches the order at the end.
+pub layer Haptics.Sim(move m: Shared<Mutex<Mac>>): Haptics {
+    fn find() -> Option<HapticEngine> { .Some(HapticEngine { actuator: 7 }) }
+    fn open(engine: HapticEngine) -> i32 { 0 }
+    fn tick(engine: HapticEngine, id: u32) -> i32 { 0 }
+    fn close(engine: HapticEngine) -> i32 {
+        m.with_mutex { mut m => m.late = m.pad_stops > 0 }
+        0
+    }
+    fn free(engine: HapticEngine) {}
+}
+
+pub layer Haptics.None: Haptics {
+    fn find() -> Option<HapticEngine> { .None }
+    fn open(engine: HapticEngine) -> i32 { 0 }
+    fn tick(engine: HapticEngine, id: u32) -> i32 { 0 }
+    fn close(engine: HapticEngine) -> i32 { 0 }
+    fn free(engine: HapticEngine) {}
+}
+
+/// Goes by `Mac` alone. The real rules are tested in `block_tests.blood`.
+pub layer Gate.Sim(move m: Shared<Mutex<Mac>>): Gate {
+    fn is_armed() -> bool { m.with_mutex { mut m => m.armed } }
+    fn is_blocking() -> bool { m.with_mutex { mut m => m.blocks } }
+    fn set_blocking(on: bool) { m.with_mutex { mut m => m.blocks = on } }
+    fn switch_main(on: bool) {}
+    fn switch_leftover(on: bool) {}
+    fn leftover_is_on() -> bool { false }
+    fn owed() -> u64 { m.with_mutex { mut m => m.owed } }
+    fn forget_owed() { m.with_mutex { mut m => m.owed = 0 } }
+}
+
+pub layer Blocker.Sim(move m: Shared<Mutex<Mac>>): Blocker {
+    fn open() -> bool {
+        m.with_mutex { mut m =>
+            m.armed = !m.taps_refused
+            if m.armed { m.taps_opened += 1 }
+            m.armed
+        }
+    }
+    fn wait(timeout_ns: u64) -> bool { !m.with_mutex({ mut m => m.taps_dead }) }
+    fn disarm() {
+        m.with_mutex { mut m =>
+            m.armed = false
+            m.blocks = false
+            m.owed = 0
+        }
+    }
+    fn report() -> BlockReport { BlockReport {} }
+    fn close() { m.with_mutex { mut m => m.taps_closed += 1 } }
+}

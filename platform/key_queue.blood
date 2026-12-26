@@ -1,0 +1,46 @@
+/// The changes of the hold keys on their way from the pump to the touch task, each with its own time and in order.
+/// One writer, one reader, no lock: neither can hold up the other.
+namespace bloodpad.platform
+
+priv const CHANGES: u64 = 64
+/// In the place of the held keys: another key was pressed. `HoldSet` doesn't use this bit.
+priv const OTHER_KEY: u16 = 0x8000
+
+pub struct KeyQueue {
+    /// `Lease.keys_id`, and the time in ns.
+    priv ids: Vec<Atomic<u64>>
+    priv times: Vec<Atomic<u64>>
+    priv written: Atomic<u64>
+    priv read: Atomic<u64>
+}
+
+pub fn KeyQueue.new() -> KeyQueue {
+    KeyQueue {
+        ids: Vec.zeroed_atomic_u64(CHANGES), times: Vec.zeroed_atomic_u64(CHANGES), written: Atomic.new<u64>(0), read: Atomic.new<u64>(0),
+    }
+}
+
+/// Pump only. False if there is no room.
+pub fn KeyQueue.push(q: KeyQueue, id: u64, at_ns: u64) -> bool {
+    let at = q.written.load(.SeqCst)
+    if at.saturating_sub(q.read.load(.SeqCst)) >= CHANGES { return false }
+    let ids: [Atomic<u64>] = q.ids.view_of()
+    let times: [Atomic<u64>] = q.times.view_of()
+    ids[at % CHANGES].store(id, .SeqCst)
+    times[at % CHANGES].store(at_ns, .SeqCst)
+    q.written.store(at + 1, .SeqCst)
+    true
+}
+
+/// Touch task only.
+pub fn KeyQueue.next(q: KeyQueue) -> Option<(u64, u64)> {
+    let at = q.read.load(.SeqCst)
+    if at == q.written.load(.SeqCst) { return .None }
+    let ids: [Atomic<u64>] = q.ids.view_of()
+    let times: [Atomic<u64>] = q.times.view_of()
+    let change = (ids[at % CHANGES].load(.SeqCst), times[at % CHANGES].load(.SeqCst))
+    q.read.store(at + 1, .SeqCst)
+    .Some(change)
+}
+
+pub fn KeyQueue.is_empty(q: KeyQueue) -> bool { q.read.load(.SeqCst) == q.written.load(.SeqCst) }

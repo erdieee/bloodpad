@@ -1,0 +1,80 @@
+/// The haptic engine with fakes. Nothing here ticks.
+namespace bloodpad.platform
+
+/// The calls a fake got, one digit each.
+priv fn log_call(calls: Shared<Atomic<u64>>, digit: u64) {
+    calls.with { c => c.store(c.load(.SeqCst) * 10 + digit, .SeqCst) }
+}
+
+/// Logs open as 1, a tick as its id, close as 8 and free as 9.
+priv layer Haptics.Logged(found: bool, opens: i32, ticks: i32, closes: i32, move calls: Shared<Atomic<u64>>): Haptics {
+    fn find() -> Option<HapticEngine> { if found { .Some(HapticEngine { actuator: 7 }) } else { .None } }
+    fn open(engine: HapticEngine) -> i32 {
+        log_call(calls, 1)
+        opens
+    }
+    fn tick(engine: HapticEngine, id: u32) -> i32 {
+        log_call(calls, id.to_u64())
+        ticks
+    }
+    fn close(engine: HapticEngine) -> i32 {
+        log_call(calls, 8)
+        closes
+    }
+    fn free(engine: HapticEngine) { log_call(calls, 9) }
+}
+
+/// The calls made by one tick and a close, and how many ticks were sent.
+priv fn try_tick(found: bool, opens: i32, ticks: i32, closes: i32) -> (u64, u64) {
+    let calls = Shared.new(Atomic.new<u64>(0))
+    let t = Ticker.new(4)
+    provide { Haptics.Logged(found, opens, ticks, closes, calls.share()) } {
+        t.tick(5_000_000_000)
+        t.close()
+        t.close()
+    }
+    let made = calls.with { c => c.load(.SeqCst) }
+    Shared.release(move calls)
+    assert t.sent + t.failed == 1 && !t.is_open()
+    (made, t.sent)
+}
+
+test "one tick, and the engine is always closed and freed" {
+    let bad: i32 = 0xe000_02c5u32.to_i32()
+    assert try_tick(true, 0, 0, 0) == (1489, 1)
+    assert try_tick(false, 0, 0, 0) == (0, 0)
+    assert try_tick(true, bad, 0, 0) == (19, 0)
+    assert try_tick(true, 0, bad, 0) == (1489, 0)
+    assert try_tick(true, 0, 0, bad) == (1489, 1)
+}
+
+test "the engine stays open between ticks, and is opened again at most once a second" {
+    let calls = Shared.new(Atomic.new<u64>(0))
+    let t = Ticker.new(6)
+    let start: u64 = 5_000_000_000
+    provide { Haptics.Logged(true, 0, 0, 0, calls.share()) } {
+        t.open(start)
+        for i in 0u64..3 { t.tick(start + i) }
+        // The last tick needs its time.
+        assert t.rest_ns(start + 2) == 100_000_000 && t.rest_ns(start + 60_000_002) == 40_000_000
+        assert t.rest_ns(start + 200_000_000) == 0
+        t.close()
+        assert t.rest_ns(start + 2) == 0
+        // Closed after sleep: too early, then again.
+        t.tick(start + 10)
+        t.tick(start + 1_000_000_000)
+    }
+    assert calls.with { c => c.load(.SeqCst) } == 16_668_916 && t.sent == 4 && t.failed == 1
+    Shared.release(move calls)
+}
+
+test "only known tick ids" {
+    for id in TICK_IDS { assert Ticker.new(id).id == id }
+    for id in [0u32, 7, 14, 17, 4_294_967_295] { assert Ticker.new(id).id == DEFAULT_TICK }
+}
+
+pub layer Access.Fake(listen: bool, post: bool): Access {
+    fn can_listen() -> bool { listen }
+    fn can_post() -> bool { post }
+    fn can_block() -> bool { post }
+}

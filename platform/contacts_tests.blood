@@ -1,0 +1,209 @@
+/// Synthetic bytes only: these tests say nothing about what a real trackpad sends.
+namespace bloodpad.platform
+
+/// One record in the assumed layout. The number at `FINGER_AT` is 100 more than `path`.
+priv fn record(frame: u32, timestamp: f64, path: u32, x: f32, y: f32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(RECORD_BYTES)
+    b.put_u32_le(FRAME_AT, frame)
+    b.put_u64_le(TIMESTAMP_AT, timestamp.to_bits())
+    b.put_u32_le(STATE_AT, 4)
+    b.put_u32_le(PATH_AT, path)
+    b.put_u32_le(FINGER_AT, path + 100)
+    b.put_u32_le(X_AT, x.to_bits())
+    b.put_u32_le(Y_AT, y.to_bits())
+    b.put_u32_le(SIZE_AT, (0.75f32).to_bits())
+    b.put_u32_le(FORCE_AT, (120.0f32).to_bits())
+    b.put_u32_le(ANGLE_AT, (1.25f32).to_bits())
+    b.put_u32_le(MAJOR_AT, (9.5f32).to_bits())
+    b.put_u32_le(MINOR_AT, (7.25f32).to_bits())
+    b.put_u32_le(DENSITY_AT, (1.5f32).to_bits())
+    b
+}
+
+priv fn records(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_bytes(record(7, 12.5, i.to_u32(), 0.25, 0.5)) }
+    b
+}
+
+priv fn header(count: i32, copied: u64) -> Header {
+    Header { arrival_ns: 1000, timestamp: 12.5, frame: 7, count, copied }
+}
+
+priv fn checked(h: Header, raw: [u8]) -> Evidence {
+    let e = Evidence {}
+    e.check(h, raw)
+    e
+}
+
+test "decodes a contact" {
+    let raw = records(2)
+    let .Some(r) = Record.decode(raw, 1) else { assert false; return }
+    assert r.frame == 7 && r.timestamp == 12.5
+    assert r.path == 1 && r.finger == 101 && r.state == 4
+    assert r.x == 0.25 && r.y == 0.5
+    assert r.size == 0.75 && r.density == 1.5
+    assert r.major == 9.5 && r.minor == 7.25
+    assert r.force == 120.0 && r.angle == 1.25
+}
+
+test "a plain contact counts y from the top" {
+    // Next to the keyboard on the left, then the edge next to the user on the right.
+    for (x, y, want_x, want_y) in [
+        (0.0f32, 1.0f32, 0.0f64, 0.0f64), (1.0, 0.0, 1.0, 1.0), (0.25, 0.75, 0.25, 0.25), (-0.04, 1.04, 0.0, 0.0),
+        (1.04, -0.04, 1.0, 1.0),
+    ] {
+        let .Some(r) = Record.decode(record(7, 12.5, 3, x, y), 0) else { assert false; return }
+        let .Some(c) = Contact.from_record(r) else { assert false; return }
+        assert c.x == want_x && c.y == want_y && c.id == 3 && c.path == 3 && c.finger == 103
+        assert c.size == 0.75 && c.major == 9.5 && c.minor == 7.25 && c.angle == 1.25 && c.density == 1.5 && c.force == 120.0
+    }
+}
+
+test "a contact with impossible numbers is no contact" {
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    for (x, y) in [(nan, 0.5f32), (0.5f32, nan), (1.5, 0.5), (0.5, -0.5), (std.f32.from_bits(0x7f80_0000), 0.5)] {
+        let .Some(r) = Record.decode(record(7, 12.5, 3, x, y), 0) else { assert false; return }
+        assert Contact.from_record(r) is .None
+    }
+    for at in [SIZE_AT, FORCE_AT, ANGLE_AT, MAJOR_AT, MINOR_AT, DENSITY_AT] {
+        let b = record(7, 12.5, 3, 0.5, 0.5)
+        b.put_u32_le(at, nan.to_bits())
+        let .Some(r) = Record.decode(b, 0) else { assert false; return }
+        assert Contact.from_record(r) is .None
+    }
+}
+
+test "only the touching states count as a touch" {
+    for state in 0u32..8 {
+        let b = record(7, 12.5, 3, 0.5, 0.5)
+        b.put_u32_le(STATE_AT, state)
+        let .Some(r) = Record.decode(b, 0) else { assert false; return }
+        assert r.is_touching() == (state == 3 || state == 4)
+    }
+}
+
+test "truncated records are not decoded" {
+    let raw = records(2)
+    let short = raw.view_of()[..RECORD_BYTES * 2 - 1]
+    assert record_count(short) == 1
+    assert Record.decode(short, 0) is .Some(_)
+    assert Record.decode(short, 1) is .None
+    assert Record.decode(raw.view_of()[..0], 0) is .None
+    assert checked(header(2, RECORD_BYTES * 2 - 1), short).length == Tally { ok: 0, bad: 1 }
+}
+
+test "slot header" {
+    let slot = std.bytes.Bytes.zeroed(SLOT_BYTES)
+    slot.put_u64_le(0, 99)
+    slot.put_u64_le(8, (12.5f64).to_bits())
+    slot.put_u32_le(16, 7)
+    slot.put_u32_le(20, 2)
+    slot.put_u32_le(24, 192)
+    let .Some(h) = Header.decode(slot) else { assert false; return }
+    assert h.arrival_ns == 99 && h.timestamp == 12.5
+    assert h.frame == 7 && h.count == 2 && h.copied == 192
+    assert Header.decode(slot.view_of()[..SLOT_HEADER - 1]) is .None
+    assert Header.decode(slot.view_of()[..SLOT_HEADER + 191]) is .None
+}
+
+test "matching frames are consistent" {
+    let e = checked(header(2, 192), records(2))
+    assert e.length == Tally { ok: 1, bad: 0 }
+    assert e.frame == Tally { ok: 1, bad: 0 }
+    assert e.timestamp == Tally { ok: 1, bad: 0 }
+    assert e.stride == Tally { ok: 1, bad: 0 }
+    assert e.position == Tally { ok: 2, bad: 0 }
+    assert e.repeat_min == 96 && e.repeat_max == 96
+    assert e.verdict() == .Consistent
+}
+
+test "one finger cannot prove the stride" {
+    assert checked(header(1, 96), records(1)).verdict() == .NeedsTwoFingers
+    assert checked(header(0, 0), records(0)).verdict() == .NoTouches
+}
+
+test "a bad length is reported even when no record can be checked" {
+    for count in [-1i32, 2] {
+        assert checked(header(count, 0), records(0)).verdict() == .Contradicted
+        let c = LayoutCheck {}
+        assert !c.passes(header(count, 0), records(0)) && c.problem().contains("can't read the trackpad")
+    }
+}
+
+test "a wrong frame, time, position or float is a mismatch" {
+    let late = checked(header(1, 96), record(8, 12.5, 0, 0.25, 0.5))
+    assert late.frame.bad == 1 && late.timestamp.bad == 0
+    let early = checked(header(1, 96), record(7, 12.0, 0, 0.25, 0.5))
+    assert early.timestamp.bad == 1 && early.frame.bad == 0
+    let outside = checked(header(1, 96), record(7, 12.5, 0, 1.5, 0.5))
+    assert outside.position.bad == 1
+    let nan = checked(header(1, 96), record(7, 12.5, 0, std.f32.from_bits(0x7fc0_0000), 0.5))
+    assert nan.finite.bad == 1 && nan.position.bad == 1
+    assert late.verdict() == .Contradicted && early.verdict() == .Contradicted
+    assert outside.verdict() == .Contradicted && nan.verdict() == .Contradicted
+}
+
+/// Two records of 104 bytes, cut where the shim stops copying.
+priv fn wider_records() -> std.bytes.Bytes {
+    let raw = record(7, 12.5, 0, 0.25, 0.5)
+    raw.push_bytes([0u8; 8])
+    raw.push_bytes(record(7, 12.5, 1, 0.25, 0.5).view_of()[..88])
+    raw
+}
+
+test "a different real stride is noticed and measured" {
+    let e = checked(header(2, 192), wider_records())
+    assert e.stride == Tally { ok: 0, bad: 1 }
+    assert e.repeat_min == 104 && e.repeat_max == 104
+    assert e.verdict() == .Contradicted
+    let c = LayoutCheck {}
+    assert !c.passes(header(2, 192), wider_records()) && c.problem().contains("records of 104 bytes, not 96")
+}
+
+test "too many fingers are clipped, not overrun" {
+    let e = checked(header(20, MAX_FINGERS * RECORD_BYTES), records(MAX_FINGERS))
+    assert e.clipped == 1
+    assert e.length == Tally { ok: 1, bad: 0 }
+    assert e.stride.ok == MAX_FINGERS - 1
+    assert record_count(records(20)) == MAX_FINGERS
+    assert Record.decode(records(20), MAX_FINGERS) is .None
+    assert checked(header(-1, 0), records(0)).length.bad == 1
+}
+
+test "the layout check is strict at first, and always about what the callback said" {
+    let odd = record(7, 12.5, 0, 1.5, 0.5)
+    let c = LayoutCheck {}
+    assert c.passes(header(0, 0), records(0)) && !c.passes(header(1, 96), odd)
+    // Wrong once is wrong for good.
+    assert !c.passes(header(1, 96), records(1))
+
+    let c = LayoutCheck {}
+    for _i in 0..LAYOUT_FRAMES { assert c.passes(header(1, 96), records(1)) }
+    assert c.passes(header(1, 96), odd) && c.passes(header(1, 96), records(1))
+    assert !c.passes(header(1, 96), record(8, 12.5, 0, 0.25, 0.5)) && !c.passes(header(1, 96), records(1))
+}
+
+test "no bytes at all can trap the decoder" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let decoded: u64 = 0
+    for _round in 0..200 {
+        let slot = std.bytes.Bytes.zeroed(rng.below(SLOT_BYTES + 1))
+        for i in 0..slot.len() / 4 {
+            if rng.below(3) > 0 { slot.put_u32_le(i * 4, rng.below(0x1_0000_0000).to_u32()) }
+        }
+        // Mostly a length that fits, so that the rest is reached.
+        if slot.len() >= SLOT_HEADER && rng.below(4) > 0 { slot.put_u32_le(24, rng.below(slot.len() - SLOT_HEADER + 1).to_u32()) }
+        let .Some(h) = Header.decode(slot) else { continue }
+        let raw = slot.view_range(SLOT_HEADER, SLOT_HEADER + h.copied)
+        let c = LayoutCheck {}
+        let _ = c.passes(h, raw)
+        for i in 0..MAX_FINGERS + 1 {
+            let .Some(r) = Record.decode(raw, i) else { continue }
+            let .Some(contact) = Contact.from_record(r) else { continue }
+            assert contact.x >= 0.0 && contact.x <= 1.0 && contact.y >= 0.0 && contact.y <= 1.0
+            decoded += 1
+        }
+    }
+    assert decoded > 0
+}

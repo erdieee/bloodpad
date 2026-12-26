@@ -1,0 +1,120 @@
+/// The trackpad's frames, from the shim's ring.
+namespace bloodpad.platform
+
+/// shim.c. The contact callback stays inside it and never enters Blood.
+pub shareable extern service TouchShim {
+    fn start() -> i32 = "bp_touch_start"
+    fn stop() = "bp_touch_stop"
+    fn running() -> bool = "bp_touch_running"
+    fn bell() -> u64 = "bp_touch_bell"
+    fn ring() = "bp_touch_ring"
+    fn wait(seen: u64, timeout_ns: u64) = "bp_touch_wait"
+    fn next(mut out: [u8]) -> i32 = "bp_touch_next"
+    fn dropped() -> u64 = "bp_touch_dropped"
+}
+
+pub shareable service Trackpad {
+    /// 0, or a code for `start_error`.
+    fn start() -> i32
+    /// Can block: always free the pointer first.
+    fn stop()
+    fn is_running() -> bool
+    /// Counts the reasons to wake the touch task: read it, look for work, then `wait` with what you read.
+    fn bell() -> u64
+    fn ring()
+    fn wait(seen: u64, timeout_ns: u64)
+    /// Copies the next frame. 1 for a frame, 0 for none, below 0 if `out` has the wrong size.
+    fn next(mut out: [u8]) -> i32
+    /// Frames lost because nobody read them in time.
+    fn dropped() -> u64
+}
+
+pub layer Trackpad.Live: Trackpad needs { TouchShim } {
+    fn start() -> i32 { TouchShim.start() }
+    fn stop() { TouchShim.stop() }
+    fn is_running() -> bool { TouchShim.running() }
+    fn bell() -> u64 { TouchShim.bell() }
+    fn ring() { TouchShim.ring() }
+    fn wait(seen: u64, timeout_ns: u64) { TouchShim.wait(seen, timeout_ns) }
+    fn next(mut out: [u8]) -> i32 { TouchShim.next(mut out) }
+    fn dropped() -> u64 { TouchShim.dropped() }
+}
+
+/// `SLOTS` in shim.c: the most frames that can be waiting.
+pub const RING_SLOTS: u64 = 256
+
+priv const TOUCH_SYMBOLS: [str; 7] = [
+    "MTDeviceCreateDefault", "MTRegisterContactFrameCallback", "MTUnregisterContactFrameCallback",
+    "MTDeviceStart", "MTDeviceStop", "MTDeviceRelease", "MTDeviceIsRunning",
+]
+
+/// What a nonzero result of `Trackpad.start` means.
+pub fn start_error(code: i32) -> str {
+    match code {
+        1 => "the trackpad is already started"
+        2 => "MultitouchSupport.framework could not be loaded"
+        3 => "no trackpad was found (MTDeviceCreateDefault returned NULL)"
+        4 => "the trackpad refused to start (MTDeviceStart failed)"
+        _ => {
+            let index = code.to_i64() - 10
+            if index >= 0 && index < 7 {
+                "MultitouchSupport has no symbol ${TOUCH_SYMBOLS[index.to_u64()]}"
+            } else {
+                "unknown shim error $code"
+            }
+        }
+    }
+}
+
+priv const PAD_RETRY_NS: u64 = 1_000_000_000
+
+/// Starts the trackpad again after sleep, and once a second while it isn't running. A freeze ends first.
+@derive(Copy)
+pub struct Pad {
+    priv naps: Naps
+    /// It has to be started again, and counts as lost until that has worked.
+    priv due: bool = false
+    /// The last turn already said so.
+    priv announced: bool = false
+    priv retry_at: u64 = 0
+    priv off: bool = false
+}
+
+/// What a turn of the touch task finds. `held` is whether a freeze still has to end.
+@derive(Copy)
+priv struct PadState {
+    priv woke: bool = false
+    priv running: bool = true
+    priv held: bool = false
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum PadStep { Fine, Lost, Restart }
+
+pub fn Pad.new(asleep: u64) -> Pad { Pad { naps: Naps.new(asleep) } }
+
+/// What to do this turn. The pump or the watchdog ends a freeze when they see that the device is lost. The restart
+/// waits for that, and for the turn after the loss was first announced.
+pub fn Pad.step(mut p: Pad, s: PadState, now: u64) -> PadStep {
+    if s.woke { p.retry_at = now }
+    if s.woke || !s.running { p.due = true }
+    if !p.due { return .Fine }
+    if !p.announced || s.held || now < p.retry_at {
+        p.announced = true
+        return .Lost
+    }
+    .Restart
+}
+
+/// Starts the trackpad again. Returns a note if something changed. MTDeviceStop can block; then the touch beat goes
+/// stale and nothing can freeze.
+pub fn Pad.restart(mut p: Pad, now: u64) -> Option<bloodpad.core.Lease.Note> needs { Trackpad } {
+    p.retry_at = now + PAD_RETRY_NS
+    let was_off = p.off
+    Trackpad.stop()
+    p.off = Trackpad.start() != 0
+    p.due = p.off
+    p.announced = p.off
+    if !p.off { return .Some(.TouchBack) }
+    if was_off { .None } else { .Some(.TouchOff) }
+}

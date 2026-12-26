@@ -1,0 +1,46 @@
+/// Holding the pointer still, and reading where it is.
+namespace bloodpad.platform
+
+/// CGPoint: global display coordinates, with y growing downwards.
+@repr(C)
+@derive(Copy)
+pub struct ScreenPoint {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+/// `move` passes the struct by value.
+pub shareable extern service CursorSystem {
+    fn warp(move at: ScreenPoint) -> i32 = "CGWarpMouseCursorPosition"
+    fn event_new(source: u64) -> u64 = "CGEventCreate"
+    fn location(event: u64) -> ScreenPoint = "CGEventGetLocation"
+    fn event_free(event: u64) = "CFRelease"
+}
+
+/// Puts the pointer back where it was. WindowServer ignores the trackpad for 0.25 s after each warp, so the freeze has
+/// to be renewed, and wears off by itself. Letting go therefore needs no call that could fail or hang: not warping any
+/// more is all there is. A process stopped in the middle of a freeze showed that (DECISIONS.md): it made no
+/// call at all, and the pointer moved again after 0.2 s.
+pub layer bloodpad.core.Pointer.Warp: bloodpad.core.Pointer needs { CursorSystem } {
+    fn hold(x: f64, y: f64) -> i32 { CursorSystem.warp(ScreenPoint { x, y }) }
+    fn free() -> i32 { 0 }
+}
+
+pub shareable service Cursor {
+    /// Where the pointer is, or `None` if macOS doesn't say.
+    fn position() -> Option<(f64, f64)>
+}
+
+pub layer Cursor.Live: Cursor needs { CursorSystem } {
+    fn position() -> Option<(f64, f64)> {
+        // This event is created here and never posted.
+        let event = CursorSystem.event_new(0)
+        if event == 0 { return .None }
+        let at = CursorSystem.location(event)
+        CursorSystem.event_free(event)
+        .Some((at.x, at.y))
+    }
+}
+
+/// CGWarpMouseCursorPosition drops the fraction, so a held pointer sits at a whole point.
+priv fn whole(v: f64) -> f64 { v.to_i64().to_f64() }

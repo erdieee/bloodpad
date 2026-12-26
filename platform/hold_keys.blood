@@ -1,0 +1,272 @@
+/// Decodes the shim's modifier events and decides which hold keys are down. Pure: no tap, no clock, no output.
+///
+/// Only a key-down event can make a key "held". Everything uncertain makes it "not held", because a wrong "held"
+/// would later mean a frozen pointer.
+///
+/// All of them were recognised on a MacBook, which has no right Ctrl (DECISIONS.md). That one takes its numbers from the
+/// same headers.
+///
+/// `fn` is different: it has no left and right, so no device bit, and its flag is less trustworthy. NX_SECONDARYFNMASK
+/// is also set in the events of arrow and function keys. If the state read by the resync does that too, a missed key-up
+/// of fn stays unseen while such a key is down; the limits of the lease then end the freeze. macOS may also use a press
+/// of fn itself (input source, emoji, dictation). Neither was tried on hardware.
+namespace bloodpad.platform
+
+/// `KeySlot` in shim.c.
+pub const KEY_SLOT_BYTES: u64 = 24
+
+/// The keys that can hold a layer open. Caps Lock is not one: it is a switch, not a key that is held.
+@derive(Copy, Eq, std.Show)
+pub enum HoldKey { LeftCmd, RightCmd, LeftOption, RightOption, LeftShift, RightShift, LeftControl, RightControl, Fn }
+
+/// One hold key. `code` is from HIToolbox/Events.h (kVK_*). `side` is the device-dependent bit of this very key and
+/// `kind` the documented bit of both sides together, from IOKit/hidsystem/IOLLEvent.h (NX_DEVICE*KEYMASK and
+/// NX_*MASK; CGEventTypes.h defines kCGEventFlagMask* as the latter).
+@derive(Copy)
+priv struct KeyFacts {
+    priv key: HoldKey
+    priv code: u32
+    priv side: u64
+    priv kind: u64
+}
+
+pub const HOLD_KEYS: u64 = 9
+
+/// In the order of `HoldKey`.
+priv const KEY_FACTS: [KeyFacts; 9] = [
+    // kVK_Command, NX_DEVICELCMDKEYMASK, NX_COMMANDMASK
+    KeyFacts { key: .LeftCmd, code: 0x37, side: 0x0008, kind: 0x10_0000 },
+    // kVK_RightCommand, NX_DEVICERCMDKEYMASK
+    KeyFacts { key: .RightCmd, code: 0x36, side: 0x0010, kind: 0x10_0000 },
+    // kVK_Option, NX_DEVICELALTKEYMASK, NX_ALTERNATEMASK
+    KeyFacts { key: .LeftOption, code: 0x3a, side: 0x0020, kind: 0x08_0000 },
+    // kVK_RightOption, NX_DEVICERALTKEYMASK
+    KeyFacts { key: .RightOption, code: 0x3d, side: 0x0040, kind: 0x08_0000 },
+    // kVK_Shift, NX_DEVICELSHIFTKEYMASK, NX_SHIFTMASK
+    KeyFacts { key: .LeftShift, code: 0x38, side: 0x0002, kind: 0x02_0000 },
+    // kVK_RightShift, NX_DEVICERSHIFTKEYMASK
+    KeyFacts { key: .RightShift, code: 0x3c, side: 0x0004, kind: 0x02_0000 },
+    // kVK_Control, NX_DEVICELCTLKEYMASK, NX_CONTROLMASK
+    KeyFacts { key: .LeftControl, code: 0x3b, side: 0x0001, kind: 0x04_0000 },
+    // kVK_RightControl, NX_DEVICERCTLKEYMASK
+    KeyFacts { key: .RightControl, code: 0x3e, side: 0x2000, kind: 0x04_0000 },
+    // kVK_Function, NX_SECONDARYFNMASK
+    KeyFacts { key: .Fn, code: 0x3f, side: 0x80_0000, kind: 0x80_0000 },
+]
+
+/// A set of hold keys.
+@derive(Copy, Eq, std.Show)
+pub struct HoldSet { pub bits: u16 = 0 }
+
+pub fn HoldKey.index(key: HoldKey) -> u64 {
+    match key {
+        .LeftCmd => 0
+        .RightCmd => 1
+        .LeftOption => 2
+        .RightOption => 3
+        .LeftShift => 4
+        .RightShift => 5
+        .LeftControl => 6
+        .RightControl => 7
+        .Fn => 8
+    }
+}
+
+pub fn HoldKey.bit(key: HoldKey) -> u16 { (1u64 << key.index()).to_u16() }
+
+pub fn HoldSet.of(keys: [HoldKey]) -> HoldSet {
+    let set = HoldSet {}
+    for key in keys { set = set.with(key) }
+    set
+}
+
+pub fn HoldSet.with(s: HoldSet, key: HoldKey) -> HoldSet { HoldSet { bits: s.bits | key.bit() } }
+
+pub fn HoldSet.contains(s: HoldSet, key: HoldKey) -> bool { s.bits & key.bit() != 0 }
+
+pub fn HoldSet.is_empty(s: HoldSet) -> bool { s.bits == 0 }
+
+/// The keys that CGEventFlags says are down: a key needs both its own bit and the bit of its kind.
+pub fn HoldSet.from_flags(flags: u64) -> HoldSet {
+    let set = HoldSet {}
+    for facts in KEY_FACTS {
+        if flags & facts.side != 0 && flags & facts.kind != 0 { set = set.with(facts.key) }
+    }
+    set
+}
+
+/// Whether each kind's bit is set exactly when one of its sides is.
+priv fn flags_agree(flags: u64) -> bool {
+    for facts in KEY_FACTS {
+        let sides: u64 = 0
+        for other in KEY_FACTS {
+            if other.kind == facts.kind { sides = sides | other.side }
+        }
+        if (flags & sides != 0) != (flags & facts.kind != 0) { return false }
+    }
+    true
+}
+
+/// `key` is `None` for any other key, Caps Lock included: its keycode goes no further.
+@derive(Copy, Eq, std.Show)
+pub enum KeyEvent {
+    Modifier { key: Option<HoldKey>, down: HoldSet, agree: bool }
+    DisabledByTimeout
+    DisabledByUserInput
+    Unknown
+}
+
+/// The event in a slot, or `None` when the slot has the wrong size.
+pub fn KeyEvent.decode(slot: [u8]) -> Option<KeyEvent> {
+    if slot.len() != KEY_SLOT_BYTES { return .None }
+    let flags = std.bytes.load_u64_le(slot, 8)
+    let code = std.bytes.load_u32_le(slot, 20)
+    .Some(match std.bytes.load_u32_le(slot, 16) {
+        // kCGEventFlagsChanged, kCGEventTapDisabledByTimeout and kCGEventTapDisabledByUserInput in CGEventTypes.h.
+        12 => {
+            let key: Option<HoldKey> = .None
+            for facts in KEY_FACTS {
+                if facts.code == code { key = .Some(facts.key) }
+            }
+            KeyEvent.Modifier { key, down: HoldSet.from_flags(flags), agree: flags_agree(flags) }
+        }
+        0xffff_fffe => .DisabledByTimeout
+        0xffff_ffff => .DisabledByUserInput
+        _ => .Unknown
+    })
+}
+
+/// An event older than this is not believed: its time must be on another clock.
+priv const OLDEST_EVENT_NS: u64 = 1_000_000_000
+
+/// When the event in a slot happened, on the clock of `Machine.now_ns`. Its own timestamp is on that clock already
+/// (measured for the keyboard, DECISIONS.md). `now` stands in for one that can't be right, such as 0.
+pub fn event_time(slot: [u8], now: u64) -> u64 {
+    if slot.len() != KEY_SLOT_BYTES { return now }
+    let at = std.bytes.load_u64_le(slot, 0)
+    if at > now || now - at > OLDEST_EVENT_NS { now } else { at }
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct Tally {
+    pub ok: u64 = 0
+    pub bad: u64 = 0
+}
+
+pub fn Tally.note(mut t: Tally, pass: bool) {
+    if pass { t.ok += 1 } else { t.bad += 1 }
+}
+
+/// What happened to the keys. `released` means "no longer trusted to be held" without a key-up event.
+@derive(Copy, Eq, std.Show)
+pub struct Step {
+    pub down: HoldSet = HoldSet {}
+    pub up: HoldSet = HoldSet {}
+    pub released: HoldSet = HoldSet {}
+}
+
+pub fn Step.is_nothing(s: Step) -> bool { s == Step {} }
+
+/// One hold key.
+@derive(Copy, Eq, std.Show)
+pub struct KeyState {
+    pub held: bool = false
+    pub downs: u64 = 0
+    pub ups: u64 = 0
+    pub released: u64 = 0
+    /// Events for this key that changed nothing: a repeat, or the up of a press that never counted.
+    pub ignored: u64 = 0
+}
+
+pub struct Keys {
+    priv states: [KeyState; 9]
+    /// Whether the key that changed in the flags is the one in the keycode, and the flags agree with each other.
+    pub bits: Tally = Tally {}
+    pub others: u64 = 0
+    pub unknown: u64 = 0
+    pub timeouts: u64 = 0
+    pub user_inputs: u64 = 0
+    pub resyncs: u64 = 0
+    /// The keys down in the last event; `None` when there is nothing to compare the next one with.
+    priv last: Option<HoldSet> = .None
+}
+
+pub fn Keys.new() -> Keys { Keys { states: [KeyState {}; 9] } }
+
+pub fn Keys.state(k: Keys, key: HoldKey) -> KeyState { k.states[key.index()] }
+
+/// The keys that count as held.
+pub fn Keys.held(k: Keys) -> HoldSet {
+    let set = HoldSet {}
+    for facts in KEY_FACTS {
+        if k.state(facts.key).held { set = set.with(facts.key) }
+    }
+    set
+}
+
+pub fn Keys.any_held(k: Keys) -> bool { !k.held().is_empty() }
+
+/// Lets go of every key that is not in `down`.
+priv fn Keys.keep_only(mut k: Keys, down: HoldSet) -> Step {
+    let step = Step {}
+    for facts in KEY_FACTS {
+        let i = facts.key.index()
+        if k.states[i].held && !down.contains(facts.key) {
+            k.states[i].held = false
+            k.states[i].released += 1
+            step.released = step.released.with(facts.key)
+        }
+    }
+    step
+}
+
+/// Applies one event. After a tap-disabled event the caller must turn the tap back on, then call `resync`, or
+/// `lose_track` if the tap stays off.
+pub fn Keys.apply(mut k: Keys, event: KeyEvent) -> Step {
+    match event {
+        .Modifier { key, down, agree } => {
+            let .Some(own) = key else {
+                k.others += 1
+                return k.keep_only(down)
+            }
+            // The first event after a start or a gap is not judged.
+            if k.last is .Some(last) { k.bits.note(agree && (last.bits ^ down.bits) == own.bit()) }
+            k.last = .Some(down)
+            // The key of the event is dealt with below: it goes up, and is not lost.
+            let step = k.keep_only(down.with(own))
+            let i = own.index()
+            let pressed = down.contains(own)
+            if k.states[i].held == pressed {
+                k.states[i].ignored += 1
+                return step
+            }
+            k.states[i].held = pressed
+            if pressed {
+                k.states[i].downs += 1
+                step.down = HoldSet.of([own])
+            } else {
+                k.states[i].ups += 1
+                step.up = HoldSet.of([own])
+            }
+            return step
+        }
+        .DisabledByTimeout => k.timeouts += 1
+        .DisabledByUserInput => k.user_inputs += 1
+        .Unknown => k.unknown += 1
+    }
+    if event != .Unknown { k.last = .None }
+    Step {}
+}
+
+/// Releases every key that macOS says is up. It never presses one: a key that is down without a key-down event has
+/// to be pressed again.
+pub fn Keys.resync(mut k: Keys, down: HoldSet) -> Step {
+    k.resyncs += 1
+    k.keep_only(down)
+}
+
+/// Releases all keys: without a working tap, a key-up would go unseen.
+pub fn Keys.lose_track(mut k: Keys) -> Step {
+    k.last = .None
+    k.keep_only(HoldSet {})
+}

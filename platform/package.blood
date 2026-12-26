@@ -1,0 +1,24 @@
+/// Everything that talks to macOS: touches, hold keys, pointer, haptics. Decides nothing about gestures.
+Package {
+    name: "bloodpad.platform"
+    caps: [.Env, .Scheduler]
+    deps: [Dep { name: "bloodpad.core" }]
+    ffi: Ffi {
+        symbols: [
+            "bp_*", "AXIsProcessTrusted", "CFMachPortInvalidate", "CFRelease", "CGEventCreate", "CGEventGetLocation",
+            "CGEventSourceCounterForEventType", "CGEventSourceFlagsState", "CGEventSourceKeyState", "CGEventTapEnable",
+            "CGEventTapIsEnabled", "CGPreflightListenEventAccess", "CGPreflightPostEventAccess",
+            "CGRequestListenEventAccess", "CGWarpMouseCursorPosition",
+            "CGEventGetIntegerValueField", "pthread_set_qos_class_self_np", "_exit", "clock_gettime_nsec_np", "pthread_self", "usleep",
+            // haptics: private calls, looked up at run time and called through their addresses.
+            "dlopen", "dlsym", "@indirect",
+            // tests only: marks an event that is never posted
+            "CGEventSetIntegerValueField",
+        ]
+        macos: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["ApplicationServices", "CoreFoundation", "CoreGraphics"]
+        }
+    }
+}

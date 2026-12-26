@@ -1,0 +1,925 @@
+/// The pump, the touch task and the watchdog on a pretend Mac, one turn at a time.
+namespace bloodpad.platform
+
+/// One layer, as the real engine will treat it: open while exactly its keys are held, and closed by any other key until
+/// all hold keys are up. A greedy one asks for a freeze on every occasion instead.
+priv struct OneLayer {
+    layer: HoldSet
+    greedy: bool = false
+    /// Ticks when its layer opens.
+    ticks: bool = false
+    /// Wants the pointer back.
+    letting_go: bool = false
+    open: bool = false
+    blocked: bool = false
+    told: Vec<HoldSet>
+    /// When each of those happened.
+    times: Vec<u64>
+    other_keys: u64 = 0
+    revoked: Vec<str>
+    /// The fingers in each frame.
+    fingers: Vec<u64>
+    first_y: f64 = 0.0
+    /// The id of the first contact in each frame that has one.
+    ids: Vec<i32>
+    /// "revoked", "up" when all keys are up, and "lift" when the last finger is gone, in their order.
+    ends: Vec<str>
+    has_finger: bool = false
+}
+
+priv fn OneLayer.answer(l: OneLayer, normally: Wish) -> Answer {
+    Answer { pointer: if l.letting_go { .Release } else if l.greedy { .Freeze } else { normally } }
+}
+
+impl Consumer for OneLayer {
+    fn keys(mut l: Self, held: HoldSet, at_ns: u64) -> Answer {
+        if l.told.len() < 1000 {
+            l.told.push(held)
+            l.times.push(at_ns)
+        }
+        if held.is_empty() {
+            l.ends.push("up")
+            l.open = false
+            l.blocked = false
+            return l.answer(.Release)
+        }
+        if held == l.layer && !l.blocked {
+            l.open = true
+            let answer = l.answer(.Freeze)
+            answer.tick = l.ticks
+            return answer
+        }
+        if l.open { l.blocked = true }
+        l.open = false
+        l.answer(.Release)
+    }
+    fn revoked(mut l: Self, why: bloodpad.core.Lease.Reason, now: u64) -> Answer {
+        if l.revoked.len() < 1000 { l.revoked.push(why.text()) }
+        l.ends.push("revoked")
+        l.open = false
+        l.blocked = true
+        l.answer(.Release)
+    }
+    fn other_key(mut l: Self, at_ns: u64) -> Answer {
+        l.other_keys += 1
+        l.open = false
+        l.blocked = true
+        l.answer(.Release)
+    }
+    fn touches(mut l: Self, frame: Frame) -> Answer {
+        if l.fingers.len() < 1000 { l.fingers.push(frame.contacts.len()) }
+        if l.has_finger && frame.contacts.is_empty() { l.ends.push("lift") }
+        l.has_finger = !frame.contacts.is_empty()
+        if !frame.contacts.is_empty() {
+            l.first_y = frame.contacts[0].y
+            if l.ids.len() < 1000 { l.ids.push(frame.contacts[0].id) }
+        }
+        l.answer(.Keep)
+    }
+    fn tick(mut l: Self, now: u64) -> Answer { l.answer(.Keep) }
+    fn close(move l: Self) {}
+}
+
+priv fn one_layer(keys: [HoldKey]) -> OneLayer { OneLayer { layer: HoldSet.of(keys), told: [], times: [], revoked: [], fingers: [], ids: [], ends: [] } }
+
+/// Everything a script can do. Each stands for a real event.
+@derive(Copy)
+pub enum Do {
+    /// All loops run for this many ms, a turn every 5 ms.
+    Run(u64)
+    /// The same while one of them hangs.
+    PumpHangs(u64)
+    TouchHangs(u64)
+    WatchdogHangs(u64)
+    Down(HoldKey)
+    Up(HoldKey)
+    /// Without an event.
+    DownUnseen(HoldKey)
+    UpUnseen(HoldKey)
+    OtherKey
+    Esc(bool)
+    /// macOS turns the tap off and says so.
+    TapOff
+    /// It can't be turned on, or can again.
+    TapDead(bool)
+    /// A key-down that macOS had queued arrives although the tap is off.
+    LateDown(HoldKey)
+    PadStops
+    /// Whether the trackpad would start.
+    PadDead(bool)
+    /// Sleeps for this many ms.
+    Sleep(u64)
+    /// Frames keep coming with this many fingers from now on; or none come.
+    Fingers(u64)
+    NoFrames
+    /// An event of ours with these flags shows in the hardware's flags, on top of the real keys or instead of them.
+    Posted { flags: u64, hides: bool }
+    CallsFail(bool)
+    PointerLost(bool)
+    NapsAtPosition(bool)
+    Greedy(bool)
+    LetGo(bool)
+    /// The pointer has to be held now, or free.
+    Held
+    Free
+    /// `Control.release`.
+    Release
+    Stop
+}
+
+priv fn rig_of(engine_keys: [HoldKey], limits: bloodpad.core.Lease.Limits, script: Vec<Do>) -> Vec<str> {
+    let (notes, _) = rig_with(one_layer(engine_keys), limits, script)
+    notes
+}
+
+/// Runs the script, and returns what happened to the lease, or what went wrong, and the engine.
+priv fn rig_with(move engine: OneLayer, limits: bloodpad.core.Lease.Limits, script: Vec<Do>) -> (Vec<str>, OneLayer) {
+    let m = mac()
+    let c = Control.new(limits)
+    let wrong: Vec<str> = []
+    let at: u64 = 0
+    let trouble = ""
+    provide {
+        Cursor.Sim(m.share()), Haptics.None, Keyboard.Sim(m.share()), Machine.Sim(m.share()), Trackpad.Sim(m.share()),
+        bloodpad.core.Pointer.Sim(m.share()),
+    } {
+        let _ = Trackpad.start()
+        try {
+            let p = Pump.start()?
+            let t = TouchTask.new(DEFAULT_TICK)
+            let w = Watchdog.new()
+            let fingers: Option<u64> = .None
+            for what in script {
+                at += 1
+                let spell: u64 = 0
+                let hung: u64 = 0
+                match what {
+                    .Run(ms) => spell = ms
+                    .PumpHangs(ms) => {
+                        spell = ms
+                        hung = 1
+                    }
+                    .TouchHangs(ms) => {
+                        spell = ms
+                        hung = 2
+                    }
+                    .WatchdogHangs(ms) => {
+                        spell = ms
+                        hung = 3
+                    }
+                    .Fingers(n) => fingers = .Some(n)
+                    .NoFrames => fingers = .None
+                    .Greedy(on) => engine.greedy = on
+                    .LetGo(on) => engine.letting_go = on
+                    .Held | .Free => {
+                        let held = m.with_mutex { mut m => m.frozen }
+                        if held != (what is .Held) { wrong.push("step $at: held $held") }
+                    }
+                    .Release => c.release()
+                    .Stop => c.stop()
+                    _ => m.with_mutex { mut m => m.happens(what) }
+                }
+                for i in 0..spell / 5 {
+                    m.with_mutex { mut m =>
+                        m.now += 5 * MS
+                        if fingers is .Some(n) && i % 2 == 0 { m.touch(n) }
+                    }
+                    if hung != 1 { let _ = p.turn(c)? }
+                    if hung != 2 { let _ = t.turn(c, mut engine)? }
+                    if hung != 3 { let _ = w.turn(c) }
+                }
+            }
+        } catch {
+            KeyError { message } => trouble = message
+            TouchError { message } => trouble = message
+        }
+    }
+    Shared.release_mutex(move m)
+    if !trouble.is_empty() { wrong.push(trouble) }
+    // A script that went wrong shows where, and not what the lease did.
+    if wrong.is_empty() { wrong = notes_of(c) }
+    (move wrong, move engine)
+}
+
+/// What happened to the lease, in a few words each.
+priv fn notes_of(c: Control) -> Vec<str> {
+    let all: Vec<str> = []
+    while c.lease.note_at(all.len()) is .Some(entry) {
+        all.push(match entry.0 {
+            .Frozen => "frozen"
+            .Released(why) => "free: ${why.text()}"
+            .ReleaseFailed(why) => "NOT free: ${why.text()}"
+            .Undone => "undone"
+            .Refused(why) => "refused: ${why.text()}"
+            .Barred => "barred"
+            .TapBack => "tap back"
+            .TapOff => "tap off"
+            .Woke => "woke"
+            .TouchBack => "trackpad back"
+            .TouchOff => "trackpad off"
+        })
+    }
+    all
+}
+
+pub fn Mac.happens(mut m: Mac, what: Do) {
+    match what {
+        .Down(key) => m.press(key, true)
+        .Up(key) => m.press(key, false)
+        .DownUnseen(key) => m.press_unseen(key, true)
+        .UpUnseen(key) => m.press_unseen(key, false)
+        .OtherKey => m.key_downs += 1
+        .Esc(down) => m.esc = down
+        .TapOff => {
+            m.tap_on = false
+            m.events.push(key_slot(0xffff_ffff, 0, 0))
+        }
+        .TapDead(dead) => m.tap_dead = dead
+        .LateDown(key) => {
+            let is_on = std.mem.replace(mut m.tap_on, true)
+            m.press(key, true)
+            m.tap_on = is_on
+        }
+        .PadStops => m.pad_on = false
+        .PadDead(dead) => m.pad_code = if dead { 4 } else { 0 }
+        .Sleep(ms) => m.asleep += ms * MS
+        .Posted { flags, hides } => {
+            m.posted = flags
+            m.hides = hides
+        }
+        .CallsFail(fail) => m.calls_fail = fail
+        .PointerLost(lost) => m.pointer_lost = lost
+        .NapsAtPosition(on) => m.naps_at_position = on
+        _ => {}
+    }
+}
+
+/// With right Cmd as the only layer and the longest limits.
+priv fn play(script: Vec<Do>) -> Vec<str> { rig_of([.RightCmd], bloodpad.core.Lease.Limits.default(), script) }
+
+/// The same, from 100 ms after right Cmd went down.
+priv fn play_held(more: Vec<Do>) -> Vec<str> {
+    let script: Vec<Do> = [.Run(50), .Down(.RightCmd), .Run(100), .Held]
+    script.append_copy(more)
+    play(script)
+}
+
+test "right Cmd freezes and frees" {
+    assert play([.Run(100), .Free, .Down(.RightCmd), .Run(20), .Held, .Run(3000), .Held, .Up(.RightCmd), .Run(10), .Free, .Run(500), .Free]) == [
+        "frozen", "free: key up",
+    ]
+}
+
+test "a freeze holds the pointer where it was, at a whole point, and renews it" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let warps: u64 = 0
+    let spot = ScreenPoint {}
+    let freed = false
+    let trouble = ""
+    provide {
+        Cursor.Sim(m.share()), Haptics.None, Keyboard.Sim(m.share()), Machine.Sim(m.share()), Trackpad.Sim(m.share()),
+        bloodpad.core.Pointer.Sim(m.share()),
+    } {
+        let _ = Trackpad.start()
+        try {
+            let p = Pump.start()?
+            let t = TouchTask.new(DEFAULT_TICK)
+            let w = Watchdog.new()
+            let engine = one_layer([.RightCmd])
+            m.with_mutex { mut m => m.press(.RightCmd, true) }
+            for _i in 0..200 {
+                m.with_mutex { mut m => m.now += 5 * MS }
+                let _ = p.turn(c)?
+                let _ = t.turn(c, mut engine)?
+                let _ = w.turn(c)
+            }
+            warps = m.with_mutex { mut m => m.warps }
+            spot = m.with_mutex { mut m => m.spot }
+            p.stop(c)
+            freed = !m.with_mutex({ mut m => m.frozen || m.tap_on })
+        } catch {
+            KeyError { message } => trouble = message
+            TouchError { message } => trouble = message
+        }
+    }
+    Shared.release_mutex(move m)
+    // One warp to begin with, then one every 100 ms.
+    assert warps >= 9 && warps <= 11 && spot.x == 100.0 && spot.y == 200.0
+    assert trouble == "" && freed && c.is_barred() && notes_of(c) == ["frozen", "free: exit"]
+}
+
+test "every way a key goes up" {
+    assert play_held([.Up(.RightCmd), .Run(5), .Free, .Run(2000), .Free]) == ["frozen", "free: key up"]
+    // The event is lost, and the resync finds out within 100 ms.
+    assert play_held([.UpUnseen(.RightCmd), .Run(105), .Free, .Run(2000), .Free]) == ["frozen", "free: key up, seen before its event"]
+    // Another key's event shows it first, whether that key goes up or down.
+    for other in [Do.Up(.LeftShift), Do.Down(.LeftCmd)] {
+        assert play_held([.UpUnseen(.RightCmd), other, .Run(5), .Free, .Run(2000), .Free]) == ["frozen", "free: key up, seen before its event"]
+    }
+    // Another hold key joins, whether anybody asks for the freeze to end or not.
+    for greedy in [false, true] {
+        let all = play_held([.Greedy(greedy), .Down(.LeftShift), .Run(5), .Free])
+        assert all[1] == "free: another hold key"
+    }
+}
+
+test "another key ends the freeze, and it can't come back before the next press" {
+    // The engine would do the same by itself; a greedy one asks again and again.
+    for greedy in [false, true] {
+        assert play_held([
+            .Greedy(greedy), .OtherKey, .Run(5), .Free, .Run(1000), .Free, .OtherKey, .Run(100), .Free, .Up(.RightCmd), .Run(100), .Free,
+            .Down(.RightCmd), .Run(50), .Held, .Up(.RightCmd), .Run(5), .Free,
+        ]) == ["frozen", "free: another key", "frozen", "free: key up"]
+    }
+    // Keys pressed without a hold key don't matter, not even just before it.
+    assert play([.OtherKey, .Run(50), .OtherKey, .Down(.RightCmd), .Run(60), .Held, .Up(.RightCmd), .Run(5), .Free]) == ["frozen", "free: key up"]
+}
+
+test "left Option frees the pointer at once for a character or a jump by words, and holds nothing more until it is up" {
+    // Option+L or Option+arrow; Option+Shift, Option+Cmd and Option+Ctrl, before their letter comes.
+    let chords: Vec<Vec<Do>> = [
+        [.OtherKey], [.OtherKey, .OtherKey, .OtherKey], [.Down(.LeftShift), .OtherKey, .Up(.LeftShift)], [.Down(.RightShift), .OtherKey, .Up(.RightShift)],
+        [.Down(.LeftCmd), .OtherKey, .Up(.LeftCmd)], [.Down(.LeftControl), .OtherKey, .Up(.LeftControl)],
+    ]
+    for greedy in [false, true] {
+        for i in 0..chords.len() {
+            let script: Vec<Do> = [.Greedy(greedy), .Run(50), .Down(.LeftOption), .Run(100), .Held]
+            for what in chords[i] { script.append_copy([what, .Run(5), .Free]) }
+            script.append_copy([.Run(3000), .Free, .OtherKey, .Run(50), .Free, .Up(.LeftOption), .Run(50), .Free])
+            script.append_copy([.Down(.LeftOption), .Run(50), .Held, .Up(.LeftOption), .Run(5), .Free])
+            let why = if i < 2 { "free: another key" } else { "free: another hold key" }
+            assert rig_of([.LeftOption], bloodpad.core.Lease.Limits.default(), script) == ["frozen", why, "frozen", "free: key up"]
+        }
+        // Shift first, as many people type a capital: the pointer is never held.
+        let shift: Vec<Do> = [.Greedy(false), .Down(.LeftShift), .Run(50), .Down(.LeftOption), .Run(50), .Free, .OtherKey, .Run(50), .Up(.LeftShift), .Run(50), .Free]
+        assert rig_of([.LeftOption], bloodpad.core.Lease.Limits.default(), shift).is_empty()
+    }
+}
+
+/// Shift and Option as Bloodpad posts them with a volume key, and the volume key alone.
+priv const POSTED: [u64; 2] = [0x0a_0a00, 0x0a00]
+
+test "keys that Bloodpad posts neither open a layer nor close one, even if macOS adds them to the hardware's flags" {
+    for flags in POSTED {
+        for layer in [[HoldKey.LeftShift, .LeftShift], [.LeftShift, .LeftOption], [.RightShift, .RightOption]] {
+            // Nothing is held.
+            let idle: Vec<Do> = [.Run(50), .Posted { flags, hides: false }, .Run(1000), .Free, .Posted { flags: 0, hides: false }, .Run(200), .Free]
+            assert rig_of(layer, bloodpad.core.Lease.Limits.default(), idle).is_empty()
+            // Left Option is held, which is no layer or only half of one.
+            let half: Vec<Do> = [.Down(.LeftOption), .Run(50), .Posted { flags, hides: false }, .Run(1000), .Free]
+            assert rig_of(layer, bloodpad.core.Lease.Limits.default(), half).is_empty()
+        }
+        let held: Vec<Do> = [.Run(50), .Down(.LeftOption), .Run(100), .Held, .Posted { flags, hides: false }, .Run(1000), .Held]
+        // The real key still ends it, also when its event got lost.
+        for (up, why) in [(Do.Up(.LeftOption), "free: key up"), (.UpUnseen(.LeftOption), "free: key up, seen before its event")] {
+            let script = held.clone()
+            script.append_copy([up, .Run(105), .Free, .Run(1000), .Free])
+            assert rig_of([.LeftOption], bloodpad.core.Lease.Limits.default(), script) == ["frozen", why.clone()]
+        }
+        // If macOS showed them instead of the real keys, nobody could tell that from a release. Then the pointer is free.
+        let hidden: Vec<Do> = [.Run(50), .Down(.LeftOption), .Run(100), .Held, .Posted { flags, hides: true }, .Run(105), .Free]
+        assert rig_of([.LeftOption], bloodpad.core.Lease.Limits.default(), hidden) == ["frozen", "free: key up, seen before its event"]
+    }
+}
+
+test "the tap is turned off" {
+    // It comes back at once, and the key is still down: the freeze goes on.
+    assert play_held([.TapOff, .Run(500), .Held, .Up(.RightCmd), .Run(5), .Free]) == ["frozen", "tap back", "free: key up"]
+    // The key went up meanwhile.
+    assert play_held([.UpUnseen(.RightCmd), .TapOff, .Run(5), .Free]) == ["frozen", "tap back", "free: key up, seen before its event"]
+    // It stays off, then comes back while the key is still down. That needs a new press.
+    assert play_held([
+        .TapDead(true), .TapOff, .Run(5), .Free, .Run(1000), .Free, .TapDead(false), .Run(500), .Free, .Up(.RightCmd), .Run(50),
+        .Down(.RightCmd), .Run(50), .Held,
+    ]) == ["frozen", "tap off", "free: event tap lost", "tap back", "frozen"]
+    // An event that was still queued freezes once more, and the next look at the tap, at most 100 ms later, ends that.
+    assert play_held([.TapDead(true), .TapOff, .Run(5), .Free, .LateDown(.RightCmd), .Run(110), .Free, .Run(1000), .Free]) == [
+        "frozen", "tap off", "free: event tap lost", "frozen", "free: event tap lost",
+    ]
+}
+
+test "panic frees the pointer, and nothing freezes any more" {
+    let after: Vec<Do> = [
+        .Run(5), .Free, .Run(500), .Esc(false), .Up(.LeftControl), .Up(.LeftOption), .Up(.LeftCmd), .Run(200), .Down(.LeftControl),
+        .Down(.LeftOption), .Down(.LeftCmd), .Run(1000), .Free,
+    ]
+    // The layer is the chord itself, so the freeze is on when Esc comes.
+    let script: Vec<Do> = [.Down(.LeftControl), .Down(.LeftOption), .Down(.LeftCmd), .Run(100), .Held, .Esc(true)]
+    script.append_copy(after)
+    let all = rig_of([.LeftControl, .LeftOption, .LeftCmd], bloodpad.core.Lease.Limits.default(), script)
+    assert all == ["frozen", "free: panic", "barred", "refused: panic"]
+    // Esc alone does nothing, and the chord also works when nothing is frozen.
+    let script: Vec<Do> = [.Esc(true), .Down(.RightCmd), .Run(60), .Held, .Up(.RightCmd), .Run(5), .Down(.LeftControl), .Down(.RightOption), .Down(.RightCmd)]
+    script.append_copy([.Run(20), .Up(.RightOption), .Up(.LeftControl), .Up(.RightCmd), .Run(20), .Down(.RightCmd), .Run(500), .Free])
+    assert play(script) == ["frozen", "free: key up", "barred", "refused: panic"]
+}
+
+test "loops that hang" {
+    assert play_held([.PumpHangs(490), .Held, .PumpHangs(20), .Free, .Run(1000), .Free]) == ["frozen", "free: pump stall"]
+    assert play_held([.TouchHangs(490), .Held, .TouchHangs(20), .Free, .Run(1000), .Free]) == ["frozen", "free: touch stall"]
+    assert play_held([.WatchdogHangs(490), .Held, .WatchdogHangs(20), .Free, .Run(1000), .Free]) == ["frozen", "free: watchdog stall"]
+    // Hung before the key went down.
+    assert play([.Run(50), .WatchdogHangs(600), .Down(.RightCmd), .WatchdogHangs(50), .Free]) == ["refused: watchdog stall"]
+}
+
+test "sleep ends a freeze, and the trackpad is started again" {
+    assert play_held([
+        .Sleep(99), .Run(50), .Held, .Sleep(3000), .Run(5), .Free, .Run(500), .Free, .Up(.RightCmd), .Run(20), .Down(.RightCmd), .Run(50),
+        .Held, .Up(.RightCmd), .Run(5), .Free,
+    ]) == ["frozen", "free: the Mac slept", "woke", "trackpad back", "frozen", "free: key up"]
+    // The key went up while it slept, and the watchdog is the first to run.
+    assert play_held([.UpUnseen(.RightCmd), .Sleep(3000), .PumpHangs(5), .Free, .Run(200), .Free]) == [
+        "frozen", "free: the Mac slept", "woke", "trackpad back",
+    ]
+}
+
+test "the trackpad goes away and comes back" {
+    assert play_held([
+        .PadDead(true), .PadStops, .Run(10), .Free, .Run(3000), .Free, .Up(.RightCmd), .Run(5), .Down(.RightCmd), .Run(50), .Free, .PadDead(false),
+        .Run(1100), .Free, .Up(.RightCmd), .Run(5), .Down(.RightCmd), .Run(50), .Held, .Up(.RightCmd), .Run(5), .Free,
+    ]) == ["frozen", "free: device lost", "trackpad off", "refused: device lost", "trackpad back", "frozen", "free: key up"]
+}
+
+test "the longest freeze" {
+    // 10 s without a finger.
+    assert play_held([.Run(9850), .Held, .Run(60), .Free, .Run(5000), .Free]) == ["frozen", "free: no finger on the trackpad"]
+    // A finger rests. It sends no frames, or it does.
+    for resting in [Do.NoFrames, Do.Fingers(1)] {
+        assert play_held([.Fingers(1), .Run(50), resting, .Run(59_800), .Held, .Run(60), .Free, .Run(5000), .Free]) == ["frozen", "free: max hold"]
+    }
+    // The finger lifts, and the 10 s begin.
+    assert play_held([.Fingers(1), .Run(20_000), .Fingers(0), .Run(9900), .Held, .Run(150), .Free]) == ["frozen", "free: no finger on the trackpad"]
+    // Shorter by the user's choice.
+    let limits = bloodpad.core.Lease.Limits.new(2000 * MS, 4000 * MS)
+    assert rig_of([.RightCmd], limits, [.Down(.RightCmd), .Run(1950), .Held, .Run(100), .Free]) == ["frozen", "free: no finger on the trackpad"]
+    assert rig_of([.RightCmd], limits, [.Fingers(2), .Down(.RightCmd), .Run(3950), .Held, .Run(100), .Free]) == ["frozen", "free: max hold"]
+}
+
+test "the layer closes, or the app lets go" {
+    assert play_held([.LetGo(true), .Run(5), .Free, .LetGo(false), .Greedy(true), .Run(1000), .Free, .Up(.RightCmd), .Run(5)]) == [
+        "frozen", "free: closed",
+    ]
+    // Before anything froze: it lasts until the next press.
+    assert play([
+        .LetGo(true), .Down(.RightCmd), .Run(50), .Free, .Release, .LetGo(false), .Greedy(true), .Run(500), .Free, .Up(.RightCmd), .Run(5),
+        .Down(.RightCmd), .Run(50), .Held, .Up(.RightCmd), .Run(5), .Free,
+    ]) == ["frozen", "free: key up"]
+    assert play_held([.Release, .Free, .Greedy(true), .Run(1000), .Free, .Up(.RightCmd), .Run(5)]) == ["frozen", "free: closed"]
+}
+
+test "the pointer calls fail" {
+    // The first warp, a later one, and the position before the first.
+    assert play([.CallsFail(true), .Run(50), .Down(.RightCmd), .Run(50), .CallsFail(false), .Run(500), .Free]) == ["NOT free: the call failed", "undone"]
+    assert play_held([.CallsFail(true), .Run(120), .CallsFail(false), .Run(5), .Free]) == ["frozen", "NOT free: the call failed"]
+    assert play([.PointerLost(true), .Run(50), .Down(.RightCmd), .Run(500), .Free]) == ["refused: the call failed"]
+}
+
+test "no freeze again until the key was up" {
+    // The engine asks for a freeze on every occasion, all the time.
+    let limits = bloodpad.core.Lease.Limits.new(1000 * MS, 1000 * MS)
+    assert rig_of([.RightCmd], limits, [
+        .Greedy(true), .Down(.RightCmd), .Run(50), .Held, .Run(1100), .Free, .Run(2000), .Free, .Down(.RightCmd), .Run(500), .Free,
+        .Up(.RightCmd), .Run(100), .Free, .Down(.RightCmd), .Run(60), .Held, .Up(.RightCmd), .Run(5), .Free,
+    ]) == ["frozen", "free: max hold", "frozen", "free: key up"]
+}
+
+test "a resync that wrongly reads up releases, and only a new key-down freezes again" {
+    // The key is really down, but the query says that it is up, and later that it is down again.
+    assert play_held([
+        .Greedy(true), .UpUnseen(.RightCmd), .Run(200), .Free, .DownUnseen(.RightCmd), .Run(500), .Free, .Up(.RightCmd), .Run(50), .Free,
+        .Down(.RightCmd), .Run(50), .Held, .Up(.RightCmd), .Run(5), .Free,
+    ]) == ["frozen", "free: key up, seen before its event", "frozen", "free: key up"]
+}
+
+test "hold keys without a layer never freeze" {
+    let script: Vec<Do> = [.Run(50)]
+    for facts in KEY_FACTS {
+        if facts.key != .RightCmd { script.append_copy([.Down(facts.key), .Run(200), .Free, .Up(facts.key), .Run(50)]) }
+    }
+    assert play(script).is_empty()
+}
+
+test "every hold key, and two together, can hold the pointer" {
+    let limits = bloodpad.core.Lease.Limits.default()
+    for facts in KEY_FACTS {
+        assert rig_of([facts.key], limits, [.Down(facts.key), .Run(50), .Held, .Up(facts.key), .Run(5), .Free]) == ["frozen", "free: key up"]
+    }
+    for (first, second) in [(HoldKey.Fn, HoldKey.LeftOption), (HoldKey.LeftOption, HoldKey.Fn), (HoldKey.RightCmd, HoldKey.LeftCmd)] {
+        assert rig_of([first, second], limits, [
+            .Down(first), .Run(100), .Free, .Down(second), .Run(50), .Held, .Up(first), .Run(5), .Free, .Run(500), .Free, .Up(second), .Run(50),
+        ]) == ["frozen", "free: key up"]
+    }
+}
+
+/// One random life of the three loops, turn by turn in any order, with keys, events, frames and faults at random. Then
+/// some of them stop for good, and the rest has to free the pointer. Returns what went wrong, and how many freezes
+/// there were.
+priv fn live(mut rng: std.rand.Rng) -> (str, u64) {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.new(2000 * MS, 5000 * MS))
+    let wrong = ""
+    provide {
+        Cursor.Sim(m.share()), Haptics.None, Keyboard.Sim(m.share()), Machine.Sim(m.share()), Trackpad.Sim(m.share()),
+        bloodpad.core.Pointer.Sim(m.share()),
+    } {
+        let _ = Trackpad.start()
+        try {
+            let p = Pump.start()?
+            let t = TouchTask.new(DEFAULT_TICK)
+            let w = Watchdog.new()
+            let engine = one_layer([.RightCmd])
+            engine.greedy = rng.below(2) == 0
+            for _step in 0..400 {
+                let roll = rng.below(1000)
+                if roll < 250 {
+                    let _ = p.turn(c)?
+                } else if roll < 500 {
+                    let _ = t.turn(c, mut engine)?
+                } else if roll < 700 {
+                    let _ = w.turn(c)
+                } else {
+                    let key = if rng.below(3) > 0 { HoldKey.RightCmd } else { KEY_FACTS[rng.below(HOLD_KEYS)].key }
+                    let seen = rng.below(5) > 0
+                    let on = rng.below(8) == 0
+                    let what: Do = match rng.below(14) {
+                        0 | 1 => if seen { .Down(key) } else { .DownUnseen(key) }
+                        2 | 3 => if seen { .Up(key) } else { .UpUnseen(key) }
+                        4 => .OtherKey
+                        5 => .TapOff
+                        6 => .TapDead(on)
+                        7 => .PadStops
+                        8 => .PadDead(on)
+                        9 => if seen { .Run(0) } else { .Sleep(rng.below(300)) }
+                        10 => .CallsFail(on)
+                        11 => .PointerLost(on)
+                        _ => .Run(0)
+                    }
+                    let fingers = rng.below(4)
+                    let ms = rng.below(if roll < 960 { 30 } else { 700 })
+                    m.with_mutex { mut m =>
+                        m.happens(what)
+                        m.touch(fingers)
+                        m.now += ms * MS
+                    }
+                    engine.letting_go = rng.below(10) == 0
+                }
+                if c.lease.phase() == .Free && m.with_mutex({ mut m => m.frozen }) { wrong = "free, and still held" }
+            }
+            // The Mac answers again. Only some of the loops do.
+            m.with_mutex { mut m => m.happens(.CallsFail(false)) }
+            match rng.below(4) {
+                0 => {
+                    // The keys go up without an event, and only the pump runs.
+                    m.with_mutex { mut m => m.held = HoldSet {} }
+                    for _i in 0..25 {
+                        m.with_mutex { mut m => m.now += 5 * MS }
+                        let _ = p.turn(c)?
+                    }
+                }
+                1 => {
+                    // Only the watchdog runs.
+                    for _i in 0..27 {
+                        m.with_mutex { mut m => m.now += 20 * MS }
+                        let _ = w.turn(c)
+                    }
+                }
+                2 => {
+                    // The pump hangs, the keys stay down, and the engine lets go.
+                    engine.letting_go = true
+                    let _ = t.turn(c, mut engine)?
+                    // A release call that failed before is only tried again by the pump and the watchdog.
+                    if c.lease.phase() == .Revoked { let _ = w.turn(c) }
+                }
+                _ => {
+                    c.stop()
+                    assert !p.turn(c)?
+                    p.stop(c)
+                    if c.lease.phase() != .Free || !c.is_barred() { wrong = "not settled at the end" }
+                }
+            }
+            if m.with_mutex({ mut m => m.frozen }) { wrong = "still held at the end" }
+        } catch {
+            KeyError { message } => wrong = message
+            TouchError { message } => wrong = message
+        }
+    }
+    Shared.release_mutex(move m)
+    (wrong, c.lease.count(.Frozen))
+}
+
+test "random turns, keys and faults always end in a release" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let freezes: u64 = 0
+    for _round in 0..150 {
+        let (wrong, count) = live(mut rng)
+        assert wrong == ""
+        freezes += count
+    }
+    assert freezes > 150
+}
+
+/// Runs the touch task alone, a turn after each step, and returns what the engine was told.
+priv fn told(script: Vec<Do>, spoil: |mut Mac| -> ()) -> (OneLayer, str) {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let engine = one_layer([.RightCmd])
+    let trouble = ""
+    provide {
+        Cursor.Sim(m.share()), Haptics.None, Keyboard.Sim(m.share()), Machine.Sim(m.share()), Trackpad.Sim(m.share()),
+        bloodpad.core.Pointer.Sim(m.share()),
+    } {
+        let _ = Trackpad.start()
+        try {
+            let p = Pump.start()?
+            let t = TouchTask.new(DEFAULT_TICK)
+            for what in script {
+                m.with_mutex { mut m =>
+                    m.now += MS
+                    if what is .Fingers(n) { m.touch(n) } else { m.happens(what) }
+                    spoil(mut m)
+                }
+                // `Run` stands for a turn of the touch task here, everything else for one of the pump.
+                if what is .Run(_) { let _ = t.turn(c, mut engine)? } else { let _ = p.turn(c)? }
+            }
+        } catch {
+            KeyError { message } => trouble = message
+            TouchError { message } => trouble = message
+        }
+    }
+    Shared.release_mutex(move m)
+    (move engine, trouble)
+}
+
+test "the engine is told every change of the keys, in order and by itself" {
+    let right = HoldSet.of([.RightCmd])
+    let left = HoldSet.of([.LeftCmd])
+    let both = HoldSet.of([.LeftCmd, .RightCmd])
+    let none = HoldSet {}
+    // However late the touch task looks.
+    let (engine, _) = told([.Down(.RightCmd), .Up(.RightCmd), .Down(.RightCmd), .Down(.LeftCmd), .Up(.RightCmd), .Up(.LeftCmd), .Run(0)], { _ => () })
+    assert engine.told == [right, none, right, both, left, none] && engine.times == [T0 + MS, T0 + 2 * MS, T0 + 3 * MS, T0 + 4 * MS, T0 + 5 * MS, T0 + 6 * MS]
+    // Two ups went by unseen, and one event shows both. Then the same with a down.
+    let (engine, _) = told([.Down(.RightCmd), .Down(.LeftCmd), .UpUnseen(.RightCmd), .UpUnseen(.LeftCmd), .Up(.Fn), .Run(0)], { _ => () })
+    assert engine.told == [right, both, right, none]
+    let (engine, _) = told([.Down(.RightCmd), .UpUnseen(.RightCmd), .Down(.LeftCmd), .Run(0)], { _ => () })
+    assert engine.told == [right, none, left]
+    // Another key counts for the hold it belongs to.
+    let (engine, _) = told([.Down(.RightCmd), .OtherKey, .Run(0), .OtherKey, .Run(0)], { _ => () })
+    assert engine.told == [right] && engine.other_keys == 2 && engine.blocked
+    let (engine, _) = told([.Down(.RightCmd), .OtherKey, .Up(.RightCmd), .Down(.RightCmd), .Run(0)], { _ => () })
+    assert engine.told == [right, none, right] && engine.other_keys == 1 && engine.open
+}
+
+test "a change keeps the time of its event, however late the pump gets to it" {
+    let (_, engine) = rig_with(one_layer([.RightCmd]), bloodpad.core.Lease.Limits.default(), [.Down(.RightCmd), .PumpHangs(40), .Run(10), .Up(.RightCmd), .PumpHangs(25), .Run(10)])
+    assert engine.times == [T0, T0 + 50 * MS]
+    // Without an event it is the time of the look, within 100 ms.
+    let (_, engine) = rig_with(one_layer([.RightCmd]), bloodpad.core.Lease.Limits.default(), [.Down(.RightCmd), .Run(50), .UpUnseen(.RightCmd), .Run(200)])
+    assert engine.times.len() == 2 && engine.times[1] > T0 + 50 * MS && engine.times[1] <= T0 + 150 * MS
+}
+
+test "once a change is lost, nothing is queued behind the gap" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let ids: Vec<u64> = []
+    let trouble = ""
+    provide {
+        Cursor.Sim(m.share()), Keyboard.Sim(m.share()), Machine.Sim(m.share()), Trackpad.Sim(m.share()), bloodpad.core.Pointer.Sim(m.share()),
+    } {
+        try {
+            let p = Pump.start()?
+            // One more than fits.
+            for i in 0..CHANGES + 1 {
+                m.with_mutex { mut m => m.press(.RightCmd, i % 2 == 0) }
+                let _ = p.turn(c)?
+            }
+            // The touch task is in the middle of reading.
+            let _ = c.changes.next()
+            m.with_mutex { mut m => m.press(.RightCmd, false) }
+            let _ = p.turn(c)?
+            while c.changes.next() is .Some(change) { ids.push(change.0) }
+            assert ids.len() == CHANGES - 1
+            let _ = p.turn(c)?
+            assert c.changes.next() is .Some((id, _)) && id & 0xffff == 0
+            assert c.changes.is_empty()
+        } catch {
+            KeyError { message } => trouble = message
+        }
+    }
+    Shared.release_mutex(move m)
+    assert trouble == ""
+}
+
+test "after more changes than the queue holds, nothing opens before the keys are up" {
+    let script: Vec<Do> = []
+    for _i in 0..CHANGES { script.append_copy([.Down(.RightCmd), .Up(.RightCmd)]) }
+    script.append_copy([.Down(.RightCmd), .Run(0), .Fingers(0), .Run(0)])
+    let (engine, _) = told(script, { _ => () })
+    let n = engine.told.len()
+    assert n == CHANGES + 2 && engine.told[n - 2].is_empty() && engine.told[n - 1] == HoldSet.of([.RightCmd])
+    assert !engine.open && engine.blocked && engine.other_keys == 1
+    script.append_copy([.Up(.RightCmd), .Down(.RightCmd), .Run(0)])
+    let (engine, _) = told(script, { _ => () })
+    assert engine.open
+}
+
+test "the engine hears why the pointer was let go, once, and then still that the keys are up" {
+    let right = HoldSet.of([.RightCmd])
+    let limits = bloodpad.core.Lease.Limits.new(1000 * MS, 2000 * MS)
+    let press: Vec<Do> = [.Run(50), .Down(.RightCmd), .Run(100), .Held]
+    let cases: Vec<(Vec<Do>, str)> = [
+        ([.Run(1000)], "no finger on the trackpad"), ([.Fingers(1), .Run(2000)], "max hold"), ([.Sleep(3000), .Run(10)], "the Mac slept"),
+        ([.PadStops, .Run(10)], "device lost"), ([.Release, .Run(10)], "closed"), ([.PumpHangs(600)], "pump stall"),
+        ([.TouchHangs(600), .Run(10)], "touch stall"), ([.WatchdogHangs(600), .Run(10)], "watchdog stall"),
+        ([.CallsFail(true), .Run(200), .CallsFail(false), .Run(50)], "the call failed"),
+    ]
+    for (more, why) in cases {
+        let script = press.clone()
+        script.append_copy(more)
+        script.append_copy([.Free, .Run(500), .Up(.RightCmd), .Run(20)])
+        let (_, engine) = rig_with(one_layer([.RightCmd]), limits, script)
+        assert engine.revoked.len() == 1 && engine.revoked[0] == why && engine.told == [right, HoldSet {}]
+    }
+    // Refused from the start: also after a panic.
+    let (_, engine) = rig_with(one_layer([.RightCmd]), limits, [.PointerLost(true), .Down(.RightCmd), .Run(100), .Up(.RightCmd), .Run(20)])
+    assert engine.revoked == ["the call failed"] && engine.told == [right, HoldSet {}]
+    let (_, engine) = rig_with(one_layer([.RightCmd]), limits, [
+        .Down(.LeftControl), .Down(.LeftOption), .Down(.LeftCmd), .Esc(true), .Run(10), .Up(.LeftControl), .Up(.LeftOption), .Up(.LeftCmd), .Run(20),
+        .Down(.RightCmd), .Run(100), .Up(.RightCmd), .Run(20),
+    ])
+    assert engine.revoked == ["panic"]
+    // What it knows already isn't told: keys, another key, and its own wish.
+    for more in [Do.Up(.RightCmd), Do.UpUnseen(.RightCmd), Do.Down(.LeftShift), Do.OtherKey, Do.LetGo(true)] {
+        let script = press.clone()
+        script.append_copy([more, .Run(500), .Free])
+        let (_, engine) = rig_with(one_layer([.RightCmd]), limits, script)
+        assert engine.revoked.is_empty()
+    }
+}
+
+test "a forced end reaches the engine before the lift and the key-up that come with it" {
+    let press: Vec<Do> = [.Run(50), .Down(.RightCmd), .Run(100), .Fingers(1), .Run(50), .Held]
+    let cases: Vec<(Vec<Do>, Vec<str>)> = [
+        // The key goes up while the Mac sleeps, and nobody sees it.
+        ([.UpUnseen(.RightCmd), .Sleep(3000), .Run(100)], ["revoked", "up", "lift"]),
+        ([.Sleep(3000), .Run(100), .Up(.RightCmd), .Run(100)], ["revoked", "lift", "up"]),
+        ([.PadStops, .Run(10), .Up(.RightCmd), .Run(100)], ["revoked", "lift", "up"]),
+        // Both between two turns.
+        ([.PadStops, .Up(.RightCmd), .Run(100)], ["revoked", "up", "lift"]),
+        ([.Release, .Up(.RightCmd), .Run(100)], ["revoked", "up"]),
+        // Nothing forced: only the key-up.
+        ([.Up(.RightCmd), .Run(100)], ["up"]),
+    ]
+    let wrong: Vec<str> = []
+    for (more, want) in cases {
+        let script = press.clone()
+        script.append_copy(more)
+        script.append_copy([.Free])
+        let (_, engine) = rig_with(one_layer([.RightCmd]), bloodpad.core.Lease.Limits.default(), script)
+        if engine.ends != want { wrong.push("${more.len()}: ${std.text.join(engine.ends, " ")} != ${std.text.join(want, " ")}") }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+test "changes that are out of date are never asked for" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let engine = one_layer([.RightCmd])
+    engine.greedy = true
+    let trouble = ""
+    let right = HoldSet.of([.RightCmd])
+    provide { Haptics.None, Machine.Sim(m.share()), Trackpad.Sim(m.share()), bloodpad.core.Pointer.Sim(m.share()) } {
+        let _ = Trackpad.start()
+        try {
+            let t = TouchTask.new(DEFAULT_TICK)
+            let one = bloodpad.core.Lease.keys_id(1, right.bits)
+            c.lease.set_keys(one, .KeyUp, T0)
+            assert c.changes.push(one, T0)
+            let _ = t.turn(c, mut engine)?
+            assert c.lease.is_asked() && engine.told == [right]
+            // The pump tells the lease first, so a change may be on its way.
+            c.lease.set_keys(bloodpad.core.Lease.keys_id(2, 0), .KeyUp, T0)
+            let _ = t.turn(c, mut engine)?
+            assert !c.lease.is_asked() && engine.told == [right]
+            c.lease.set_keys(bloodpad.core.Lease.keys_id(3, right.bits), .KeysChanged, T0)
+            let _ = t.turn(c, mut engine)?
+            assert !c.lease.is_asked()
+        } catch {
+            TouchError { message } => trouble = message
+        }
+    }
+    Shared.release_mutex(move m)
+    assert trouble == ""
+}
+
+test "a sleep that begins while the pump looks for the pointer leaves no freeze behind" {
+    let all = play([.NapsAtPosition(true), .Run(50), .Down(.RightCmd), .Run(10), .Free, .NapsAtPosition(false), .Run(300), .Free, .Up(.RightCmd)])
+    assert all[0] == "woke" || all[0] == "trackpad back"
+    assert !all.contains("frozen")
+    // Asked for before the sleep, and the key went up during it: the pump looks at the keys before it answers.
+    assert play([.Run(50), .Down(.RightCmd), .Run(5), .UpUnseen(.RightCmd), .Sleep(3000), .TouchHangs(5), .Free]) == ["woke"]
+}
+
+test "frames reach the engine with y from the top, and lost fingers are lifted" {
+    let (engine, trouble) = told([.Fingers(2), .Fingers(1), .Fingers(0), .Run(0), .Fingers(3), .Run(0)], { _ => () })
+    assert trouble == "" && engine.fingers == [2, 1, 0, 3] && engine.first_y == 0.25
+    // The trackpad stops: an empty frame, once. What was still waiting is thrown away with the old start.
+    let (engine, trouble) = told([.Fingers(2), .Run(0), .Fingers(1), .PadStops, .Run(0), .Run(0), .Run(0), .Fingers(1), .Run(0)], { _ => () })
+    assert trouble == "" && engine.fingers == [2, 0, 1]
+}
+
+test "a finger keeps its id when either of its numbers changes, until it lifts" {
+    let (engine, trouble) = told([.Fingers(1), .Fingers(1), .Fingers(1), .Fingers(0), .Fingers(1), .Run(0)], { mut m =>
+        for i in 0..m.frames.len() {
+            // Once each frame: it is a new number.
+            if std.bytes.load_u32_le(m.frames[i], SLOT_HEADER + FINGER_AT) < 100 { continue }
+            m.frames[i].put_u32_le(SLOT_HEADER + PATH_AT, i.to_u32() + 5)
+            m.frames[i].put_u32_le(SLOT_HEADER + FINGER_AT, i.to_u32() % 3)
+        }
+    })
+    assert trouble == "" && engine.fingers == [1, 1, 1, 0, 1] && engine.ids == [5, 5, 5, 9]
+    // Everything lifts when the trackpad is lost, for the ids as well.
+    let (engine, _) = told([.Fingers(1), .Run(0), .PadStops, .Run(0), .Run(0), .Run(0), .Fingers(1), .Run(0)], { mut m =>
+        if m.frame == 2 { for slot in mut m.frames { slot.put_u32_le(SLOT_HEADER + PATH_AT, 8) } }
+    })
+    assert engine.fingers == [1, 0, 1] && engine.ids == [1, 8]
+}
+
+test "a contact that only hovers is no touch, so the frame after the last lift is empty" {
+    let (engine, _) = told([.Fingers(1), .Run(0), .Fingers(1), .Run(0)], { mut m =>
+        if m.frame == 2 {
+            for slot in mut m.frames { slot.put_u32_le(SLOT_HEADER + STATE_AT, 7) }
+        }
+    })
+    assert engine.fingers == [1, 0]
+}
+
+test "a layout that doesn't fit ends the touch task with a clear message" {
+    let (engine, trouble) = told([.Run(0), .Fingers(2), .Run(0)], { mut m =>
+        for slot in mut m.frames { slot.put_u32_le(SLOT_HEADER + RECORD_BYTES + FRAME_AT, 99) }
+    })
+    assert engine.fingers.is_empty() && trouble.contains("a layout that Bloodpad doesn't know")
+    // And a shim that was built with other sizes.
+    let (_, trouble) = told([.Fingers(1), .Run(0)], { mut m =>
+        for slot in mut m.frames { slot = std.bytes.Bytes.zeroed(SLOT_BYTES + 8) }
+    })
+    assert trouble.contains("shim's slot")
+}
+
+/// Counts its closes, and says whether the pointer was still held then.
+priv struct Closer { layer: OneLayer, m: Shared<Mutex<Mac>>, closes: Shared<Atomic<u64>>, held: Shared<Atomic<u64>> }
+
+impl Consumer for Closer {
+    fn keys(mut l: Self, held: HoldSet, at_ns: u64) -> Answer { Consumer.keys(mut l.layer, held, at_ns) }
+    fn revoked(mut l: Self, why: bloodpad.core.Lease.Reason, now: u64) -> Answer { Consumer.revoked(mut l.layer, why, now) }
+    fn other_key(mut l: Self, at_ns: u64) -> Answer { Consumer.other_key(mut l.layer, at_ns) }
+    fn touches(mut l: Self, frame: Frame) -> Answer { Consumer.touches(mut l.layer, frame) }
+    fn tick(mut l: Self, now: u64) -> Answer { Consumer.tick(mut l.layer, now) }
+    fn close(move l: Self) {
+        let Closer { layer: _, m, closes, held } = move l
+        let frozen = m.with_mutex { mut m => m.frozen }
+        let _ = closes.with { c => c.fetch_add(1, .SeqCst) }
+        if frozen { let _ = held.with { c => c.fetch_add(1, .SeqCst) } }
+        Shared.release_mutex(move m)
+        Shared.release_atomic(move closes)
+        Shared.release_atomic(move held)
+    }
+}
+
+test "the report says which source missed a held key" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let report = PumpReport {}
+    let trouble = ""
+    m.with_mutex { mut m => m.unread = HoldSet.of([.Fn]) }
+    provide {
+        Cursor.Sim(m.share()), Keyboard.Sim(m.share()), Machine.Sim(m.share()), Trackpad.Sim(m.share()), bloodpad.core.Pointer.Sim(m.share()),
+    } {
+        try {
+            let p = Pump.start()?
+            for key in [HoldKey.Fn, HoldKey.LeftOption] {
+                for down in [true, false] {
+                    m.with_mutex { mut m => m.press(key, down) }
+                    // Not a multiple of the time between looks: a key-up right before one is a release without its event.
+                    for _i in 0..307 {
+                        m.with_mutex { mut m => m.now += 5 * MS }
+                        let _ = p.turn(c)?
+                    }
+                }
+            }
+            report = p.report()
+            p.stop(c)
+        } catch { KeyError { message } => trouble = message }
+    }
+    Shared.release_mutex(move m)
+    assert trouble == ""
+    // fn is let go at the first look, and the looks go on for a second.
+    assert report.keys[HoldKey.Fn.index()] == KeyReport {
+        downs: 1, released: 1, events: 2, down_flags: 0x80_0100, up_flags: 0x100, looks: 10, in_state: 10, hid_flags: 0x100,
+    }
+    assert report.keys[HoldKey.LeftOption.index()] == KeyReport {
+        downs: 1, ups: 1, events: 2, down_flags: 0x08_0120, up_flags: 0x100, looks: 10, in_flags: 10, in_state: 10, hid_flags: 0x08_0120,
+    }
+    assert report.keys[HoldKey.RightCmd.index()] == KeyReport {}
+}

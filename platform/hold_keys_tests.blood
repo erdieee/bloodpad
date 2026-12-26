@@ -1,0 +1,270 @@
+/// Synthetic key events only: these tests say nothing about what a real keyboard sends.
+namespace bloodpad.platform
+
+priv const R: HoldSet = HoldSet { bits: 2 }
+priv const L: HoldSet = HoldSet { bits: 1 }
+priv const BOTH: HoldSet = HoldSet { bits: 3 }
+priv const NEITHER: HoldSet = HoldSet {}
+
+/// Flags as a keyboard would send them for these keys.
+priv fn flags_of(held: HoldSet) -> u64 {
+    let flags: u64 = 0x100
+    for facts in KEY_FACTS {
+        if held.contains(facts.key) { flags = flags | facts.side | facts.kind }
+    }
+    flags
+}
+
+priv fn key_slot(kind: u32, keycode: u32, flags: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(KEY_SLOT_BYTES)
+    b.put_u64_le(0, 77)
+    b.put_u64_le(8, flags)
+    b.put_u32_le(16, kind)
+    b.put_u32_le(20, keycode)
+    b
+}
+
+/// The event for `key`, after which the keys in `held` are down.
+priv fn event(key: HoldKey, held: HoldSet) -> KeyEvent { .Modifier { key: .Some(key), down: held, agree: true } }
+
+/// Caps Lock, or any key without a name here.
+priv fn other_event(held: HoldSet) -> KeyEvent { .Modifier { key: .None, down: held, agree: true } }
+
+test "the set and the table agree with the header files" {
+    assert HoldSet.of([.LeftCmd]) == L && HoldSet.of([.RightCmd]) == R && HoldSet.of([.RightCmd, .LeftCmd]) == BOTH
+    assert HoldSet.of([]).is_empty() && !L.contains(.RightCmd)
+    let codes: u64 = 0
+    let sides: u64 = 0
+    for i in 0..KEY_FACTS.len() {
+        let facts = KEY_FACTS[i]
+        assert facts.key.index() == i
+        codes = codes | (1 << facts.code.to_u64())
+        assert sides & facts.side == 0
+        sides = sides | facts.side
+    }
+    assert KEY_FACTS.len() == HOLD_KEYS
+    // 54 to 63 without Caps Lock, 57. NX_DEVICE_ALPHASHIFT_STATELESS_MASK, 0x80, is no side.
+    assert codes == 0x3ff << 54 & ~(1 << 57) && sides == 0x80_207f
+}
+
+test "an event keeps its own time, unless that can't be right" {
+    let slot = key_slot(12, 54, 0)
+    for (at, now, want) in [
+        (T0, T0 + 3 * MS, T0), (T0, T0, T0), (T0, T0 + 1000 * MS, T0), (T0, T0 + 1000 * MS + 1, T0 + 1000 * MS + 1), (0u64, T0, T0),
+        (T0 + 1, T0, T0), (18_446_744_073_709_551_615, T0, T0),
+    ] {
+        slot.put_u64_le(0, at)
+        assert event_time(slot, now) == want
+    }
+    assert event_time(slot.view_of()[..8], 5) == 5
+}
+
+test "decodes both Cmd keys" {
+    assert KeyEvent.decode(key_slot(12, 54, 0x10_0010)) == .Some(event(.RightCmd, R))
+    assert KeyEvent.decode(key_slot(12, 55, 0x10_0008)) == .Some(event(.LeftCmd, L))
+    assert KeyEvent.decode(key_slot(12, 54, 0x100)) == .Some(event(.RightCmd, NEITHER))
+}
+
+test "decodes every hold key, alone and among all others" {
+    for facts in KEY_FACTS {
+        let alone = HoldSet.of([facts.key])
+        assert KeyEvent.decode(key_slot(12, facts.code, flags_of(alone))) == .Some(event(facts.key, alone))
+        let all = HoldSet { bits: 0x1ff }
+        assert KeyEvent.decode(key_slot(12, facts.code, flags_of(all))) == .Some(event(facts.key, all))
+    }
+    for bits in 0u64..512 {
+        let set = HoldSet { bits: bits.to_u16() }
+        assert HoldSet.from_flags(flags_of(set)) == set && flags_agree(flags_of(set))
+        // Caps Lock on changes nothing.
+        assert HoldSet.from_flags(flags_of(set) | 0x1_0080) == set
+    }
+}
+
+test "the resync reads each side from its own flag" {
+    assert HoldSet.from_flags(0x10_0010) == R && HoldSet.from_flags(0x10_0008) == L
+    assert HoldSet.from_flags(0x10_0018) == BOTH && HoldSet.from_flags(0x10_0000) == NEITHER
+    // A side bit without the bit of its kind is a doubt, and so is the wrong kind.
+    assert HoldSet.from_flags(0x18) == NEITHER && HoldSet.from_flags(0x02_0010) == NEITHER
+}
+
+test "other keycodes are not kept" {
+    let caps = KeyEvent.decode(key_slot(12, 57, 0x1_0000))
+    let odd = KeyEvent.decode(key_slot(12, 200, 0x1_0000))
+    assert caps == odd && caps == .Some(other_event(NEITHER))
+}
+
+test "decodes tap notices, unknown types and bad sizes" {
+    assert KeyEvent.decode(key_slot(0xffff_fffe, 0, 0)) == .Some(.DisabledByTimeout)
+    assert KeyEvent.decode(key_slot(0xffff_ffff, 0, 0)) == .Some(.DisabledByUserInput)
+    assert KeyEvent.decode(key_slot(10, 54, 0x10_0010)) == .Some(.Unknown)
+    let whole_slot = key_slot(12, 54, 0)
+    assert KeyEvent.decode(whole_slot.view_of()[..KEY_SLOT_BYTES - 1]) is .None
+}
+
+test "right and left are separate" {
+    let k = Keys.new()
+    assert k.apply(event(.LeftCmd, L)) == Step { down: L }
+    assert k.held() == L
+    assert k.apply(event(.LeftCmd, NEITHER)) == Step { up: L }
+    assert k.apply(event(.RightCmd, R)) == Step { down: R }
+    assert k.held() == R
+    assert k.apply(event(.RightCmd, NEITHER)) == Step { up: R }
+    assert !k.any_held()
+    assert k.state(.RightCmd) == KeyState { downs: 1, ups: 1 } && k.state(.LeftCmd) == KeyState { downs: 1, ups: 1 }
+}
+
+test "both held, right released first" {
+    let k = Keys.new()
+    k.apply(event(.LeftCmd, L))
+    assert k.apply(event(.RightCmd, BOTH)) == Step { down: R }
+    assert k.apply(event(.RightCmd, L)) == Step { up: R }
+    assert k.held() == L
+    assert k.apply(event(.LeftCmd, NEITHER)) == Step { up: L }
+    assert k.bits == Tally { ok: 3, bad: 0 }
+}
+
+test "both held, left released first" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, R))
+    assert k.apply(event(.LeftCmd, BOTH)) == Step { down: L }
+    assert k.apply(event(.LeftCmd, R)) == Step { up: L }
+    assert k.held() == R
+    assert k.apply(event(.RightCmd, NEITHER)) == Step { up: R }
+    assert k.bits == Tally { ok: 3, bad: 0 }
+}
+
+test "a missed key-up is released by the next resync" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, R))
+    assert k.resync(R) == Step {}
+    assert k.held() == R
+    assert k.resync(NEITHER) == Step { released: R }
+    let right = k.state(.RightCmd)
+    assert !right.held && right.ups == 0 && right.released == 1 && k.resyncs == 2
+    // The key-up may only have been late.
+    assert k.apply(event(.RightCmd, NEITHER)) == Step {}
+    assert k.state(.RightCmd).ignored == 1
+    assert k.apply(event(.RightCmd, R)) == Step { down: R }
+}
+
+test "a missed key-up is released by any event that shows it" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, R))
+    assert k.apply(other_event(NEITHER)) == Step { released: R }
+    k.apply(event(.RightCmd, R))
+    assert k.apply(event(.LeftCmd, L)) == Step { released: R, down: L }
+    assert k.others == 1
+    // Several at once, and the key of the event goes up as an event should.
+    let three = HoldSet.of([.LeftCmd, .Fn, .RightShift])
+    k.apply(event(.Fn, HoldSet.of([.LeftCmd, .Fn])))
+    k.apply(event(.RightShift, three))
+    assert k.held() == three
+    assert k.apply(event(.Fn, NEITHER)) == Step { up: HoldSet.of([.Fn]), released: HoldSet.of([.LeftCmd, .RightShift]) }
+}
+
+test "other modifiers leave a held key alone" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, R))
+    assert k.apply(other_event(R)) == Step {}
+    assert k.held() == R && k.others == 1
+}
+
+test "a repeated event changes nothing" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, R))
+    assert k.apply(event(.RightCmd, R)) == Step {}
+    assert k.state(.RightCmd) == KeyState { held: true, downs: 1, ignored: 1 }
+    k.apply(event(.RightCmd, NEITHER))
+    assert k.apply(event(.RightCmd, NEITHER)) == Step {}
+    assert k.state(.RightCmd) == KeyState { downs: 1, ups: 1, ignored: 2 }
+}
+
+test "right Cmd held at startup counts only once pressed again" {
+    let k = Keys.new()
+    assert k.resync(R) == Step {}
+    assert !k.any_held()
+    assert k.apply(event(.LeftCmd, BOTH)) == Step { down: L }
+    assert k.held() == L
+    assert k.apply(event(.RightCmd, L)) == Step {}
+    assert k.state(.RightCmd) == KeyState { ignored: 1 }
+    assert k.apply(event(.RightCmd, BOTH)) == Step { down: R }
+}
+
+test "tap disabled while held" {
+    for notice in [KeyEvent.DisabledByTimeout, KeyEvent.DisabledByUserInput] {
+        let k = Keys.new()
+        k.apply(event(.RightCmd, R))
+        k.apply(event(.LeftCmd, BOTH))
+        assert k.apply(notice) == Step {}
+        // Left went up while the tap was off, right is still down.
+        assert k.resync(R) == Step { released: L }
+        assert k.held() == R
+        assert k.apply(event(.RightCmd, NEITHER)) == Step { up: R }
+        assert k.timeouts + k.user_inputs == 1
+        assert k.bits == Tally { ok: 1, bad: 0 }
+    }
+}
+
+test "a tap that stays off releases all keys" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, R))
+    k.apply(event(.LeftCmd, BOTH))
+    k.apply(event(.Fn, HoldSet.of([.LeftCmd, .RightCmd, .Fn])))
+    k.apply(.DisabledByTimeout)
+    assert k.lose_track() == Step { released: HoldSet.of([.LeftCmd, .RightCmd, .Fn]) }
+    assert !k.any_held()
+}
+
+test "in doubt means not held" {
+    let k = Keys.new()
+    // The general Cmd flag without the side bit, and the side bit without the general flag.
+    for flags in [0x10_0000u64, 0x10] {
+        let .Some(e) = KeyEvent.decode(key_slot(12, 54, flags)) else { assert false; return }
+        assert k.apply(e) == Step {}
+    }
+    assert k.apply(.Unknown) == Step {}
+    assert !k.any_held() && k.unknown == 1
+    assert k.bits == Tally { ok: 0, bad: 1 }
+}
+
+test "swapped side bits are a mismatch" {
+    let k = Keys.new()
+    k.apply(event(.RightCmd, L))
+    k.apply(event(.RightCmd, NEITHER))
+    assert k.bits == Tally { ok: 0, bad: 1 }
+    assert k.state(.RightCmd).downs == 0
+}
+
+/// Presses and releases keys at random. Some events are lost, and now and then there is a resync.
+test "any combination, with missed events, is right again after a resync" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let missed: u64 = 0
+    for _round in 0..100 {
+        let k = Keys.new()
+        // What the fingers do.
+        let real = HoldSet {}
+        for _step in 0..60 {
+            let facts = KEY_FACTS[rng.below(HOLD_KEYS)]
+            real = HoldSet { bits: real.bits ^ facts.key.bit() }
+            let before = k.held()
+            if rng.below(4) == 0 {
+                missed += 1
+            } else {
+                let .Some(e) = KeyEvent.decode(key_slot(12, facts.code, flags_of(real))) else { assert false; return }
+                let step = k.apply(e)
+                let gone = step.up.bits | step.released.bits
+                assert step.down.bits & gone == 0 && k.held().bits == before.bits & ~gone | step.down.bits
+                // Every event shows all keys, so nothing that is up can stay held.
+                assert k.held().bits & ~real.bits == 0 && k.held().contains(facts.key) == real.contains(facts.key)
+            }
+            if rng.below(8) == 0 {
+                k.resync(HoldSet.from_flags(flags_of(real)))
+                assert k.held().bits & ~real.bits == 0
+            }
+        }
+        // Everything is let go, and every one of those events is lost.
+        let left = k.held()
+        assert k.resync(HoldSet.from_flags(flags_of(HoldSet {}))).released == left && !k.any_held()
+    }
+    assert missed > 0
+}

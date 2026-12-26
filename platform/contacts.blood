@@ -1,0 +1,266 @@
+/// Decodes the bytes the shim copied into plain contacts, and checks that they have the layout this code expects.
+/// Pure: no device, no clock, no output.
+///
+/// Apple documents none of this. The layout was seen on macOS 27.2.1 only (DECISIONS.md), so `LayoutCheck` compares it
+/// with what the callback was told separately, in every frame.
+namespace bloodpad.platform
+
+/// `Slot` in shim.c: a header, then room for `MAX_FINGERS` records.
+pub const SLOT_HEADER: u64 = 32
+pub const MAX_FINGERS: u64 = 16
+pub const RECORD_BYTES: u64 = 96
+pub const SLOT_BYTES: u64 = SLOT_HEADER + MAX_FINGERS * RECORD_BYTES
+
+/// Offsets inside one record.
+pub const FRAME_AT: u64 = 0
+pub const TIMESTAMP_AT: u64 = 8
+pub const PATH_AT: u64 = 16
+pub const STATE_AT: u64 = 20
+pub const FINGER_AT: u64 = 24
+pub const X_AT: u64 = 32
+pub const Y_AT: u64 = 36
+pub const SIZE_AT: u64 = 48
+pub const FORCE_AT: u64 = 52
+pub const ANGLE_AT: u64 = 56
+pub const MAJOR_AT: u64 = 60
+pub const MINOR_AT: u64 = 64
+pub const DENSITY_AT: u64 = 92
+
+/// Every float in a record, those without a use here included.
+priv const FLOATS: [u64; 14] = [
+    X_AT, Y_AT, 40, 44, SIZE_AT, FORCE_AT, ANGLE_AT, MAJOR_AT, MINOR_AT, 68, 72, 76, 80, DENSITY_AT,
+]
+
+/// What the callback was told, plus how many record bytes the shim kept.
+@derive(Copy)
+pub struct Header {
+    /// When the frame reached this process, on the clock of `Machine.now_ns`.
+    pub arrival_ns: u64
+    /// On the trackpad's own clock, which runs at another speed than the Mac's.
+    pub timestamp: f64
+    pub frame: i32
+    pub count: i32
+    pub copied: u64
+}
+
+/// One finger or palm in one frame.
+@derive(Copy, std.Show)
+pub struct Contact {
+    /// Stays the same while the finger is down, and is used again afterwards. It starts as `path`, and `TouchTask` keeps it the same
+    /// when that number changes.
+    pub id: i32
+    /// The trackpad's two numbers for a finger, only to find out what they do. `finger` changed 23 times in 7 of 17 recorded touches, so it
+    /// is probably macOS's guess at which finger it is. `path` is the number of the touch: it never changed while a finger stayed down
+    /// (DECISIONS.md).
+    pub path: i32 = 0
+    pub finger: i32 = 0
+    /// From 0 to 1, with 0, 0 at the top left: next to the keyboard. The device itself counts y from the bottom.
+    pub x: f64
+    pub y: f64
+    /// Grows with the contact area. No known unit.
+    pub size: f32
+    /// The ellipse of the contact, in mm if the common description is right.
+    pub major: f32
+    pub minor: f32
+    pub angle: f32
+    pub density: f32
+    /// The float at offset 52, 0 to 734 seen. Of all numbers it tells light presses from firm ones best. Which unit is unknown.
+    pub force: f32
+}
+
+/// A record as the device sent it.
+@derive(Copy)
+pub struct Record {
+    pub frame: i32
+    pub timestamp: f64
+    pub path: i32
+    pub state: i32
+    pub finger: i32
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub force: f32
+    pub angle: f32
+    pub major: f32
+    pub minor: f32
+    pub density: f32
+}
+
+priv fn i32_at(bytes: [u8], at: u64) -> i32 { std.bytes.load_u32_le(bytes, at).to_i32() }
+
+priv fn f32_at(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, at)) }
+
+priv fn f64_at(bytes: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(bytes, at)) }
+
+/// The header, or `None` when the slot is shorter than it claims to be.
+pub fn Header.decode(slot: [u8]) -> Option<Header> {
+    if slot.len() < SLOT_HEADER { return .None }
+    let copied = std.bytes.load_u32_le(slot, 24).to_u64()
+    if copied > slot.len() - SLOT_HEADER { return .None }
+    .Some(Header {
+        arrival_ns: std.bytes.load_u64_le(slot, 0),
+        timestamp: f64_at(slot, 8),
+        frame: i32_at(slot, 16),
+        count: i32_at(slot, 20),
+        copied,
+    })
+}
+
+/// Whole records in `raw`; a truncated tail doesn't count.
+pub fn record_count(raw: [u8]) -> u64 { std.num.min(raw.len() / RECORD_BYTES, MAX_FINGERS) }
+
+pub fn Record.decode(raw: [u8], index: u64) -> Option<Record> {
+    if index >= record_count(raw) { return .None }
+    let r = raw[index * RECORD_BYTES..(index + 1) * RECORD_BYTES]
+    .Some(Record {
+        frame: i32_at(r, FRAME_AT),
+        timestamp: f64_at(r, TIMESTAMP_AT),
+        path: i32_at(r, PATH_AT),
+        state: i32_at(r, STATE_AT),
+        finger: i32_at(r, FINGER_AT),
+        x: f32_at(r, X_AT),
+        y: f32_at(r, Y_AT),
+        size: f32_at(r, SIZE_AT),
+        force: f32_at(r, FORCE_AT),
+        angle: f32_at(r, ANGLE_AT),
+        major: f32_at(r, MAJOR_AT),
+        minor: f32_at(r, MINOR_AT),
+        density: f32_at(r, DENSITY_AT),
+    })
+}
+
+/// The states commonly named "make touch" and "touching". Seen here: 1 before a touch, 4 during it, 7 after it.
+/// The trackpad also reports a contact shortly before and after it touches.
+pub fn Record.is_touching(r: Record) -> bool { r.state == 3 || r.state == 4 }
+
+/// The plain contact, or `None` if the numbers can't be a position on the trackpad.
+pub fn Contact.from_record(r: Record) -> Option<Contact> {
+    if !near_unit(r.x) || !near_unit(r.y) { return .None }
+    for v in [r.size, r.force, r.angle, r.major, r.minor, r.density] {
+        if !v.is_finite() { return .None }
+    }
+    .Some(Contact {
+        id: r.path,
+        path: r.path,
+        finger: r.finger,
+        x: std.num.clamp(r.x.to_f64(), 0.0, 1.0),
+        y: 1.0 - std.num.clamp(r.y.to_f64(), 0.0, 1.0),
+        size: r.size,
+        major: r.major,
+        minor: r.minor,
+        angle: r.angle,
+        density: r.density,
+        force: r.force,
+    })
+}
+
+/// Matches and mismatches per check. `frame`, `timestamp` and `stride` compare bytes with values the
+/// callback passed separately, so they are the strong ones; the rest only ask if values look sane.
+pub struct Evidence {
+    pub length: Tally = Tally {}
+    pub frame: Tally = Tally {}
+    pub timestamp: Tally = Tally {}
+    pub stride: Tally = Tally {}
+    pub position: Tally = Tally {}
+    pub state: Tally = Tally {}
+    pub finite: Tally = Tally {}
+    /// Frames with more fingers than the shim keeps.
+    pub clipped: u64 = 0
+    /// Distance between the first two copies of the timestamp, whatever stride was assumed.
+    pub repeat_min: u64 = std.u64.MAX
+    pub repeat_max: u64 = 0
+}
+
+/// Byte distance between the first two places `timestamp` appears in `raw`. This finds the real
+/// record size without assuming one.
+pub fn timestamp_repeat(raw: [u8], timestamp: f64) -> Option<u64> {
+    let want = timestamp.to_bits()
+    if want == 0 { return .None }
+    let first: Option<u64> = .None
+    let at: u64 = 0
+    while at + 8 <= raw.len() {
+        if std.bytes.load_u64_le(raw, at) == want {
+            if first is .Some(start) { return .Some(at - start) }
+            first = .Some(at)
+        }
+        at += 4
+    }
+    .None
+}
+
+/// Whether x or y is close to the 0..1 pad, allowing a little overshoot at the edges.
+pub fn near_unit(v: f32) -> bool { v >= -0.05 && v <= 1.05 }
+
+priv fn all_finite(record: [u8]) -> bool {
+    for at in FLOATS {
+        if !f32_at(record, at).is_finite() { return false }
+    }
+    true
+}
+
+pub fn Evidence.check(mut e: Evidence, h: Header, raw: [u8]) {
+    let fingers = std.num.max(h.count, 0).to_u64()
+    if fingers > MAX_FINGERS { e.clipped += 1 }
+    e.length.note(h.count >= 0 && raw.len() == std.num.min(fingers, MAX_FINGERS) * RECORD_BYTES)
+    for i in 0..record_count(raw) {
+        let .Some(c) = Record.decode(raw, i) else { break }
+        let same_frame = c.frame == h.frame
+        let same_time = c.timestamp.to_bits() == h.timestamp.to_bits()
+        if i == 0 {
+            e.frame.note(same_frame)
+            e.timestamp.note(same_time)
+        } else {
+            e.stride.note(same_frame && same_time)
+        }
+        e.position.note(near_unit(c.x) && near_unit(c.y))
+        e.state.note(c.state >= 0 && c.state <= 7)
+        e.finite.note(all_finite(raw[i * RECORD_BYTES..(i + 1) * RECORD_BYTES]))
+    }
+    if timestamp_repeat(raw, h.timestamp) is .Some(gap) {
+        e.repeat_min = std.num.min(e.repeat_min, gap)
+        e.repeat_max = std.num.max(e.repeat_max, gap)
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Verdict { NoTouches, Contradicted, NeedsTwoFingers, Consistent }
+
+/// Bytes that contradict what the callback was told.
+priv fn Evidence.strong_misses(e: Evidence) -> u64 { e.length.bad + e.frame.bad + e.timestamp.bad + e.stride.bad }
+
+pub fn Evidence.verdict(e: Evidence) -> Verdict {
+    // Mismatches first: a frame with a bad length may have no records to check.
+    if e.strong_misses() + e.position.bad + e.state.bad + e.finite.bad > 0 { return .Contradicted }
+    if e.frame.ok + e.frame.bad == 0 { return .NoTouches }
+    if e.stride.ok == 0 { .NeedsTwoFingers } else { .Consistent }
+}
+
+/// Frames with a finger in which odd values also count against the layout. Later a single odd value only drops
+/// that contact.
+pub const LAYOUT_FRAMES: u64 = 250
+
+/// Decides whether the records can be trusted. There is nothing to check before the first touch.
+pub struct LayoutCheck {
+    pub evidence: Evidence = Evidence {}
+    priv is_wrong: bool = false
+}
+
+/// Checks one frame. False from the first frame on that contradicts the layout, and then for good.
+pub fn LayoutCheck.passes(mut c: LayoutCheck, h: Header, raw: [u8]) -> bool {
+    if c.is_wrong { return false }
+    c.evidence.check(h, raw)
+    let e = c.evidence
+    let is_early = e.frame.ok + e.frame.bad <= LAYOUT_FRAMES
+    c.is_wrong = e.strong_misses() > 0 || (is_early && e.verdict() == .Contradicted)
+    !c.is_wrong
+}
+
+/// What to tell the user when `passes` says no.
+pub fn LayoutCheck.problem(c: LayoutCheck) -> str {
+    let out = "this macOS sends touches in a layout that Bloodpad doesn't know, so it can't read the trackpad"
+    let e = c.evidence
+    if e.repeat_max > 0 && (e.repeat_min != RECORD_BYTES || e.repeat_max != RECORD_BYTES) {
+        out.push(" (records of ${e.repeat_min} bytes, not $RECORD_BYTES)")
+    }
+    out
+}

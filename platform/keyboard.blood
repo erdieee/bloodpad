@@ -1,0 +1,82 @@
+/// The listen-only event tap for the hold keys, and the few key states that are read beside it.
+namespace bloodpad.platform
+
+/// shim.c. The tap callback stays inside it and never enters Blood.
+pub shareable extern service KeyShim {
+    fn start() -> u64 = "bp_keys_start"
+    fn pump(timeout_ns: u64) -> i32 = "bp_keys_pump"
+    fn next(mut out: [u8]) -> i32 = "bp_keys_next"
+    fn dropped() -> u64 = "bp_keys_dropped"
+}
+
+/// CoreGraphics and CoreFoundation, called directly. `tap` is the CFMachPortRef from `KeyShim.start`.
+pub shareable extern service KeySystem {
+    fn flags(state: i32) -> u64 = "CGEventSourceFlagsState"
+    fn is_down(state: i32, keycode: u16) -> bool = "CGEventSourceKeyState"
+    fn counter(state: i32, kind: u32) -> u32 = "CGEventSourceCounterForEventType"
+    fn tap_enable(tap: u64, on: bool) = "CGEventTapEnable"
+    fn tap_enabled(tap: u64) -> bool = "CGEventTapIsEnabled"
+    fn port_invalidate(tap: u64) = "CFMachPortInvalidate"
+    fn release(tap: u64) = "CFRelease"
+}
+
+/// What the pump needs from the keyboard. All calls are the pump's, on one thread.
+pub shareable service Keyboard {
+    /// The tap, or 0 if macOS refused it.
+    fn open() -> u64
+    fn close(tap: u64)
+    /// Turns the tap on again. False if it stays off.
+    fn turn_on(tap: u64) -> bool
+    fn is_on(tap: u64) -> bool
+    /// Waits for one event. False if there will never be another one.
+    fn wait(timeout_ns: u64) -> bool
+    /// Copies the next event. 1 for an event, 0 for none, below 0 if `out` has the wrong size.
+    fn next(mut out: [u8]) -> i32
+    /// CGEventFlags of the hardware now, apart from the events.
+    fn flags() -> u64
+    fn is_esc_down() -> bool
+    /// The hardware's state of one hold key, asked for by its keycode. Only for the hardware test: no key is held or
+    /// released because of it.
+    fn is_down(key: HoldKey) -> bool
+    /// How many keys were pressed since the system started; which ones, nobody can tell from this. Modifiers and
+    /// repeats don't count, nor do media keys (CGEventSource.h).
+    fn key_downs() -> u32
+}
+
+/// kCGEventSourceStateHIDSystemState: the hardware's state, without events that apps post into a session.
+priv const HID_STATE: i32 = 1
+/// kCGEventKeyDown.
+priv const KEY_DOWN: u32 = 10
+/// kVK_Escape.
+priv const ESC: u16 = 0x35
+/// kCFRunLoopRunFinished: the pump returned at once because the tap's source is gone.
+priv const RUN_FINISHED: i32 = 1
+
+pub layer Keyboard.Live: Keyboard needs { KeyShim, KeySystem } {
+    fn open() -> u64 { KeyShim.start() }
+    fn close(tap: u64) {
+        KeySystem.port_invalidate(tap)
+        KeySystem.release(tap)
+    }
+    fn turn_on(tap: u64) -> bool {
+        KeySystem.tap_enable(tap, true)
+        KeySystem.tap_enabled(tap)
+    }
+    fn is_on(tap: u64) -> bool { KeySystem.tap_enabled(tap) }
+    fn wait(timeout_ns: u64) -> bool { KeyShim.pump(timeout_ns) != RUN_FINISHED }
+    fn next(mut out: [u8]) -> i32 { KeyShim.next(mut out) }
+    fn flags() -> u64 { KeySystem.flags(HID_STATE) }
+    // This call is wrong for the Cmd keys. For Esc it was right (DECISIONS.md).
+    fn is_esc_down() -> bool { KeySystem.is_down(HID_STATE, ESC) }
+    fn is_down(key: HoldKey) -> bool { KeySystem.is_down(HID_STATE, KEY_FACTS[key.index()].code.to_u16()) }
+    fn key_downs() -> u32 { KeySystem.counter(HID_STATE, KEY_DOWN) }
+}
+
+/// Control, Option and Command in CGEventFlags.
+priv const PANIC_FLAGS: u64 = 0x1c_0000
+
+/// Ctrl+Opt+Cmd+Esc. This reads the state of Esc, and only while those three modifiers are down, so no key events are
+/// subscribed to. An Esc tap shorter than one turn of the pump can be missed.
+priv fn panic_pressed() -> bool needs { Keyboard } {
+    Keyboard.flags() & PANIC_FLAGS == PANIC_FLAGS && Keyboard.is_esc_down()
+}

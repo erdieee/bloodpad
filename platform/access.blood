@@ -1,0 +1,31 @@
+/// The permissions. Looking never shows a dialog. Asking does, so it is a service of its own: code that isn't
+/// given `AccessPrompt` can't ask.
+namespace bloodpad.platform
+
+pub shareable extern service AccessSystem {
+    fn can_listen() -> bool = "CGPreflightListenEventAccess"
+    fn can_post() -> bool = "CGPreflightPostEventAccess"
+    fn can_block() -> bool = "AXIsProcessTrusted"
+}
+
+pub shareable service Access {
+    /// Input Monitoring, which the hold keys need.
+    fn can_listen() -> bool
+    /// Posting events, which macOS lists under Accessibility. The actions need it; the pointer doesn't.
+    fn can_post() -> bool
+    /// Accessibility, for blocking clicks and scrolling.
+    fn can_block() -> bool
+}
+
+pub layer Access.Live: Access needs { AccessSystem } {
+    fn can_listen() -> bool { AccessSystem.can_listen() }
+    fn can_post() -> bool { AccessSystem.can_post() }
+    fn can_block() -> bool { AccessSystem.can_block() }
+}
+
+/// Shows the system's dialog if the user hasn't decided yet. Returns whether access is already granted. A new
+/// permission usually counts only after a restart of the app.
+pub extern service AccessPrompt {
+    fn request_listen() -> bool = "CGRequestListenEventAccess"
+    fn request_block() -> bool = "bp_ask_accessibility"
+}

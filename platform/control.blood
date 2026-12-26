@@ -1,0 +1,373 @@
+/// Runs the pump, the touch task and the watchdog. `bloodpad.core.Lease` decides whether the pointer may be frozen;
+/// nothing here, in a config, an action or a window can keep it frozen.
+///
+/// Each of the three gets a thread of its own until it returns (`PoolTasks`):
+/// - the pump owns the event tap and is the only one that freezes the pointer;
+/// - the touch task reads the trackpad and calls the consumer;
+/// - the watchdog releases the pointer when either of them stops renewing the lease. It uses only `Machine`, `Pointer`
+///   and atomics. It allocates nothing and takes no lock.
+///
+/// A fourth one answers the taps of `block.blood`, if `RunOptions.blocks_input` is set. The other three never wait for it.
+///
+/// Ctrl-C, SIGTERM, kill -9 and a trap on any thread end the process without a release, and macOS frees the pointer
+/// about 0.25 s after the last warp (measured for each of them, DECISIONS.md). No signal is caught here, so that a
+/// signal still ends a process that hangs. An app that wants a clean exit can catch one itself and call `stop`.
+///
+/// Sleep: the clock here stands still, so a lease would survive it. The pump and the watchdog each compare two clocks
+/// and end the lease on wake, and the touch task starts the trackpad again.
+namespace bloodpad.platform
+
+/// The state the tasks share. Every function that takes only a `Control` may be called from any thread.
+pub struct Control {
+    pub lease: bloodpad.core.Lease
+    priv started: Atomic<bool>
+    priv ready: Atomic<bool>
+    priv stopping: Atomic<bool>
+    /// When `close_down` began, or 0.
+    priv closing_at: Atomic<u64>
+    priv watch_stop: Atomic<bool>
+    /// A task has ended.
+    priv ended: Atomic<bool>
+    priv watch_gap_ns: Atomic<u64>
+    /// The thread that called `run`, or 0.
+    priv main_thread: Atomic<u64>
+    /// From the pump to the touch task.
+    priv changes: KeyQueue
+    /// When the taps should go, or 0; and `Blocking.code`.
+    priv tap_stop: Atomic<u64>
+    priv blocking: Atomic<u64>
+    priv pump_thread: Atomic<u64>
+    priv touch_thread: Atomic<u64>
+    priv watch_thread: Atomic<u64>
+    /// The start of the pump and of the touch task has worked. The watchdog's can't fail.
+    priv pump_up: Atomic<bool>
+    priv touch_up: Atomic<bool>
+}
+
+/// For one `run`. After a panic or a failure, make a new one.
+pub fn Control.new(limits: bloodpad.core.Lease.Limits) -> Control {
+    Control {
+        lease: bloodpad.core.Lease.new(limits),
+        started: Atomic.new<bool>(false),
+        ready: Atomic.new<bool>(false),
+        stopping: Atomic.new<bool>(false),
+        closing_at: Atomic.new<u64>(0),
+        watch_stop: Atomic.new<bool>(false),
+        ended: Atomic.new<bool>(false),
+        watch_gap_ns: Atomic.new<u64>(0),
+        main_thread: Atomic.new<u64>(0),
+        changes: KeyQueue.new(),
+        tap_stop: Atomic.new<u64>(0),
+        blocking: Atomic.new<u64>(0),
+        pump_thread: Atomic.new<u64>(0),
+        touch_thread: Atomic.new<u64>(0),
+        watch_thread: Atomic.new<u64>(0),
+        pump_up: Atomic.new<bool>(false),
+        touch_up: Atomic.new<bool>(false),
+    }
+}
+
+/// Ends everything soon: the pointer within 20 ms, and `run` once its main part has returned.
+pub fn Control.stop(c: Control) needs { Trackpad } {
+    c.stopping.store(true, .SeqCst)
+    Trackpad.ring()
+}
+
+/// Frees the pointer now. It stays free at least until the next key-down of a hold key. The consumer hears of it.
+pub fn Control.release(c: Control) needs { Machine, bloodpad.core.Pointer } { c.lease.give_up(Machine.now_ns()) }
+
+/// Whether clicks and scrolling are blocked while the pointer is held.
+pub fn Control.blocking(c: Control) -> Blocking { Blocking.at(c.blocking.load(.SeqCst)) }
+
+/// Whether all three tasks run. False after `stop`, or when one of them has failed.
+pub fn Control.is_running(c: Control) -> bool { c.ready.load(.SeqCst) && !c.is_stopping() && !c.ended.load(.SeqCst) }
+
+/// Whether the panic shortcut was used: nothing freezes any more until there is a new `Control`.
+pub fn Control.is_barred(c: Control) -> bool { c.lease.is_barred() }
+
+/// The longest gap between two checks of the watchdog.
+pub fn Control.watch_gap_ns(c: Control) -> u64 { c.watch_gap_ns.load(.Relaxed) }
+
+/// Waits until `stop` was called or a task has failed: a main part for `run` that does nothing else.
+pub fn Control.wait(c: Control) needs { Machine } {
+    while c.is_running() { Machine.sleep_us(SAMPLE_US) }
+}
+
+pub fn Control.is_stopping(c: Control) -> bool { c.stopping.load(.SeqCst) }
+
+/// Whether the pump, the touch task and the watchdog all have threads of their own. Their start may still fail.
+pub fn Control.is_ready(c: Control) -> bool {
+    let main_thread = c.main_thread.load(.SeqCst)
+    let pump = c.pump_thread.load(.SeqCst)
+    let touch = c.touch_thread.load(.SeqCst)
+    let watch = c.watch_thread.load(.SeqCst)
+    if pump == 0 || touch == 0 || watch == 0 { return false }
+    pump != touch && pump != watch && touch != watch && main_thread != pump && main_thread != touch && main_thread != watch
+}
+
+priv fn Control.is_up(c: Control) -> bool { c.is_ready() && c.pump_up.load(.SeqCst) && c.touch_up.load(.SeqCst) }
+
+pub enum ControlError {
+    /// Input Monitoring access is missing. Nobody was asked for it.
+    NoAccess
+    /// Used twice.
+    Used
+    /// The trackpad, the event tap or the threads. The text is for the user.
+    Failed(str)
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Blocking {
+    /// Not wanted, or not started yet.
+    Off
+    On
+    /// Accessibility access is missing. Nobody was asked for it. The pointer is held all the same.
+    NoAccess
+    /// macOS refused the taps, or they stopped working.
+    Failed
+}
+
+priv const BLOCKINGS: [Blocking; 4] = [.Off, .On, .NoAccess, .Failed]
+
+priv fn Blocking.at(code: u64) -> Blocking { BLOCKINGS[std.num.min(code, 3)] }
+
+priv fn Control.set_blocking(c: Control, state: Blocking) {
+    for i in 0..BLOCKINGS.len() {
+        if BLOCKINGS[i] == state { c.blocking.store(i, .SeqCst) }
+    }
+}
+
+@derive(Copy)
+pub struct RunOptions {
+    pub tick_id: u32 = DEFAULT_TICK
+    /// Also block clicks, drags and scrolling while the pointer is held. See `block.blood`. Needs `Pointer.Blocking`
+    /// around the pointer's layer, and Accessibility access.
+    pub blocks_input: bool = false
+}
+
+/// How a run went, for logs.
+pub struct Report {
+    /// The last release was confirmed.
+    pub released: bool = false
+    pub watch_ticks: u64 = 0
+    pub dropped_frames: u64 = 0
+    pub touch: TouchReport = TouchReport {}
+    pub pump: PumpReport = PumpReport {}
+    pub block: BlockReport = BlockReport {}
+}
+
+priv const SAMPLE_US: u32 = 10_000
+priv const WATCH_US: u32 = 20_000
+/// How long the threads may take to come.
+priv const START_NS: u64 = 1_000_000_000
+/// If closing down takes longer than this, for example because MTDeviceStop hangs, the watchdog ends the process.
+priv const OVERTIME_NS: u64 = 5_000_000_000
+/// The exit status then.
+priv const OVERTIME_EXIT: i32 = 4
+
+@derive(Copy)
+pub struct Watchdog {
+    priv naps: Naps
+    priv last: u64
+    pub ticks: u64 = 0
+}
+
+pub fn Watchdog.new() -> Watchdog needs { Machine } {
+    Watchdog { naps: Naps.new(Machine.asleep_ns()), last: Machine.now_ns() }
+}
+
+/// One check. False when it is time to stop.
+pub fn Watchdog.turn(mut w: Watchdog, c: Control) -> bool needs { Machine, bloodpad.core.Pointer } {
+    if c.watch_stop.load(.SeqCst) { return false }
+    let now = Machine.now_ns()
+    if w.naps.woke(Machine.asleep_ns()) { c.lease.release(.Slept, false, now) }
+    w.ticks += 1
+    c.watch_gap_ns.store(std.num.max(c.watch_gap_ns(), now.saturating_sub(w.last)), .Relaxed)
+    w.last = now
+    c.lease.watch(now)
+    let closing = c.closing_at.load(.SeqCst)
+    if closing != 0 && now.saturating_sub(closing) >= OVERTIME_NS {
+        c.lease.release(.Exit, true, now)
+        let _ = bloodpad.core.Pointer.free()
+        Machine.exit_now(OVERTIME_EXIT)
+        return false
+    }
+    Machine.sleep_us(WATCH_US)
+    true
+}
+
+/// Without a free thread, `fork` runs a task on the thread of its caller. That one would never get to `main`.
+priv fn Control.is_misplaced(c: Control) -> bool needs { Machine } { Machine.thread() == c.main_thread.load(.SeqCst) }
+
+priv const NO_THREADS: str = "the pump, touch task and watchdog did not all get a thread of their own"
+
+priv fn run_watchdog(c: Control) -> u64 needs { Machine, bloodpad.core.Pointer } {
+    if c.is_misplaced() { return 0 }
+    c.watch_thread.store(Machine.thread(), .SeqCst)
+    let w = Watchdog.new()
+    while w.turn(c) {}
+    w.ticks
+}
+
+priv fn run_pump(c: Control) -> PumpReport needs { Cursor, Keyboard, Machine, Trackpad, bloodpad.core.Pointer } fails { KeyError } {
+    defer c.ended.store(true, .SeqCst)
+    if c.is_misplaced() { fail KeyError { message: NO_THREADS } }
+    c.pump_thread.store(Machine.thread(), .SeqCst)
+    let p = Pump.start()?
+    defer p.stop(c)
+    c.pump_up.store(true, .SeqCst)
+    while p.turn(c)? {}
+    p.report()
+}
+
+/// The consumer comes through a channel, because a task can't be given a value of its own.
+priv fn run_touch_task<C: ?Discard + Consumer + std.Portable>(c: Control, consumers: std.sync.Channel<C>, tick_id: u32) -> TouchReport needs { Haptics, Machine, Trackpad, bloodpad.core.Pointer } fails { TouchError } {
+    defer c.ended.store(true, .SeqCst)
+    // Without this task nothing may freeze.
+    defer c.lose_trackpad()
+    if c.is_misplaced() { fail TouchError { message: NO_THREADS } }
+    c.touch_thread.store(Machine.thread(), .SeqCst)
+    let t = TouchTask.new(tick_id)
+    t.drop_frames()?
+    c.touch_up.store(true, .SeqCst)
+    t.ticker.open(Machine.now_ns())
+    defer t.ticker.close()
+    match consumers.try_recv() {
+        .Ok(consumer) => {
+            defer consumer.close()
+            // Before the close, which may take a while.
+            defer c.lose_trackpad()
+            while t.turn(c, mut consumer)? {}
+        }
+        .Err(_) => fail TouchError { message: "there is no consumer" }
+    }
+    let rest = t.ticker.rest_ns(Machine.now_ns())
+    if rest > 0 { Machine.sleep_us((rest / 1000).to_u32()) }
+    t.report()
+}
+
+/// Closes the consumer if the touch task never took it.
+priv fn close_rest<C: ?Discard + Consumer + std.Portable>(move consumers: std.sync.Channel<C>) {
+    std.sync.Channel.close_drain(move consumers) { move rest => Consumer.close(move rest) }
+}
+
+/// How often the taps' thread looks around while no events come.
+priv const ANSWER_NS: u64 = 50_000_000
+/// How long the end of a run waits for the up of a button whose down was blocked.
+priv const LAST_UP_NS: u64 = 1_000_000_000
+
+/// Owns the taps for blocking, and answers until told to stop. Nothing waits for it but the end of the run, and
+/// nothing that goes wrong here ends anything else.
+priv fn run_blocker(c: Control, wanted: bool) -> BlockReport needs { Blocker, Gate, Machine } {
+    if !wanted { return BlockReport {} }
+    if c.is_misplaced() || !Blocker.open() {
+        c.set_blocking(.Failed)
+        return BlockReport {}
+    }
+    defer Blocker.close()
+    c.set_blocking(.On)
+    let m = Minder {}
+    let works = true
+    loop {
+        let now = Machine.now_ns()
+        let stop = c.tap_stop.load(.SeqCst)
+        if works {
+            m.step(now)
+            if stop != 0 && (Gate.owed() == 0 || now.saturating_sub(stop) >= LAST_UP_NS) { break }
+            if Blocker.wait(ANSWER_NS) { continue }
+            works = false
+            c.set_blocking(.Failed)
+        }
+        // Again and again: a hold that was just beginning may have turned one on.
+        Blocker.disarm()
+        if stop != 0 { break }
+        Machine.sleep_us(SAMPLE_US)
+    }
+    Blocker.disarm()
+    Blocker.report()
+}
+
+priv fn Control.lose_trackpad(c: Control) needs { Machine, bloodpad.core.Pointer } {
+    c.lease.set_device_lost(true)
+    c.lease.release(.DeviceLost, false, Machine.now_ns())
+}
+
+/// Waits until the three tasks have started. Returns what went wrong, or nothing.
+///
+/// Only the threads have a time limit. A busy Mac may need long for the event tap, and giving up on it would end the
+/// process, because `close_down` waits for the pump. So a slow start may take any time: `ended` or `stop` ends the wait.
+priv fn wait_ready(c: Control) -> str needs { Machine } {
+    let start = Machine.now_ns()
+    while !c.is_up() {
+        // Its own error says more.
+        if c.ended.load(.SeqCst) || c.is_stopping() { return "" }
+        let waited = Machine.now_ns().saturating_sub(start)
+        if waited >= START_NS && !c.is_ready() { return NO_THREADS }
+        Machine.sleep_us(SAMPLE_US)
+    }
+    c.ready.store(true, .SeqCst)
+    ""
+}
+
+/// Ends the run in the order that matters: first the pump, which releases the pointer, then a release in case
+/// it failed to, and only then the trackpad, because MTDeviceStop can block.
+priv fn Control.close_down(c: Control, move pump: std.tasks.Task<PumpReport, KeyError>, move touch: std.tasks.Task<TouchReport, TouchError>) -> (Result<PumpReport, KeyError>, bool, Result<TouchReport, TouchError>) needs { Machine, Trackpad, bloodpad.core.Pointer, std.tasks.Tasks } {
+    c.closing_at.store(std.num.max(Machine.now_ns(), 1), .SeqCst)
+    c.stop()
+    let pumped = pump.join()
+    // The pump is gone, so this thread may settle for it.
+    c.lease.end(.Exit, true, Machine.now_ns())
+    let released = c.lease.phase() == .Free
+    // Nothing blocks any more, but a button may still be down.
+    c.tap_stop.store(std.num.max(Machine.now_ns(), 1), .SeqCst)
+    let touched = touch.join()
+    Trackpad.stop()
+    (move pumped, released, move touched)
+}
+
+/// Starts the trackpad and the three tasks, runs `main` on this thread, and then ends everything. The pointer is free
+/// when it returns. `main` has to return soon after `is_running` says false; `Control.wait` does just that. It isn't
+/// called if the start fails.
+///
+/// Asks for no permission: check with `Access.can_listen` first.
+pub fn Control.run<C: ?Discard + Consumer + std.Portable>(c: Control, move consumer: C, options: RunOptions, main: () -> ()) -> Report needs { Access, Blocker, Cursor, Gate, Haptics, Keyboard, Machine, Trackpad, bloodpad.core.Pointer, std.tasks.Tasks } fails { ControlError } {
+    // Whatever goes wrong, what is still in here gets closed.
+    let consumers = std.sync.Channel.new<C>(1)
+    defer close_rest(move consumers)
+    match move consumers.try_send(move consumer) {
+        .Ok(_) => {}
+        .Err(.Full(item)) | .Err(.Closed(item)) => Consumer.close(move item)
+    }
+    if !Access.can_listen() { fail .NoAccess }
+    let (_, first) = c.started.compare_exchange(false, true, .SeqCst, .SeqCst)
+    if !first { fail .Used }
+    let code = Trackpad.start()
+    if code != 0 { fail .Failed(start_error(code)) }
+    c.main_thread.store(Machine.thread(), .SeqCst)
+    // Nothing in this scope may fail, or the steps after it would be skipped.
+    let (problem, report) = scope {
+        let blocks = options.blocks_input && Access.can_block()
+        if options.blocks_input && !blocks { c.set_blocking(.NoAccess) }
+        let watchdog = fork { run_watchdog(c) }
+        let blocker = fork { run_blocker(c, blocks) }
+        let touch = fork { run_touch_task(c, consumers, options.tick_id)? }
+        let pump = fork { run_pump(c)? }
+        let problem = wait_ready(c)
+        if c.is_running() { main() }
+        let (pumped, released, touched) = c.close_down(move pump, move touch)
+        let block = blocker.join_ok()
+        c.watch_stop.store(true, .SeqCst)
+        let report = Report { released, block, dropped_frames: Trackpad.dropped(), watch_ticks: watchdog.join_ok() }
+        match pumped {
+            .Ok(p) => report.pump = p
+            .Err(e) => problem = e.message.clone()
+        }
+        match touched {
+            .Ok(t) => report.touch = t
+            .Err(e) => problem = e.message.clone()
+        }
+        (move problem, report)
+    }
+    if !problem.is_empty() { fail .Failed(problem) }
+    report
+}

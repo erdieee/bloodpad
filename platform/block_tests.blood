@@ -1,0 +1,683 @@
+/// The blocking rules with fake taps and a fake pointer. No tap is made here, and no event is posted.
+///
+/// The words of the callback are the real ones in shim.c, so each test that uses them begins with `reset`.
+namespace bloodpad.platform
+
+/// Words that block.blood leaves free: whether macOS has each tap on, and what was called, as decimal digits.
+priv const MAIN_IS_ON: u32 = 24
+priv const LEFTOVER_IS_ON: u32 = 25
+priv const CALLS: u32 = 26
+priv const HOLD_ERROR: u32 = 27
+
+priv const FLAG_ON: u64 = 1
+priv const TAP_ON: u64 = 2
+priv const HOLD: u64 = 3
+priv const FLAG_OFF: u64 = 4
+priv const TAP_OFF: u64 = 5
+priv const FREE: u64 = 6
+
+/// Flag off, tap off, pointer free, in this order.
+priv const RELEASED: u64 = 456
+
+priv const LEFT_DOWN: u32 = 1
+priv const LEFT_UP: u32 = 2
+priv const RIGHT_DOWN: u32 = 3
+priv const RIGHT_UP: u32 = 4
+priv const LEFT_DRAG: u32 = 6
+priv const SCROLL: u32 = 22
+
+priv fn reset() needs { BlockShim } {
+    for i in 0u32..WORDS { BlockShim.set(i, 0) }
+    BlockShim.set(ARMED, 1)
+}
+
+/// Keeps the last 15 or so.
+priv fn called(call: u64) needs { BlockShim } { BlockShim.set(CALLS, BlockShim.get(CALLS) % 1_000_000_000_000_000 * 10 + call) }
+
+priv fn take_calls() -> u64 needs { BlockShim } {
+    let calls = BlockShim.get(CALLS)
+    BlockShim.set(CALLS, 0)
+    calls
+}
+
+priv layer Gate.Fake: Gate needs { BlockShim } {
+    fn is_armed() -> bool { BlockShim.get(ARMED) == 1 }
+    fn is_blocking() -> bool { BlockShim.get(BLOCKING) == 1 }
+    fn set_blocking(on: bool) {
+        called(if on { FLAG_ON } else { FLAG_OFF })
+        if on { BlockShim.set(BEGUN, 0) }
+        BlockShim.set(BLOCKING, if on { 1 } else { 0 })
+    }
+    fn switch_main(on: bool) {
+        called(if on { TAP_ON } else { TAP_OFF })
+        BlockShim.set(MAIN_IS_ON, if on { 1 } else { 0 })
+    }
+    fn switch_leftover(on: bool) { BlockShim.set(LEFTOVER_IS_ON, if on { 1 } else { 0 }) }
+    fn leftover_is_on() -> bool { BlockShim.get(LEFTOVER_IS_ON) == 1 }
+    fn owed() -> u64 { BlockShim.get(OWED) }
+    fn forget_owed() { BlockShim.set(OWED, 0) }
+}
+
+priv layer bloodpad.core.Pointer.Noted: bloodpad.core.Pointer needs { BlockShim } {
+    fn hold(x: f64, y: f64) -> i32 {
+        called(HOLD)
+        BlockShim.get(HOLD_ERROR).to_i32()
+    }
+    fn free() -> i32 {
+        called(FREE)
+        0
+    }
+}
+
+/// What macOS does with an event: asks the taps that are on, and drops it if one says so. Returns whether an app gets it.
+priv fn send(kind: u32) -> bool needs { BlockShim, EventFields } {
+    if BlockShim.get(MAIN_IS_ON) == 1 && answer_event(kind, 0, BLOCKER) { return false }
+    if BlockShim.get(LEFTOVER_IS_ON) == 1 && answer_event(kind, 0, LEFTOVER) { return false }
+    true
+}
+
+test "the tap never asks for keys" {
+    let all = tap_mask(false)
+    // Key down, key up, flags changed, and the system events that media keys come as.
+    for kind in [10u64, 11, 12, 14] { assert all & (1u64 << kind) == 0 }
+    for kind in [1u64, 2, 3, 4, 5, 6, 7, 18, 22, 25, 26, 27, 29, 30, 31] { assert all & (1u64 << kind) != 0 }
+    assert tap_mask(true) == (1u64 << 1) + (1u64 << 2) + (1u64 << 3) + (1u64 << 4) + (1u64 << 25) + (1u64 << 26)
+    provide { BlockShim } {
+        // The shim refuses such a mask before it makes a tap.
+        for kind in [10u64, 11, 12] { assert BlockShim.start(all + (1u64 << kind), BlockShim.answer(), BLOCKER) == 0 }
+    }
+}
+
+test "every button keeps its down and up together" {
+    for (down, up, button) in [(1u32, 2u32, 0u64), (3, 4, 1), (25, 26, 2), (25, 26, 7), (25, 26, 63)] {
+        // Both in the hold.
+        let (gone, owed) = decide(down, button, true, 0)
+        assert gone && owed != 0
+        assert decide(up, button, true, owed) == (true, 0)
+        // Up after the hold.
+        assert decide(up, button, false, owed) == (true, 0)
+        // Down before the hold, or never seen.
+        assert decide(up, button, true, 0) == (false, 0) && decide(up, button, false, 0) == (false, 0)
+        // A new click pays an old debt.
+        assert decide(down, button, false, owed) == (false, 0)
+        // Another button's debt stays.
+        let (_, both) = decide(down, button, true, 1u64 << 40)
+        assert decide(up, button, true, both) == (true, 1u64 << 40)
+        assert decide(up, button, true, 1u64 << 40) == (false, 1u64 << 40)
+    }
+    // A button that can't be remembered is left alone, both ways.
+    for button in [64u64, 1000, 18_446_744_073_709_551_615] {
+        assert decide(25, button, true, 5) == (false, 5) && decide(26, button, true, 5) == (false, 5)
+    }
+}
+
+test "everything else is swallowed only while held" {
+    for kind in OTHERS {
+        assert decide(kind, 0, true, 3) == (true, 3) && decide(kind, 0, false, 3) == (false, 3)
+    }
+}
+
+test "what macOS calls: 0 swallows, the event itself lets it through" {
+    provide { BlockShim, CursorSystem, EventFields } {
+        reset()
+        BlockShim.set(BLOCKING, 1)
+        // Any number does no harm.
+        for kind in [0u32, 63, 64, 255, 4_294_967_295] { let _ = answer_event(kind, 0, BLOCKER) }
+        // This event is only made here, never posted.
+        let event = CursorSystem.event_new(0)
+        assert event != 0
+        assert on_block_event(0, SCROLL, event, BLOCKER) == 0 && on_block_event(0, SCROLL, event, LEFTOVER) == event
+        BlockShim.set(BLOCKING, 0)
+        assert on_block_event(0, SCROLL, event, BLOCKER) == event
+        CursorSystem.event_free(event)
+        reset()
+    }
+}
+
+priv extern service EventEdit { fn set_number(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField" }
+
+test "events that Bloodpad posts get through a hold, and change no debt" {
+    provide { BlockShim, CursorSystem, EventEdit, EventFields } {
+        reset()
+        BlockShim.set(BLOCKING, 1)
+        BlockShim.set(OWED, 1)
+        for (mark, passes) in [(bloodpad.core.EVENT_MARK, true), (0i64, false), (1, false)] {
+            // These events are only made here, never posted. macOS keeps the first mark of an event, so each gets its own.
+            let event = CursorSystem.event_new(0)
+            assert event != 0
+            EventEdit.set_number(event, USER_DATA, mark)
+            for kind in [SCROLL, LEFT_DOWN, LEFT_DRAG, LEFT_UP] {
+                BlockShim.set(OWED, 1)
+                assert answer_event(kind, event, BLOCKER) != passes
+                assert !passes || BlockShim.get(OWED) == 1
+            }
+            CursorSystem.event_free(event)
+        }
+        reset()
+    }
+}
+
+/// Clicks across the ends of a hold, as an app sees them.
+test "no half click across the start and the end of a hold" {
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        reset()
+        let m = Minder {}
+        // Down before the hold: the drag stops, the up arrives.
+        assert send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert !send(LEFT_DRAG) && !send(SCROLL) && send(LEFT_UP)
+        // A whole click inside it, with the other button down across its end.
+        assert !send(LEFT_DOWN) && !send(RIGHT_DOWN) && !send(LEFT_UP)
+        let _ = bloodpad.core.Pointer.free()
+        assert Gate.leftover_is_on() && BlockShim.get(MAIN_IS_ON) == 0
+        m.step(T0)
+        assert send(LEFT_DOWN) && send(LEFT_UP) && send(SCROLL) && !send(RIGHT_UP)
+        assert BlockShim.get(LATE_UPS) == 1
+        m.step(T0 + MS)
+        assert !Gate.leftover_is_on()
+        assert send(RIGHT_DOWN) && send(RIGHT_UP)
+        // Held again before the up, and let go again.
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert !send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.free()
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        let _ = bloodpad.core.Pointer.free()
+        assert !send(LEFT_UP) && Gate.owed() == 0
+        reset()
+    }
+}
+
+test "a debt is forgotten after a while, so a later click keeps its up" {
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        reset()
+        let m = Minder {}
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert !send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.free()
+        m.step(T0)
+        m.step(T0 + OWED_NS - 1)
+        assert Gate.leftover_is_on() && Gate.owed() != 0
+        m.step(T0 + OWED_NS)
+        assert !Gate.leftover_is_on() && Gate.owed() == 0
+        assert send(LEFT_UP)
+
+        // Without the minder, and with macOS having turned the second tap off, the next hold forgets it.
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert !send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.free()
+        BlockShim.set(LEFTOVER_IS_ON, 0)
+        assert send(LEFT_UP) && send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert send(LEFT_UP)
+        reset()
+    }
+}
+
+test "a tap that macOS turned off lets every up through, and stays off until the next hold" {
+    // Off, whatever was wanted.
+    let s = Shared.new_mutex(Switches {})
+    defer Shared.release_mutex(move s)
+    provide { BlockShim, EventFields, TapSwitch.Fake(s.share()), Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        for (notice, word) in [(TAP_TIMED_OUT, TIMEOUTS), (TAP_CUT_OFF, CUT_OFF)] {
+            reset()
+            let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+            assert !send(LEFT_DOWN)
+            BlockShim.set(MAIN_IS_ON, 0)
+            // The switch that `Gate.Fake` doesn't note: it was seen on.
+            BlockShim.set(MAIN_TAP, 1)
+            BlockShim.set(SEEN_ON, BlockShim.next(SWITCHES))
+            assert !answer_event(notice, 0, BLOCKER)
+            note_losses()
+            assert BlockShim.get(word) == 1 && Gate.owed() == 0 && send(LEFT_UP)
+            // The next warp doesn't turn it on again.
+            let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+            assert BlockShim.get(MAIN_IS_ON) == 0
+            let _ = bloodpad.core.Pointer.free()
+            let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+            assert BlockShim.get(MAIN_IS_ON) == 1 && !send(SCROLL)
+        }
+        // The notice of our own switch-off, after the hold, changes nothing.
+        assert !send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.free()
+        let _ = BlockShim.next(SWITCHES)
+        assert !answer_event(TAP_CUT_OFF, 0, BLOCKER)
+        note_losses()
+        assert Gate.owed() != 0 && !send(LEFT_UP)
+        reset()
+    }
+}
+
+test "with the main tap refused, a down in a hold clears its debt, so its up gets through" {
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        reset()
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert !send(LEFT_DOWN) && !send(RIGHT_DOWN)
+        let _ = bloodpad.core.Pointer.free()
+        // The next hold: macOS doesn't turn the main tap on, and the second one is still on.
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        BlockShim.set(MAIN_IS_ON, 0)
+        assert Gate.leftover_is_on()
+        assert send(LEFT_UP) && send(LEFT_DOWN)
+        // The other button's debt stays.
+        assert Gate.owed() == button_bit(1)
+        let _ = bloodpad.core.Pointer.free()
+        assert send(LEFT_UP) && !send(RIGHT_UP)
+        // With both on, and the second one asked first, the main tap notes the debt again.
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert !answer_event(LEFT_DOWN, 0, LEFTOVER) && answer_event(LEFT_DOWN, 0, BLOCKER) && Gate.owed() == button_bit(0)
+        assert !answer_event(LEFT_UP, 0, LEFTOVER) && answer_event(LEFT_UP, 0, BLOCKER) && Gate.owed() == 0
+        reset()
+    }
+}
+
+/// Runs the phases of one hold, each as (scroll phase, momentum phase), and returns which got through.
+priv fn passed(phases: [(i64, i64)]) -> Vec<bool> {
+    let begun: u64 = 0
+    let out: Vec<bool> = []
+    for (phase, momentum) in phases {
+        let (swallow, next) = decide_scroll(phase, momentum, begun)
+        begun = next
+        out.push(!swallow)
+    }
+    out
+}
+
+test "only the end of a scroll that began before the hold gets through" {
+    // Under way when the hold began: the rest is swallowed, its end or cancel is not. The momentum after it began inside.
+    assert passed([(2, 0), (4, 0), (0, 1), (0, 2), (0, 3)]) == [false, true, false, false, false]
+    assert passed([(2, 0), (8, 0)]) == [false, true]
+    // Momentum under way, then stopped by the end or by new fingers.
+    assert passed([(0, 2), (0, 3)]) == [false, true]
+    assert passed([(0, 2), (128, 0), (0, 3), (1, 0), (2, 0), (4, 0)]) == [false, false, true, false, false, false]
+    // Wholly inside, and a second one after it.
+    assert passed([(128, 0), (1, 0), (2, 0), (4, 0), (0, 1), (0, 3), (128, 0), (8, 0)]) == [false; 8]
+    assert passed([(4, 0), (1, 0), (4, 0)]) == [true, false, false]
+    // A mouse wheel has no phases, and unknown values are swallowed.
+    assert passed([(0, 0), (3, 0), (64, 0), (0, 9), (-1, -1), (9_223_372_036_854_775_807, 1)]) == [false; 6]
+}
+
+/// A lease that may begin, as the pump and the touch task leave it after the first turns of a press.
+priv fn asked_lease() -> bloodpad.core.Lease needs { bloodpad.core.Pointer } {
+    let l = bloodpad.core.Lease.new(bloodpad.core.Lease.Limits.default())
+    l.watch(T0)
+    l.tend(T0)
+    l.beat_touch(T0, true)
+    l.set_keys(bloodpad.core.Lease.keys_id(1, 2), .KeyUp, T0)
+    l.ask(bloodpad.core.Lease.keys_id(1, 2))
+    l
+}
+
+/// Ends a freeze that began at T0 for `reason`, through the same calls as the pump, the touch task and the watchdog.
+priv fn end_for(l: bloodpad.core.Lease, reason: bloodpad.core.Lease.Reason) needs { bloodpad.core.Pointer } {
+    let later = T0 + bloodpad.core.Lease.STALE_NS
+    match reason {
+        .KeyUp | .Resync | .TapLost => l.set_keys(bloodpad.core.Lease.keys_id(2, 0), reason, T0)
+        .KeysChanged => l.set_keys(bloodpad.core.Lease.keys_id(2, 3), reason, T0)
+        .PumpStall => {
+            l.beat_touch(later, true)
+            l.watch(later)
+        }
+        .TouchStall => l.tend(later - 1)
+        .WatchdogStall => l.tend(later)
+        .MaxHold | .Idle => {}
+        .Panic | .Exit => l.end(reason, true, T0)
+        .DeviceLost => {
+            l.set_device_lost(true)
+            l.watch(T0)
+        }
+        .CallFailed => l.renew(T0)
+        .Slept => l.release(.Slept, false, T0)
+        .OtherKey => l.spoil(reason, T0)
+        .Closed => l.cancel(T0)
+    }
+    if reason == .TouchStall { l.watch(later) }
+    if reason == .MaxHold || reason == .Idle {
+        // Both limits are far off, so every task goes on until then.
+        let end = T0 + (if reason == .MaxHold { bloodpad.core.Lease.MOST_HOLD_NS } else { bloodpad.core.Lease.MOST_IDLE_NS })
+        let now = T0
+        while now < end {
+            now += 100 * MS
+            l.beat_touch(now, reason == .MaxHold)
+            l.watch(now)
+            l.tend(now)
+        }
+    }
+}
+
+test "every release turns the tap off before it touches the pointer" {
+    provide { BlockShim, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        for reason in bloodpad.core.Lease.REASONS {
+            reset()
+            let l = asked_lease()
+            l.answer(.Some((1.0, 2.0)), T0)
+            // On before the first warp, and renewing leaves the tap alone.
+            assert take_calls() == FLAG_ON * 100 + TAP_ON * 10 + HOLD
+            l.renew(T0)
+            assert take_calls() == HOLD
+            if reason == .CallFailed { BlockShim.set(HOLD_ERROR, 1000) }
+            end_for(l, reason)
+            let calls = take_calls()
+            // The failing warp comes before its own release.
+            let first = if reason == .CallFailed { HOLD * 1000 + RELEASED } else { RELEASED }
+            // The pump repeats the release to settle, in the same order.
+            assert calls == first || calls == first * 1000 + RELEASED
+            assert !Gate.is_blocking() && BlockShim.get(MAIN_IS_ON) == 0
+            assert l.count(.Released(reason)) == 1
+            // The pump, if it was late, settles, and nothing turns the tap on again.
+            l.settle()
+            l.renew(T0)
+            assert !Gate.is_blocking() && BlockShim.get(MAIN_IS_ON) == 0
+        }
+        reset()
+    }
+}
+
+test "a hold that lands after its release is undone" {
+    provide { BlockShim, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        reset()
+        let l = asked_lease()
+        assert l.begin(T0).is_ok()
+        l.release(.MaxHold, false, T0)
+        // The pump was past its check.
+        let _ = bloodpad.core.Pointer.hold(1.0, 2.0)
+        assert Gate.is_blocking() && !l.confirm()
+        // It hangs here. The watchdog is enough.
+        l.watch(T0 + 20 * MS)
+        assert !Gate.is_blocking() && BlockShim.get(MAIN_IS_ON) == 0
+        reset()
+    }
+}
+
+test "without taps the calls go straight to the pointer" {
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        reset()
+        BlockShim.set(ARMED, 0)
+        let _ = bloodpad.core.Pointer.hold(1.0, 2.0)
+        assert take_calls() == HOLD && !Gate.is_blocking() && send(LEFT_DOWN) && send(LEFT_UP) && send(SCROLL)
+        let _ = bloodpad.core.Pointer.free()
+        assert take_calls() == FREE
+        // Given up in the middle of a hold: the release still turns everything off.
+        BlockShim.set(ARMED, 1)
+        let _ = bloodpad.core.Pointer.hold(1.0, 2.0)
+        assert !send(LEFT_DOWN)
+        BlockShim.set(ARMED, 0)
+        let _ = take_calls()
+        let _ = bloodpad.core.Pointer.free()
+        assert take_calls() == RELEASED && !Gate.is_blocking() && BlockShim.get(MAIN_IS_ON) == 0 && !Gate.leftover_is_on()
+        reset()
+    }
+}
+
+/// One mouse button: whether the finger holds it, and whether the apps think so.
+@derive(Copy)
+priv struct ButtonSim {
+    pressed: bool = false
+    app: bool = false
+}
+
+test "random clicks and holds never leave a button down for the apps" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let lone_ups: u64 = 0
+    let late_ups: u64 = 0
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking } {
+        for round in 0u64..300 {
+            reset()
+            let m = Minder {}
+            let now = T0
+            let buttons = [ButtonSim {}, ButtonSim {}]
+            // In half of the rounds the main thread hangs, so the minder never runs. In a third macOS turns taps off.
+            let minded = round % 2 == 0
+            let cut = round % 3 == 0
+            // In a fifth it often refuses to turn the main tap on.
+            let refuses = round % 5 == 0
+            for _step in 0..300 {
+                now += rng.below(400) * MS
+                let roll = rng.below(100)
+                if roll < 50 {
+                    let i = rng.below(2)
+                    let b = buttons[i]
+                    b.pressed = !b.pressed
+                    let kind = if i == 0 { if b.pressed { LEFT_DOWN } else { LEFT_UP } } else if b.pressed { RIGHT_DOWN } else { RIGHT_UP }
+                    if send(kind) {
+                        if !b.pressed && !b.app { lone_ups += 1 }
+                        b.app = b.pressed
+                    }
+                    buttons[i] = b
+                } else if roll < 65 {
+                    let was_off = !Gate.is_blocking()
+                    let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+                    if refuses && was_off && rng.below(2) == 0 { BlockShim.set(MAIN_IS_ON, 0) }
+                } else if roll < 80 {
+                    let _ = bloodpad.core.Pointer.free()
+                } else if roll < 95 {
+                    if minded { m.step(now) }
+                } else if cut {
+                    let main = rng.below(2) == 0
+                    BlockShim.set(if main { MAIN_IS_ON } else { LEFTOVER_IS_ON }, 0)
+                    let _ = answer_event(TAP_TIMED_OUT, 0, if main { BLOCKER } else { LEFTOVER })
+                }
+                // An app may miss a press, but never the end of one it knows of.
+                for b in buttons { assert b.pressed || !b.app }
+            }
+            late_ups += BlockShim.get(LATE_UPS)
+            // Nothing timed out, was refused or cut off, so every up without its down was swallowed.
+            if !minded && !cut && !refuses { assert lone_ups == 0 }
+            lone_ups = 0
+        }
+        reset()
+    }
+    assert late_ups > 0
+}
+
+test "what a hold swallows and lets through is counted, and the counting tap swallows nothing" {
+    provide { BlockShim, EventFields, Gate.Fake, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking, KeyShim, KeySystem, Blocker.Live, Passed.Live } {
+        reset()
+        assert send(LEFT_DOWN)
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        // The up of a click from before, then a click, a drag, two scrolls and a pinch.
+        for (kind, passes) in [(LEFT_UP, true), (LEFT_DOWN, false), (LEFT_DRAG, false), (LEFT_UP, false), (SCROLL, false), (SCROLL, false), (29u32, false), (RIGHT_DOWN, false)] {
+            assert send(kind) == passes
+        }
+        let _ = bloodpad.core.Pointer.free()
+        assert !send(RIGHT_UP) && send(LEFT_DOWN) && send(LEFT_UP) && send(SCROLL)
+        assert Blocker.report() == BlockReport { free_ups: 1, late_ups: 1, clicks: 3, moves: 1, scrolling: 2, gestures: 1 }
+        reset()
+        for kind in [LEFT_DOWN, LEFT_UP, RIGHT_DOWN, SCROLL, LEFT_DRAG, 30u32] { assert !answer_event(kind, 0, COUNTER) }
+        assert Passed.downs() == 2 && Passed.count(.Clicks) == 3 && Passed.count(.Moves) == 1 && Passed.count(.Scrolling) == 1 && Passed.count(.Gestures) == 1
+        assert Passed.gaps() == 0 && !answer_event(TAP_TIMED_OUT, 0, COUNTER) && Passed.gaps() == 1
+        assert Blocker.report().clicks == 0
+        // Key events are refused here too, before a tap is made.
+        assert BlockShim.start_count(tap_mask(false) + (1u64 << 10), BlockShim.answer(), COUNTER) == 0
+        reset()
+    }
+}
+
+/// What macOS makes of the switches: tap 1 is the main one or the counter, tap 2 the second one.
+priv struct Switches {
+    is_on: [bool; 2] = [false, false],
+    /// Turned off by us, and not on again since.
+    was_off: [bool; 2] = [false, false],
+    /// Taps whose notice is on its way. `is_late` keeps them back.
+    notices: Vec<u64> = [],
+    is_late: bool = false,
+    /// It no longer turns anything on.
+    refuses: bool = false,
+    /// How often it was told to switch, and asked whether a tap is on.
+    switched: u64 = 0,
+    asked: u64 = 0,
+}
+
+/// Turning a tap off and on again sends exactly one notice, like the one for a tap that macOS turns off (measured, 2026-12-25).
+priv layer TapSwitch.Fake(move s: Shared<Mutex<Switches>>): TapSwitch {
+    fn turn(tap: u64, on: bool) {
+        s.with_mutex { mut s => {
+            let i = tap - 1
+            s.switched += 1
+            if on && s.refuses { return }
+            if on && s.was_off[i] { s.notices.push(tap) }
+            s.was_off[i] = !on
+            s.is_on[i] = on
+        } }
+    }
+    fn is_on(tap: u64) -> bool {
+        s.with_mutex { mut s => {
+            s.asked += 1
+            s.is_on[tap - 1]
+        } }
+    }
+}
+
+/// `Gate.Live` with the switches of `TapSwitch.Fake`.
+priv layer Gate.Switched: Gate needs { BlockShim, TapSwitch } {
+    fn is_armed() -> bool { BlockShim.get(ARMED) == 1 }
+    fn is_blocking() -> bool { BlockShim.get(BLOCKING) == 1 }
+    fn set_blocking(on: bool) { BlockShim.set(BLOCKING, if on { 1 } else { 0 }) }
+    fn switch_main(on: bool) { switch_main_tap(on) }
+    fn switch_leftover(on: bool) { switch_leftover_tap(on) }
+    fn leftover_is_on() -> bool { BlockShim.get(LEFTOVER_ON) == 1 && TapSwitch.is_on(2) }
+    fn owed() -> u64 { BlockShim.get(OWED) }
+    fn forget_owed() { BlockShim.set(OWED, 0) }
+}
+
+/// Hands the notices to the callback, with `role` for tap 1. The callback never asks macOS or switches anything.
+priv fn pump(s: Shared<Mutex<Switches>>, role: u64) needs { BlockShim, EventFields } {
+    let taps = s.with_mutex { mut s => if s.is_late { [] } else { std.mem.replace(mut s.notices, []) } }
+    let before = s.with_mutex { mut s => (s.asked, s.switched) }
+    for tap in taps { assert !answer_event(TAP_CUT_OFF, 0, if tap == 1 { role } else { LEFTOVER }) }
+    assert s.with_mutex({ mut s => (s.asked, s.switched) }) == before
+}
+
+/// A round of `Blocker.Live`. This thread has no tap, so the real pump finds nothing and returns at once.
+priv fn answer(s: Shared<Mutex<Switches>>) needs { BlockShim, EventFields, KeyShim, TapSwitch } {
+    pump(s, BLOCKER)
+    assert !answer_once(0)
+}
+
+/// Like `Passed.Live.wait`.
+priv fn count_on(s: Shared<Mutex<Switches>>) -> bool needs { BlockShim, EventFields, TapSwitch } {
+    pump(s, COUNTER)
+    mend_count()
+}
+
+/// macOS turns a tap off by itself.
+priv fn cut(s: Shared<Mutex<Switches>>, tap: u64) {
+    s.with_mutex { mut s => {
+        s.is_on[tap - 1] = false
+        s.notices.push(tap)
+    } }
+}
+
+/// The real words and switches, with taps that only `Switches` knows.
+priv fn arm() needs { BlockShim } {
+    reset()
+    BlockShim.set(MAIN_TAP, 1)
+    BlockShim.set(LEFTOVER_TAP, 2)
+}
+
+test "our own switching is no loss, also when its notice comes in the next hold" {
+    let s = Shared.new_mutex(Switches { was_off: [true, true] })
+    defer Shared.release_mutex(move s)
+    provide {
+        BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Gate.Switched, Blocker.Live, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking,
+    } {
+        arm()
+        // The notice of the switching when the tap was made arrives in the first hold.
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert answer_event(LEFT_DOWN, 0, BLOCKER) && Gate.owed() != 0
+        answer(s)
+        assert Gate.owed() != 0 && Blocker.report().cut_off == 0
+        // Let go and held again before the notice of that comes: the up is still owed.
+        s.with_mutex { mut s => s.is_late = true }
+        let _ = bloodpad.core.Pointer.free()
+        answer(s)
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        s.with_mutex { mut s => s.is_late = false }
+        assert s.with_mutex({ mut s => s.notices.len() }) == 2
+        answer(s)
+        assert Gate.owed() != 0 && Blocker.report() == BlockReport { clicks: 1 }
+        assert answer_event(LEFT_UP, 0, BLOCKER)
+        // A notice that comes after the release changes nothing, and can't be mistaken in the hold after it.
+        assert answer_event(LEFT_DOWN, 0, BLOCKER)
+        let _ = bloodpad.core.Pointer.free()
+        assert !answer_event(TAP_CUT_OFF, 0, BLOCKER) && !answer_event(TAP_CUT_OFF, 0, LEFTOVER)
+        answer(s)
+        assert Gate.owed() != 0
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        answer(s)
+        assert Gate.owed() != 0 && Blocker.report().cut_off == 0
+        // Without a notice nobody asks macOS.
+        let asked = s.with_mutex { mut s => s.asked }
+        for _ in 0..5u64 { answer(s) }
+        assert s.with_mutex({ mut s => s.asked }) == asked
+        reset()
+    }
+}
+
+test "a tap that macOS turned off is a loss, once, and also when our own notice comes with it" {
+    let s = Shared.new_mutex(Switches { was_off: [true, true] })
+    defer Shared.release_mutex(move s)
+    provide {
+        BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Gate.Switched, Blocker.Live, bloodpad.core.Pointer.Noted, bloodpad.core.Pointer.Blocking,
+    } {
+        arm()
+        for round in 1u64..4 {
+            let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+            assert answer_event(LEFT_DOWN, 0, BLOCKER) && Gate.owed() != 0
+            cut(s, 1)
+            answer(s)
+            answer(s)
+            assert Blocker.report().cut_off == round && Gate.owed() == 0
+            // It stays off until the next hold.
+            let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+            assert !s.with_mutex({ mut s => s.is_on[0] })
+            let _ = bloodpad.core.Pointer.free()
+        }
+        // The notice comes while a hold is just switching the tap on: it waits until that is done.
+        BlockShim.set(BLOCKING, 1)
+        let number = BlockShim.next(SWITCHES)
+        assert !answer_event(TAP_CUT_OFF, 0, BLOCKER)
+        answer(s)
+        assert Blocker.report().cut_off == 3
+        BlockShim.set(SEEN_ON, number)
+        answer(s)
+        assert Blocker.report().cut_off == 4
+        let _ = bloodpad.core.Pointer.free()
+        // The second tap after a hold: the up it waits for may have gone by.
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        assert answer_event(LEFT_DOWN, 0, BLOCKER)
+        let _ = bloodpad.core.Pointer.free()
+        answer(s)
+        assert Gate.owed() != 0 && Gate.leftover_is_on()
+        cut(s, 2)
+        answer(s)
+        assert Gate.owed() == 0 && Blocker.report().cut_off == 5
+        reset()
+    }
+}
+
+test "the counting tap is never turned off by us, and one that macOS turned off is a gap and goes on" {
+    let s = Shared.new_mutex(Switches { is_on: [true, false] })
+    defer Shared.release_mutex(move s)
+    provide { BlockShim, EventFields, KeyShim, KeySystem, TapSwitch.Fake(s.share()), Passed.Live } {
+        arm()
+        // A new tap is on, so opening switches nothing.
+        assert keep_on(1) && s.with_mutex({ mut s => s.switched }) == 0
+        // A notice while the tap is on hides nothing.
+        s.with_mutex { mut s => s.notices.push(1) }
+        assert count_on(s) && Passed.gaps() == 0
+        // A real one: counted once, and it counts on.
+        cut(s, 1)
+        assert count_on(s) && Passed.gaps() == 1 && s.with_mutex({ mut s => s.is_on[0] })
+        assert count_on(s) && Passed.gaps() == 1
+        // For a late answer, which is counted at once.
+        s.with_mutex { mut s => s.is_on[0] = false }
+        assert !answer_event(TAP_TIMED_OUT, 0, COUNTER) && !answer_event(TAP_CUT_OFF, 0, COUNTER) && Passed.gaps() == 2
+        assert count_on(s) && Passed.gaps() == 2 && s.with_mutex({ mut s => s.is_on[0] })
+        assert !answer_event(LEFT_DOWN, 0, COUNTER) && Passed.downs() == 1
+        // It can't be turned on again: nothing more will come.
+        s.with_mutex { mut s => s.refuses = true }
+        cut(s, 1)
+        assert !count_on(s) && Passed.gaps() == 3
+        reset()
+    }
+}

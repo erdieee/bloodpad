@@ -1,0 +1,258 @@
+/// The touch task: reads the trackpad, feeds the consumer, and passes on its wish to freeze.
+namespace bloodpad.platform
+
+pub struct TouchError { pub message: str }
+
+/// Every frame of the trackpad, with the contacts that touch it and make sense. An empty one follows the last lift, and
+/// also comes when the trackpad was lost: then every finger is gone.
+pub struct Frame {
+    /// On the clock of `Machine.now_ns`.
+    pub at_ns: u64
+    /// On the trackpad's own clock.
+    pub timestamp: f64 = 0.0
+    pub number: i32 = 0
+    pub contacts: Vec<Contact>
+}
+
+/// What the consumer wants for the pointer.
+@derive(Copy, Eq, std.Show)
+pub enum Wish {
+    Keep
+    /// A layer opened: hold the pointer. It is a request. It counts once for each key-down of a hold key, only while
+    /// the hold keys are as the consumer was last told, and the lease ends it by its own rules.
+    Freeze
+    /// The layer closed.
+    Release
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct Answer {
+    pub pointer: Wish = .Keep
+    /// One haptic tick.
+    pub tick: bool = false
+    /// Which one, if not the usual one of the run. See `tick_for`.
+    pub tick_id: Option<u32> = .None
+}
+
+/// The layer engine, or anything else that wants touches and keys. Every call comes from the touch task, one at a time
+/// and in the order things happened. It must return within a few ms: after 500 ms the pointer is released. It must
+/// not trap either: that ends the app.
+pub trait Consumer {
+    /// The hold keys that are down after a change. Each change comes by itself, with its own time, also when several were
+    /// noticed at once. All times here are on the clock of `Machine.now_ns`, and a frame may be a little older than
+    /// the change of keys before it.
+    fn keys(mut c: Self, held: HoldSet, at_ns: u64) -> Answer
+    /// A key that is no hold key was pressed while one was held. The pointer has been released already. Keys that
+    /// Bloodpad posts itself don't count, because only the hardware's key-downs are asked for. A slider that presses keys
+    /// showed that on a real Mac (DECISIONS.md).
+    fn other_key(mut c: Self, at_ns: u64) -> Answer
+    /// The pointer is free although the keys may still be down: the freeze ended by itself, or was refused. There is no
+    /// other one before the next key-down of a hold key. `keys` goes on as always. Not told for what the consumer
+    /// knows anyway: a change of keys, another key, or its own `Release`.
+    fn revoked(mut c: Self, why: bloodpad.core.Lease.Reason, now: u64) -> Answer
+    fn touches(mut c: Self, frame: Frame) -> Answer
+    /// On every turn, at least every 50 ms.
+    fn tick(mut c: Self, now: u64) -> Answer
+    /// The run is over. The last call, and the only one when the run could not start.
+    fn close(move c: Self)
+}
+
+priv const TOUCH_WAIT_NS: u64 = 50_000_000
+
+pub struct TouchTask {
+    priv pad: Pad
+    pub layout: LayoutCheck = LayoutCheck {}
+    priv slot: std.bytes.Bytes
+    priv frame: Frame
+    priv tracker: bloodpad.core.Tracker
+    /// The contacts of `frame`, as the tracker wants them.
+    priv spots: Vec<bloodpad.core.Spot>
+    /// Whether the last frame had a finger. A still finger may send no frames.
+    priv finger: bool = false
+    priv lost: bool = false
+    /// What the consumer was last told about the keys.
+    priv keys: u64 = 0
+    /// The key-downs whose freeze it let go of itself, and whose end it was told last.
+    priv let_go: u64 = 0
+    priv ended: u64 = 0
+    pub ticker: Ticker
+    pub frames: u64 = 0
+    /// Contacts left out because of impossible numbers.
+    pub odd: u64 = 0
+}
+
+/// Numbers for a log.
+@derive(Copy, Eq, std.Show)
+pub struct TouchReport {
+    pub frames: u64 = 0
+    pub odd_contacts: u64 = 0
+    pub ticks: u64 = 0
+    pub failed_ticks: u64 = 0
+}
+
+pub fn TouchTask.report(t: TouchTask) -> TouchReport {
+    TouchReport { frames: t.frames, odd_contacts: t.odd, ticks: t.ticker.sent, failed_ticks: t.ticker.failed }
+}
+
+pub fn TouchTask.new(tick_id: u32) -> TouchTask needs { Machine } {
+    TouchTask {
+        pad: Pad.new(Machine.asleep_ns()),
+        slot: std.bytes.Bytes.zeroed(SLOT_BYTES),
+        frame: Frame { at_ns: 0, contacts: Vec.with_capacity<Contact>(MAX_FINGERS) },
+        tracker: bloodpad.core.Tracker.new(),
+        spots: Vec.with_capacity<bloodpad.core.Spot>(MAX_FINGERS),
+        ticker: Ticker.new(tick_id),
+    }
+}
+
+/// Acts on what the consumer answered.
+priv fn TouchTask.obey(mut t: TouchTask, c: Control, answer: Answer, now: u64) needs { Haptics, bloodpad.core.Pointer } {
+    match answer.pointer {
+        .Keep => {}
+        .Freeze => c.lease.ask(t.keys)
+        .Release => {
+            t.let_go = t.keys >> 16
+            c.lease.cancel(now)
+        }
+    }
+    if answer.tick { t.ticker.tick_as(answer.tick_id ?? t.ticker.id, now) }
+}
+
+/// Passes on every change of the keys, then the end of the freeze.
+priv fn TouchTask.pass_keys<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut consumer: C, now: u64) needs { Haptics, bloodpad.core.Pointer } {
+    for _i in 0..CHANGES {
+        // If the freeze ended before this change, for example with the panic shortcut, the consumer hears that first. Otherwise a forced end
+        // would look like an ordinary key-up to it.
+        t.pass_end(c, mut consumer, now)
+        let .Some((id, at)) = c.changes.next() else { break }
+        let held = (id & 0xffff).to_u16()
+        if held == OTHER_KEY {
+            t.obey(c, consumer.other_key(at), now)
+        } else {
+            t.keys = id
+            t.obey(c, consumer.keys(HoldSet { bits: held }, at), now)
+        }
+    }
+    t.pass_end(c, mut consumer, now)
+}
+
+/// Passes on the end of the freeze for the keys that the consumer knows, once.
+priv fn TouchTask.pass_end<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut consumer: C, now: u64) needs { Haptics, bloodpad.core.Pointer } {
+    let .Some(why) = c.lease.why_over(t.keys) else { return }
+    match why {
+        .KeyUp | .Resync | .KeysChanged | .OtherKey | .Exit => {}
+        .Closed if t.let_go == t.keys >> 16 => {}
+        _ => t.tell_end(c, mut consumer, why, now)
+    }
+}
+
+/// Tells the consumer that the freeze for its keys ended, unless it knows.
+priv fn TouchTask.tell_end<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut consumer: C, why: bloodpad.core.Lease.Reason, now: u64) needs { Haptics, bloodpad.core.Pointer } {
+    let press = t.keys >> 16
+    if press == t.ended { return }
+    t.ended = press
+    c.lease.cancel(now)
+    t.obey(c, consumer.revoked(why, now), now)
+}
+
+/// Gives the contacts of the new frame the ids of their touches. Every frame has to come through here.
+priv fn TouchTask.follow(mut t: TouchTask) {
+    t.spots.clear()
+    for c in t.frame.contacts { t.spots.push(bloodpad.core.Spot { id: c.path, at: bloodpad.core.Point { x: c.x, y: c.y } }) }
+    t.tracker.follow(mut t.spots)
+    for i in 0..std.num.min(t.spots.len(), t.frame.contacts.len()) { t.frame.contacts[i].id = t.spots[i].id }
+}
+
+/// Tells the consumer that no finger is there any more.
+priv fn TouchTask.lift_all<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut consumer: C, now: u64) needs { Haptics, bloodpad.core.Pointer } {
+    t.finger = false
+    t.frame.contacts.clear()
+    t.follow()
+    t.frame.at_ns = now
+    t.obey(c, consumer.touches(t.frame), now)
+}
+
+/// The next frame's header, with its bytes in `slot`; `None` when the ring is empty.
+priv fn TouchTask.take(mut t: TouchTask) -> Option<Header> needs { Trackpad } fails { TouchError } {
+    let got = Trackpad.next(mut t.slot.slice_mut(0, SLOT_BYTES))
+    if got == 0 { return .None }
+    let header: Option<Header> = if got == 1 { Header.decode(t.slot) } else { .None }
+    if header is .None { fail TouchError { message: "the shim's slot does not have the size or header Blood expects" } }
+    header
+}
+
+/// Reads the waiting frames, at most a full ring.
+priv fn TouchTask.read<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut consumer: C, now: u64) needs { Haptics, Trackpad, bloodpad.core.Pointer } fails { TouchError } {
+    for _i in 0..RING_SLOTS {
+        let .Some(h) = t.take()? else { return }
+        t.frames += 1
+        t.frame.contacts.clear()
+        t.finger = false
+        {
+            let raw = t.slot.view_range(SLOT_HEADER, SLOT_HEADER + h.copied)
+            if !t.layout.passes(h, raw) { fail TouchError { message: t.layout.problem() } }
+            for i in 0..record_count(raw) {
+                let .Some(r) = Record.decode(raw, i) else { break }
+                if !r.is_touching() { continue }
+                let .Some(contact) = Contact.from_record(r) else {
+                    t.odd += 1
+                    continue
+                }
+                t.finger = true
+                t.frame.contacts.push(contact)
+            }
+        }
+        t.follow()
+        t.frame.at_ns = h.arrival_ns
+        t.frame.timestamp = h.timestamp
+        t.frame.number = h.frame
+        t.obey(c, consumer.touches(t.frame), now)
+    }
+}
+
+/// Throws away the waiting frames: their fingers may be long gone. For the time before the first turn, too, because the
+/// ring outlives a run.
+pub fn TouchTask.drop_frames(mut t: TouchTask) needs { Trackpad } fails { TouchError } {
+    for _i in 0..RING_SLOTS {
+        if t.take()? is .None { break }
+    }
+}
+
+/// Starts the trackpad again, without the frames from before that.
+priv fn TouchTask.restart(mut t: TouchTask, c: Control, now: u64) needs { Haptics, Trackpad } fails { TouchError } {
+    t.ticker.close()
+    let note = t.pad.restart(now)
+    t.drop_frames()?
+    if note is .Some(n) { c.lease.note(n, now) }
+}
+
+/// One turn of the loop. False when it is time to stop.
+///
+/// It beats on every turn, because a still or empty trackpad may send no frames.
+pub fn TouchTask.turn<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut consumer: C) -> bool needs { Haptics, Machine, Trackpad, bloodpad.core.Pointer } fails { TouchError } {
+    if c.is_stopping() { return false }
+    // Before looking for work, so that nothing that comes later is slept through.
+    let bell = Trackpad.bell()
+    let now = Machine.now_ns()
+    let woke = t.pad.naps.woke(Machine.asleep_ns())
+    let step = t.pad.step(PadState { woke, running: Trackpad.is_running(), held: c.lease.is_held() }, now)
+    // Before a restart, so that nothing can freeze until the next turn finds it running.
+    c.lease.set_device_lost(step != .Fine)
+    if step != .Fine && !t.lost {
+        // The pump or the watchdog would end the freeze soon, or a key went up meanwhile. The consumer has to hear of the loss first: a lift in an
+        // open layer is a tap, and so is one that waits when the key goes up.
+        let why: bloodpad.core.Lease.Reason = if woke { .Slept } else { .DeviceLost }
+        c.lease.release(why, false, now)
+        if c.lease.why_over(t.keys) is .Some(_) { t.tell_end(c, mut consumer, why, now) }
+        t.pass_keys(c, mut consumer, now)
+        t.lift_all(c, mut consumer, now)
+    }
+    t.lost = step != .Fine
+    c.lease.beat_touch(now, t.finger)
+    if step == .Restart { t.restart(c, now)? }
+    t.pass_keys(c, mut consumer, now)
+    if step == .Fine { t.read(c, mut consumer, now)? }
+    t.obey(c, consumer.tick(now), now)
+    Trackpad.wait(bell, TOUCH_WAIT_NS)
+    true
+}

@@ -1,0 +1,69 @@
+/// Starting the trackpad again, noticing sleep, and the panic chord.
+namespace bloodpad.platform
+
+test "every start error has a message" {
+    assert start_error(3).contains("no trackpad")
+    assert start_error(10).contains("MTDeviceCreateDefault")
+    assert start_error(15).contains("MTDeviceRelease")
+    assert start_error(99).contains("unknown shim error 99")
+}
+
+test "when the trackpad is started again" {
+    // The first turn only announces it, so that a freeze about to begin is refused.
+    let p = Pad { naps: Naps { asleep: 0 }, retry_at: T0 + 1000 * MS }
+    assert p.step(PadState { running: false }, T0) == .Lost && p.step(PadState { running: false }, T0 + MS) == .Lost
+    assert p.step(PadState { running: false }, T0 + 1000 * MS) == .Restart
+    // Waking doesn't wait for the retry time, and counts even while it says that it runs.
+    let p = Pad { naps: Naps { asleep: 0 }, retry_at: T0 + 1000 * MS }
+    assert p.step(PadState { woke: true }, T0) == .Lost && p.step(PadState {}, T0 + MS) == .Restart
+}
+
+test "a trackpad that stops during a freeze ends it before it is started again" {
+    let m = mac()
+    let l = bloodpad.core.Lease.new(bloodpad.core.Lease.Limits.default())
+    let p = Pad.new(0)
+    provide { bloodpad.core.Pointer.Sim(m.share()) } {
+        l.watch(T0)
+        l.tend(T0)
+        l.beat_touch(T0, true)
+        l.freeze(T0)
+        assert m.with_mutex({ mut m => m.frozen })
+        assert p.step(PadState { held: l.is_held() }, T0) == .Fine
+        // It stops, and may be back by itself at once. It stays lost until the freeze is over.
+        assert p.step(PadState { running: false, held: l.is_held() }, T0 + MS) == .Lost
+        assert p.step(PadState { held: l.is_held() }, T0 + 2 * MS) == .Lost
+        l.set_device_lost(true)
+        l.watch(T0 + 3 * MS)
+        assert !m.with_mutex({ mut m => m.frozen }) && !l.is_held()
+        assert p.step(PadState { held: l.is_held() }, T0 + 4 * MS) == .Restart
+    }
+    assert l.count(.Released(.DeviceLost)) == 1
+    Shared.release_mutex(move m)
+}
+
+test "sleep is noticed once, and small differences are not sleep" {
+    let n = Naps { asleep: 1000 * MS }
+    assert !n.woke(1000 * MS) && !n.woke(1099 * MS) && !n.woke(0)
+    assert n.woke(1100 * MS) && !n.woke(1100 * MS) && !n.woke(1150 * MS)
+    assert n.woke(9_000_000 * MS) && !n.woke(9_000_000 * MS)
+    assert !n.is_due(9_000_099 * MS) && n.is_due(9_000_100 * MS)
+}
+
+test "the panic chord needs Esc and all three modifiers, on either side" {
+    for esc in [true, false] {
+        for bits in 0u64..512 {
+            let held = HoldSet { bits: bits.to_u16() }
+            let m = mac()
+            m.with_mutex { mut m =>
+                m.held = held
+                m.esc = esc
+            }
+            let cmd = held.contains(.LeftCmd) || held.contains(.RightCmd)
+            let option = held.contains(.LeftOption) || held.contains(.RightOption)
+            let control = held.contains(.LeftControl) || held.contains(.RightControl)
+            let pressed = provide { Keyboard.Sim(m.share()) } { panic_pressed() }
+            Shared.release_mutex(move m)
+            assert pressed == (esc && cmd && option && control)
+        }
+    }
+}

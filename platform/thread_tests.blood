@@ -1,0 +1,568 @@
+/// `Control.run` with real threads and the real clock, on a pretend Mac.
+namespace bloodpad.platform
+
+/// Runs a `Control` once with `m`, and `main` on this thread. Returns the error, or nothing.
+priv fn run_once(m: Shared<Mutex<Mac>>, c: Control, listen: bool, main: () -> ()) -> str needs { Machine, std.tasks.Tasks } {
+    provide {
+        Access.Fake(listen, m.with_mutex({ mut m => m.may_block })), Blocker.Sim(m.share()), Cursor.Sim(m.share()), Gate.Sim(m.share()), Haptics.Sim(m.share()), Keyboard.Sim(m.share()), Trackpad.Sim(m.share()),
+        bloodpad.core.Pointer.Sim(m.share()), bloodpad.core.Pointer.Blocking,
+    } {
+        provide { Keyboard.Slow(m.share()), Trackpad.Slow(m.share()) } {
+            try {
+                let engine = one_layer([.RightCmd])
+                engine.ticks = true
+                let report = c.run(move engine, RunOptions { blocks_input: m.with_mutex({ mut m => m.wants_block }) }) { main() }?
+                if report.released && report.watch_ticks > 0 { "" } else { "not released" }
+            } catch {
+                ControlError.NoAccess => "no access"
+                ControlError.Used => "used"
+                ControlError.Failed(text) => text
+            }
+        }
+    }
+}
+
+/// Waits up to 3 s until the pointer is held, or free. Whether that happened.
+priv fn comes(m: Shared<Mutex<Mac>>, held: bool) -> bool needs { Machine } {
+    let until = Machine.now_ns() + 3000 * MS
+    while Machine.now_ns() < until {
+        if m.with_mutex({ mut m => m.frozen }) == held { return true }
+        Machine.sleep_us(1000)
+    }
+    false
+}
+
+test "a run freezes, frees, and ends in the right order" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let ok = false
+    provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+        let error = run_once(m, c, true) {
+            m.with_mutex { mut m => m.press(.RightCmd, true) }
+            let froze = comes(m, true)
+            m.with_mutex { mut m => m.press(.RightCmd, false) }
+            let freed = comes(m, false)
+            // It ends in the middle of a freeze.
+            m.with_mutex { mut m => m.press(.RightCmd, true) }
+            ok = froze && freed && comes(m, true) && c.is_running()
+        }
+        assert error == ""
+        // Once is all it gives.
+        assert run_once(m, c, true) { ok = false } == "used"
+    }
+    let (frozen, early, stops, closes) = m.with_mutex { mut m => (m.frozen, m.early_stops, m.pad_stops, m.closes) }
+    let late = m.with_mutex { mut m => m.late }
+    Shared.release_mutex(move m)
+    assert ok && !frozen && !late && early == 0 && stops == 1 && closes == 1
+    assert c.is_barred() && !c.is_running() && c.lease.count(.Frozen) == 2
+}
+
+test "a run that can't start says why, and leaves nothing behind" {
+    let called = false
+    for (spoil, listen, want) in [
+        (0u64, false, "no access"), (1, true, start_error(4)), (2, true, "macOS refused the event tap (CGEventTapCreate returned NULL)"),
+        (3, true, "the event tap could not be turned on"), (4, true, NO_THREADS), (5, true, "the event tap's run loop source is gone"),
+    ] {
+        let m = mac()
+        m.with_mutex { mut m =>
+            if spoil == 1 { m.pad_code = 4 }
+            if spoil == 2 { m.tap_refused = true }
+            if spoil == 3 { m.tap_dead = true }
+            if spoil == 4 { m.same_thread = true }
+            if spoil == 5 { m.source_gone = true }
+        }
+        let c = Control.new(bloodpad.core.Lease.Limits.default())
+        provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+            let error = run_once(m, c, listen) {
+                if spoil != 5 { called = true }
+                c.wait()
+            }
+            assert error == want
+        }
+        let (frozen, pad, tap, closes) = m.with_mutex { mut m => (m.frozen, m.pad_on, m.tap_on, m.closes) }
+        Shared.release_mutex(move m)
+        // Every tap that was opened.
+        assert closes == (if spoil == 3 || spoil == 5 { 1 } else { 0 })
+        assert !frozen && !pad && !tap && !c.is_running()
+    }
+    assert !called
+}
+
+/// Presses the hold key as soon as the tap is on, which it has to be within 3 s.
+priv fn press_early(m: Shared<Mutex<Mac>>) needs { Machine } {
+    let until = Machine.now_ns() + 3000 * MS
+    while Machine.now_ns() < until && !m.with_mutex({ mut m => m.tap_on }) { Machine.sleep_us(1000) }
+    m.with_mutex { mut m => m.press(.RightCmd, true) }
+}
+
+test "a start that fails late never gets to the main part, and holds nothing" {
+    // The tap is refused, it can't be turned on, and the touch task finds a frame of the wrong size.
+    for spoil in 0u64..3 {
+        let m = mac()
+        m.with_mutex { mut m =>
+            if spoil < 2 { m.tap_takes_ns = 200 * MS } else { m.frame_takes_ns = 200 * MS }
+            if spoil == 0 { m.tap_refused = true }
+            if spoil == 1 { m.tap_dead = true }
+            if spoil == 2 { m.frames.push(std.bytes.Bytes.zeroed(8)) }
+        }
+        let c = Control.new(bloodpad.core.Lease.Limits.default())
+        let called = false
+        let error = provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+            scope {
+                // While the touch task still starts, the pump is up and hears of the key.
+                let other = fork { if spoil == 2 { press_early(m) } }
+                let error = run_once(m, c, true) { called = true }
+                other.join_ok()
+                error
+            }
+        }
+        let (frozen, warps) = m.with_mutex { mut m => (m.frozen, m.warps) }
+        Shared.release_mutex(move m)
+        assert error.contains(["returned NULL", "could not be turned on", "shim's slot"][spoil])
+        assert !called
+        assert !frozen && warps == 0
+    }
+}
+
+test "a start that takes long is no failure" {
+    for slow_tap in [true, false] {
+        let m = mac()
+        // Longer than the threads may take.
+        m.with_mutex { mut m => if slow_tap { m.tap_takes_ns = START_NS + 200 * MS } else { m.frame_takes_ns = START_NS + 200 * MS } }
+        let c = Control.new(bloodpad.core.Lease.Limits.default())
+        let works = false
+        provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+            let error = run_once(m, c, true) {
+                m.with_mutex { mut m => m.press(.RightCmd, true) }
+                works = comes(m, true)
+                m.with_mutex { mut m => m.press(.RightCmd, false) }
+                works = comes(m, false) && works
+            }
+            assert error == ""
+        }
+        Shared.release_mutex(move m)
+        assert works
+    }
+}
+
+/// Makes the pump fail, or the touch task.
+priv fn break_task(m: Shared<Mutex<Mac>>, pump: bool) {
+    m.with_mutex { mut m =>
+        m.source_gone = pump
+        if !pump { m.frames.push(std.bytes.Bytes.zeroed(8)) }
+    }
+}
+
+test "a task that fails during a freeze frees the pointer and ends the wait" {
+    for pump_fails in [true, false] {
+        let m = mac()
+        let c = Control.new(bloodpad.core.Lease.Limits.default())
+        let froze = false
+        let freed = false
+        provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+            let error = run_once(m, c, true) {
+                m.with_mutex { mut m => m.press(.RightCmd, true) }
+                froze = comes(m, true)
+                break_task(m, pump_fails)
+                c.wait()
+                freed = comes(m, false)
+            }
+            assert error.contains(if pump_fails { "run loop source is gone" } else { "shim's slot" })
+        }
+        Shared.release_mutex(move m)
+        assert froze && freed
+        // At once, not after a stall.
+        assert notes_of(c)[1] == (if pump_fails { "free: exit" } else { "free: device lost" })
+    }
+}
+
+test "another thread can stop a run" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+        let error = scope {
+            let other = fork {
+                while !c.is_running() { Machine.sleep_us(1000) }
+                c.stopping.store(true, .SeqCst)
+            }
+            let error = run_once(m, c, true) { c.wait() }
+            other.join_ok()
+            error
+        }
+        assert error == ""
+    }
+    assert !m.with_mutex({ mut m => m.frozen || m.pad_on || m.tap_on })
+    Shared.release_mutex(move m)
+}
+
+/// Runs once with blocking wanted, unless `off`, and two holds. Returns the state of the blocking during the first, and
+/// whether each hold blocked, and froze and freed the pointer.
+priv fn block_once(m: Shared<Mutex<Mac>>, off: bool) -> (Blocking, bool, bool) needs { Machine, std.tasks.Tasks } {
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    m.with_mutex { mut m => m.wants_block = !off }
+    let state = Blocking.Off
+    let blocked = true
+    let held = true
+    let error = run_once(m, c, true) {
+        // The taps come up by themselves.
+        Machine.sleep_us(2000)
+        for _i in 0..100 {
+            if c.blocking() == .Off { Machine.sleep_us(1000) }
+        }
+        state = c.blocking()
+        for _i in 0..2 {
+            m.with_mutex { mut m => m.press(.RightCmd, true) }
+            held = comes(m, true) && held
+            blocked = m.with_mutex({ mut m => m.blocks }) && blocked
+            m.with_mutex { mut m => m.press(.RightCmd, false) }
+            held = comes(m, false) && held
+        }
+        // It ends in a hold.
+        m.with_mutex { mut m => m.press(.RightCmd, true) }
+        held = comes(m, true) && held
+    }
+    assert error == ""
+    let (early, frozen, armed, blocks) = m.with_mutex { mut m => (m.early_frees, m.frozen, m.armed, m.blocks) }
+    // Off before the pointer, every time.
+    assert early == 0 && !frozen && !armed && !blocks
+    (state, blocked, held)
+}
+
+test "blocking goes on and off with the hold, and changes nothing else when it is off or can't be had" {
+    // Not wanted, no access, refused, dead, and working.
+    for (case, want) in [(0u64, Blocking.Off), (1, Blocking.NoAccess), (2, Blocking.Failed), (3, Blocking.Failed), (4, Blocking.On)] {
+        let m = mac()
+        m.with_mutex { mut m =>
+            m.may_block = case != 1
+            m.taps_refused = case == 2
+            m.taps_dead = case == 3
+        }
+        let (state, blocked, held) = provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } { block_once(m, case == 0) }
+        let (opened, closed) = m.with_mutex { mut m => (m.taps_opened, m.taps_closed) }
+        Shared.release_mutex(move m)
+        assert held && state == want && blocked == (case == 4)
+        assert opened == closed && opened == (if case >= 3 { 1 } else { 0 })
+    }
+}
+
+test "the end of a run waits for a blocked button, but not for long" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let took: u64 = 0
+    provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+        m.with_mutex { mut m => m.wants_block = true }
+        let from: u64 = 0
+        let error = run_once(m, c, true) {
+            while c.blocking() == .Off && c.is_running() { Machine.sleep_us(1000) }
+            m.with_mutex { mut m => m.owed = 1 }
+            from = Machine.now_ns()
+        }
+        took = Machine.now_ns().saturating_sub(from)
+        assert error == ""
+    }
+    assert took >= LAST_UP_NS && took < OVERTIME_NS && !m.with_mutex({ mut m => m.armed })
+    Shared.release_mutex(move m)
+}
+
+test "a frame left from the run before is no finger" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.new(1000 * MS, 6000 * MS))
+    let froze = false
+    let freed = false
+    m.with_mutex { mut m =>
+        m.pad_on = true
+        m.touch(1)
+        m.pad_on = false
+    }
+    provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+        let error = run_once(m, c, true) {
+            m.with_mutex { mut m => m.press(.RightCmd, true) }
+            froze = comes(m, true)
+            // Long before the 6 s limit.
+            freed = comes(m, false)
+        }
+        assert error == ""
+    }
+    Shared.release_mutex(move m)
+    assert froze && freed && notes_of(c) == ["frozen", "free: no finger on the trackpad"]
+}
+
+/// Random keys and faults, then all keys up without an event. Returns the key-downs, and whether the pointer was free
+/// and nothing blocked after each round, and could be held again.
+priv fn chaos(m: Shared<Mutex<Mac>>, c: Control, mut rng: std.rand.Rng) -> (u64, bool) needs { Machine } {
+    let downs: u64 = 0
+    let ok = true
+    for _round in 0..2 {
+        for _i in 0..60 {
+            let roll = rng.below(12)
+            if roll < 4 { downs += 1 }
+            let what: Do = match roll {
+                0 | 1 | 2 => .Down(.RightCmd)
+                3 => .Down(.LeftShift)
+                4 | 5 => .Up(.RightCmd)
+                6 => .Up(.LeftShift)
+                7 => .UpUnseen(.RightCmd)
+                8 => .OtherKey
+                9 => .TapOff
+                10 => .PadStops
+                _ => .Run(0)
+            }
+            m.with_mutex { mut m => m.happens(what) }
+            if rng.below(6) == 0 { c.lease.ask(0) }
+            if rng.below(2) == 0 { Machine.sleep_us(rng.below(2000).to_u32()) }
+        }
+        m.with_mutex { mut m => m.held = HoldSet {} }
+        // A freeze that is just beginning needs the resync's 100 ms to end.
+        let until = Machine.now_ns() + 150 * MS
+        while Machine.now_ns() < until { Machine.sleep_us(2000) }
+        ok = comes(m, false) && !m.with_mutex({ mut m => m.blocks }) && ok
+    }
+    // It still works after all that, and the run ends in this freeze.
+    let froze = false
+    for _i in 0..150 {
+        m.with_mutex { mut m => m.press(.RightCmd, true) }
+        downs += 1
+        Machine.sleep_us(2000)
+        for _j in 0..10 {
+            if !m.with_mutex({ mut m => m.frozen }) { Machine.sleep_us(2000) }
+        }
+        froze = m.with_mutex { mut m => m.frozen }
+        if froze { break }
+        m.with_mutex { mut m => m.press(.RightCmd, false) }
+        Machine.sleep_us(2000)
+    }
+    (downs, ok && froze)
+}
+
+test "real threads with random keys, faults and app calls always let go" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    let got = (0u64, false)
+    provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+        m.with_mutex { mut m => m.wants_block = true }
+        let error = run_once(m, c, true) { got = chaos(m, c, mut rng) }
+        assert error == ""
+    }
+    let bad = m.with_mutex { mut m => m.frozen || m.blocks || m.armed }
+    Shared.release_mutex(move m)
+    assert got.1 && !bad && c.lease.count(.Frozen) <= got.0
+}
+
+test "ready needs four different threads" {
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    c.main_thread.store(9, .SeqCst)
+    assert !c.is_ready()
+    c.pump_thread.store(1, .SeqCst)
+    c.touch_thread.store(2, .SeqCst)
+    c.watch_thread.store(2, .SeqCst)
+    assert !c.is_ready()
+    c.watch_thread.store(3, .SeqCst)
+    assert c.is_ready()
+    c.main_thread.store(3, .SeqCst)
+    assert !c.is_ready()
+}
+
+/// How a start goes on: it is done, a task fails, or `stop` is called.
+@derive(Copy)
+priv enum Next { Up, Ended, Stop }
+
+priv fn happens_next(c: Control, next: Next) {
+    match next {
+        .Up => {
+            c.pump_up.store(true, .SeqCst)
+            c.touch_up.store(true, .SeqCst)
+        }
+        .Ended => c.ended.store(true, .SeqCst)
+        .Stop => c.stopping.store(true, .SeqCst)
+    }
+}
+
+/// Time passes only while somebody sleeps. After LATE_MS comes `next`.
+priv layer Machine.Skipping(move m: Shared<Mutex<Mac>>, move c: Shared<Control>, next: Next): Machine needs { Machine } {
+    fn sleep_us(us: u32) {
+        let now = m.with_mutex { mut m =>
+            m.now += us.to_u64() * 1000
+            m.now
+        }
+        if now >= T0 + LATE_MS * MS { c.with { c => happens_next(c, next) } }
+    }
+    ..
+}
+
+/// Far beyond START_NS.
+priv const LATE_MS: u64 = 60_000
+
+test "the wait for the start gives up on a missing thread, but not on a slow start" {
+    // Whether the pump has a thread, whether it and the touch task are up, what comes next, and how long the wait takes.
+    for (thread, pump, touch, next, want, ms) in [
+        (true, false, false, Next.Up, "", 0u64), (true, false, false, .Ended, "", 0), (true, false, false, .Stop, "", 0),
+        (false, false, true, .Up, NO_THREADS, 1000),
+        (true, false, true, .Up, "", LATE_MS), (true, false, true, .Ended, "", LATE_MS), (true, false, true, .Stop, "", LATE_MS),
+        (true, true, false, .Up, "", LATE_MS), (true, true, false, .Ended, "", LATE_MS), (true, true, false, .Stop, "", LATE_MS),
+    ] {
+        let m = mac()
+        let c = Shared.new(Control.new(bloodpad.core.Lease.Limits.default()))
+        c.with { c =>
+            c.main_thread.store(9, .SeqCst)
+            c.watch_thread.store(1, .SeqCst)
+            c.touch_thread.store(2, .SeqCst)
+            if thread { c.pump_thread.store(3, .SeqCst) }
+            c.pump_up.store(pump, .SeqCst)
+            c.touch_up.store(touch, .SeqCst)
+            if ms == 0 { happens_next(c, next) }
+        }
+        let problem = provide { Machine.Sim(m.share()) } {
+            provide { Machine.Skipping(m.share(), c.share(), next) } { c.with { c => wait_ready(c) } }
+        }
+        let took = m.with_mutex { mut m => m.now - T0 }
+        let running = c.with { c => c.is_running() }
+        Shared.release_mutex(move m)
+        Shared.release(move c)
+        assert problem == want && took == ms * MS
+        assert running == (want == "" && next is .Up)
+    }
+}
+
+test "closing down that hangs is ended by the watchdog, with the pointer free" {
+    let m = mac()
+    let c = Control.new(bloodpad.core.Lease.Limits.default())
+    provide { Machine.Sim(m.share()), bloodpad.core.Pointer.Sim(m.share()) } {
+        let w = Watchdog.new()
+        let _ = bloodpad.core.Pointer.hold(0.0, 0.0)
+        c.closing_at.store(T0, .SeqCst)
+        m.with_mutex { mut m => m.now = T0 + 4999 * MS }
+        assert w.turn(c) && m.with_mutex({ mut m => m.exit == 0 })
+        m.with_mutex { mut m => m.now = T0 + 5000 * MS }
+        assert !w.turn(c) && m.with_mutex({ mut m => m.exit == 4 && !m.frozen }) && c.is_barred()
+    }
+    Shared.release_mutex(move m)
+}
+
+/// How often the watchdog must look during the race, however the threads are scheduled.
+priv const RACE_TICKS: u64 = 1000
+
+/// What the pointer was last told, and how often it was held.
+priv struct Told {
+    frozen: Atomic<bool>
+    freezes: Atomic<u64>
+}
+
+priv layer bloodpad.core.Pointer.Told(move f: Shared<Told>): bloodpad.core.Pointer {
+    fn hold(x: f64, y: f64) -> i32 {
+        f.with { f =>
+            let _ = f.freezes.fetch_add(1, .SeqCst)
+            f.frozen.store(true, .SeqCst)
+        }
+        0
+    }
+    fn free() -> i32 {
+        f.with { f => f.frozen.store(false, .SeqCst) }
+        0
+    }
+}
+
+priv fn is_frozen(f: Shared<Told>) -> bool { f.with { f => f.frozen.load(.SeqCst) } }
+
+/// Freezes and renews over and over, sometimes too slowly for the watchdog, for at least `rounds` and until
+/// the watchdog has looked RACE_TICKS times meanwhile. Returns how often Free was a lie.
+priv fn hammer(l: bloodpad.core.Lease, f: Shared<Told>, clock: Atomic<u64>, ticks: Atomic<u64>, rounds: u64) -> u64 needs { bloodpad.core.Pointer } {
+    let wrong: u64 = 0
+    let from = ticks.load(.SeqCst)
+    let i: u64 = 0
+    while i < rounds || ticks.load(.SeqCst) < from + RACE_TICKS {
+        l.tend(clock.load(.SeqCst))
+        l.beat_touch(clock.load(.SeqCst), false)
+        l.freeze(clock.load(.SeqCst))
+        let _ = clock.fetch_add((i % 7) * 100 * MS, .SeqCst)
+        l.renew(clock.load(.SeqCst))
+        if i % 2 == 0 { l.end(.KeyUp, false, clock.load(.SeqCst)) }
+        l.settle()
+        if l.phase() == .Free && is_frozen(f) { wrong += 1 }
+        i += 1
+    }
+    wrong
+}
+
+priv fn guard(l: bloodpad.core.Lease, clock: Atomic<u64>, ticks: Atomic<u64>, done: Atomic<bool>) needs { bloodpad.core.Pointer } {
+    while !done.load(.SeqCst) {
+        l.watch(clock.load(.SeqCst))
+        let _ = ticks.fetch_add(1, .SeqCst)
+    }
+}
+
+test "a real pump thread and watchdog thread always end in a release" {
+    let f = Shared.new(Told { frozen: Atomic.new<bool>(false), freezes: Atomic.new<u64>(0) })
+    let l = bloodpad.core.Lease.new(bloodpad.core.Lease.Limits.default())
+    let clock = Atomic.new<u64>(T0)
+    let ticks = Atomic.new<u64>(0)
+    let done = Atomic.new<bool>(false)
+    provide { bloodpad.core.Pointer.Told(f.share()), std.tasks.PoolTasks } {
+        let started: u64 = 0
+        let wrong = scope {
+            let watchdog = fork { guard(l, clock, ticks, done) }
+            // The race can only start once the watchdog runs.
+            while started == 0 { started = ticks.load(.SeqCst) }
+            let pump = fork { hammer(l, f, clock, ticks, 20_000) }
+            let wrong = pump.join_ok()
+            done.store(true, .SeqCst)
+            watchdog.join_ok()
+            wrong
+        }
+        assert wrong == 0 && started > 0 && ticks.load(.SeqCst) >= started + RACE_TICKS
+        assert f.with({ f => f.freezes.load(.SeqCst) }) > 0
+        l.end(.Exit, true, clock.load(.SeqCst))
+    }
+    assert !is_frozen(f) && l.phase() == .Free
+    Shared.release(move f)
+}
+
+test "the consumer is closed once, and never while the pointer is held" {
+    // No access, five starts that fail, a second run, a normal end during a hold, and each task failing during one.
+    for spoil in 0u64..10 {
+        let m = mac()
+        let closes = Shared.new_atomic<u64>(0)
+        let held = Shared.new_atomic<u64>(0)
+        m.with_mutex { mut m =>
+            if spoil == 1 { m.pad_code = 4 }
+            if spoil == 2 { m.tap_refused = true }
+            if spoil == 3 { m.tap_dead = true }
+            if spoil == 4 { m.same_thread = true }
+            if spoil == 5 { m.source_gone = true }
+        }
+        let c = Control.new(bloodpad.core.Lease.Limits.default())
+        if spoil == 6 { c.started.store(true, .SeqCst) }
+        provide { Machine.Real(m.share()), Timer, std.tasks.PoolTasks } {
+            provide {
+                Access.Fake(spoil != 0, false), Blocker.Sim(m.share()), Cursor.Sim(m.share()), Gate.Sim(m.share()), Haptics.Sim(m.share()), Keyboard.Sim(m.share()), Trackpad.Sim(m.share()),
+                bloodpad.core.Pointer.Sim(m.share()),
+            } {
+                let error = ""
+                let who = Closer { layer: one_layer([.RightCmd]), m: m.share(), closes: closes.share(), held: held.share() }
+                try {
+                    let _ = c.run(move who, RunOptions {}) {
+                        if spoil >= 7 {
+                            m.with_mutex { mut m => m.press(.RightCmd, true) }
+                            let _ = comes(m, true)
+                            if spoil == 8 { break_task(m, false) }
+                            if spoil == 9 { break_task(m, true) }
+                            if spoil > 7 { c.wait() }
+                        }
+                    }?
+                } catch {
+                    ControlError.NoAccess => error = "no access"
+                    ControlError.Used => error = "used"
+                    ControlError.Failed(text) => error = text
+                }
+                assert error.is_empty() == (spoil == 7)
+            }
+        }
+        let n = closes.with { c => c.load(.SeqCst) }
+        let h = held.with { c => c.load(.SeqCst) }
+        let still = m.with_mutex { mut m => m.frozen }
+        Shared.release_mutex(move m)
+        Shared.release_atomic(move closes)
+        Shared.release_atomic(move held)
+        assert n == 1 && h == 0 && !still
+    }
+}
