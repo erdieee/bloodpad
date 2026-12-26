@@ -266,7 +266,8 @@ to the action). A macro can't run another macro.
 
 Another one from the default layout: Safari on the left half of the screen, Notes on the right. The waits give the apps time to open a window. An app
 that is still too slow gets no window step, because `if_app` leaves it out, and no other window moves in its place. Once a step was left out like
-this, all later `if_app` steps for the same app are left out too until the macro ends.
+this, all later `if_app` steps for the same app are left out too until the macro ends. Bloodpad tells you once at the end how many steps were left out,
+and which app was not in front. It only does so if the macro had already opened that app with `open_app` when it first left out a step for it.
 
 ```toml
 [macro.side_by_side]

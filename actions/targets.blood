@@ -120,6 +120,9 @@ pub fn may_be_bundle_id(name: str) -> bool {
     true
 }
 
+/// Whether two bundle ids are the same app. macOS doesn't look at capital letters either.
+priv fn is_same_app(a: str, b: str) -> bool { a.len() == b.len() && std.text.lower(a) == std.text.lower(b) }
+
 /// A keyboard event holds at most this much text, in UTF-16 units.
 pub const CHUNK_UNITS: u64 = 20
 

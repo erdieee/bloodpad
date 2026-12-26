@@ -27,7 +27,7 @@ pub fn draw_viewer(s: State, mut v: ui.View<Msg>) {
         v.scroll("log", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
             if s.outcomes.is_empty() { quiet(mut v, l, "none", "Nothing yet. Hold a key and use a zone.") }
             for i in 0..s.outcomes.len() {
-                let ok = s.outcomes[i].how is .Ok
+                let ok = went_well(s.outcomes[i])
                 v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     glyph(mut v, "sign", if ok { .Check } else { .Close }, 13.0, if ok { l.muted } else { l.accent })
                     v.text_box("what", outcome_words(s.outcomes[i]), .Fill, .Hug, v.style(ink(12.0, ui.FACE_REGULAR, l.text)))

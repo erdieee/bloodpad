@@ -36,6 +36,18 @@ pub struct Outcome {
     pub how: How,
     /// In plain English, for the user. Empty when it worked.
     pub reason: str,
+    /// One for each step that a macro left out.
+    pub left_out: Vec<LeftOut> = [],
+}
+
+/// An `if_app` step that was left out, because `app` wasn't in front.
+@derive(Eq, std.Show)
+pub struct LeftOut {
+    /// As the step has it: a bundle id.
+    pub app: str,
+    /// What the macro had opened when it first left out a step for `app`, names and bundle ids. If `app` is not among them, that step only
+    /// was a condition, and so nothing for `app` came too late.
+    pub opened: Vec<str>,
 }
 
 @derive(Copy)

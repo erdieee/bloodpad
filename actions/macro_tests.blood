@@ -175,6 +175,7 @@ test "turning scripts off ends a macro before its next script" {
 }
 
 priv const NOTES: str = "com.apple.Notes"
+priv const SAFARI: str = "com.apple.Safari"
 
 /// Runs `steps` as a macro. At its callback, `front` comes to the front. Gives the outcome and what macOS was asked.
 priv fn with_change(front: str, move steps: Vec<bloodpad.core.Step>) -> (str, str) needs { std.sys.Clock, std.tasks.Tasks } {
@@ -222,6 +223,60 @@ test "an app that came too late doesn't hold up the steps for another one" {
             .IfApp { app: "com.apple.finder", action: .Keys("a") },
         ])
         assert all == "front; front; press 0 0; call 7; front"
+    }
+}
+
+/// Runs `steps` while the Finder is in front. Gives the outcome.
+priv fn outcome_of(move steps: Vec<bloodpad.core.Step>) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+    let f = fake()
+    let o = Outcome { action: "nothing", how: .Failed, reason: "" }
+    assert with_runner(f, Options {}, { r =>
+        r.set_macros([new_macro("m", 5000, move steps)])
+        if r.submit(.Macro("m")) && r.next_outcome(5000 * MS) is .Some(x) { o = x.clone() }
+    })
+    f.release_mutex()
+    o
+}
+
+test "a macro tells which steps it left out, and what it had opened before them" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // The first one only is a condition. The last two are left out in both ways.
+        let o = outcome_of([
+            .IfApp { app: SAFARI, action: .Keys("a") },
+            .Run(.OpenApp("Notes")),
+            .IfApp { app: "com.apple.finder", action: .Keys("a") },
+            .IfApp { app: NOTES, action: .Keys("cmd+n") },
+            .IfApp { app: NOTES, action: .Keys("cmd+v") },
+        ])
+        let late = LeftOut { app: NOTES, opened: ["Notes"] }
+        assert o.how == .Ok && o.reason == "" && o.left_out == [LeftOut { app: SAFARI, opened: [] }, late.clone(), late]
+        // An app that a step would have opened, but was left out, was not opened.
+        let o = outcome_of([.IfApp { app: NOTES, action: .OpenApp("Safari") }, .IfApp { app: SAFARI, action: .Keys("a") }])
+        assert o.how == .Ok && o.left_out == [LeftOut { app: NOTES, opened: [] }, LeftOut { app: SAFARI, opened: [] }]
+        // Nothing was left out.
+        let o = outcome_of([.Run(.OpenApp("Finder")), .IfApp { app: "com.apple.finder", action: .Keys("a") }])
+        assert o == Outcome { action: "macro \"m\"", how: .Ok, reason: "" }
+    }
+}
+
+test "a step left out by a condition doesn't become late when the macro opens that app afterwards" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let o = outcome_of([.IfApp { app: SAFARI, action: .Keys("a") }, .Run(.OpenApp("Safari")), .Wait(1), .IfApp { app: SAFARI, action: .Keys("b") }])
+        let condition = LeftOut { app: SAFARI, opened: [] }
+        assert o.how == .Ok && o.left_out == [condition.clone(), condition]
+    }
+}
+
+test "capital letters in a bundle id make no difference" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // The real one is com.apple.mail.
+        let (said, all) = with_change("com.apple.mail", [.Run(.Callback("7")), .IfApp { app: "com.apple.Mail", action: .Keys("a") }])
+        assert said == "macro \"m\": ok" && all == "call 7; front; press 0 0"
+        // Nor for the later steps of an app that came too late.
+        let (_, all) = with_change("com.apple.mail", [
+            .IfApp { app: "com.apple.Mail", action: .Keys("a") }, .Run(.Callback("7")), .IfApp { app: "com.apple.mail", action: .Keys("a") },
+        ])
+        assert all == "front; call 7"
     }
 }
 

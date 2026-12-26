@@ -577,6 +577,69 @@ test "popups: one switch, and a problem that nobody saw stays in the menu" {
     }
 }
 
+priv const NOTES_ID: str = "com.apple.Notes"
+priv const SAFARI_ID: str = "com.apple.Safari"
+priv const MAIL_ID: str = "com.apple.mail"
+
+/// How a macro ended that left out a step for each of `apps`. It had opened `opened` before.
+priv fn macro_without(apps: Vec<str>, opened: Vec<str>) -> bloodpad.actions.Outcome {
+    let left_out = [bloodpad.actions.LeftOut { app: app.clone(), opened: opened.clone() } for app in apps]
+    bloodpad.actions.Outcome { action: "macro \"m\"", how: .Ok, reason: "", left_out }
+}
+
+test "a macro says once which steps it left out, but only for apps that it had opened" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            s.take_apps([
+                AppFile { name: "Mail", bundle_id: MAIL_ID, path: "/a/Mail.app" }, AppFile { name: "Notes", bundle_id: NOTES_ID, path: "/a/Notes.app" },
+                AppFile { name: "Safari", bundle_id: SAFARI_ID, path: "/a/Safari.app" },
+            ])
+            let cases: Vec<(Vec<str>, Vec<str>, str)> = [
+                ([NOTES_ID], ["Notes"], "1 step left out, because Notes was not in front"),
+                ([NOTES_ID, NOTES_ID, NOTES_ID], ["Safari", "notes"], "3 steps left out, because Notes was not in front"),
+                ([SAFARI_ID, NOTES_ID, NOTES_ID], ["Safari", NOTES_ID], "3 steps left out, because Safari and Notes were not in front"),
+                ([SAFARI_ID, NOTES_ID, MAIL_ID], ["Safari", "Notes", "Mail.app"], "3 steps left out, because Safari, Notes and Mail were not in front"),
+                // Only Notes is late, Safari is a condition.
+                ([SAFARI_ID, NOTES_ID], ["Notes"], "1 step left out, because Notes was not in front"),
+            ]
+            for popups in [true, false] {
+                if !popups { send(mut s, .Flip(.Overlay)) }
+                assert s.settings.overlay == popups
+                for (apps, opened, want) in cases {
+                    s.end_trouble()
+                    s.overlay.card = .None
+                    let failures = s.failures.len()
+                    s.take_outcome(macro_without(apps, opened), 1)
+                    assert s.trouble == "Macro \"m\": $want" && s.older == 0 && s.failures.len() == std.num.min(failures + 1, MOST_OUTCOMES)
+                    assert s.menu_facts().problem.starts_with("Macro \"m\": ") && s.menu_facts().icon is .Error
+                    assert if popups { s.overlay.card == .Some(.Note(want.clone())) } else { s.overlay.card is .None }
+                    // No check mark in the viewer.
+                    assert outcome_words(s.outcomes[0]) == s.trouble && !went_well(s.outcomes[0])
+                }
+            }
+        }
+    }
+}
+
+test "a macro whose steps were left out by a condition is done, like one that left out nothing" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            s.take_apps([AppFile { name: "Notes", bundle_id: NOTES_ID, path: "/a/Notes.app" }, AppFile { name: "Safari", bundle_id: SAFARI_ID, path: "/a/Safari.app" }])
+            for o in [macro_without([], ["Notes"]), macro_without([NOTES_ID, NOTES_ID], []), macro_without([NOTES_ID], ["Safari"])] {
+                s.take_outcome(macro_without([NOTES_ID], ["Notes"]), 1)
+                assert !s.trouble.is_empty()
+                s.overlay.card = .None
+                s.take_outcome(o, 2)
+                assert s.trouble == "" && s.overlay.card is .None && outcome_words(s.outcomes[0]) == "Macro \"m\": done" && went_well(s.outcomes[0])
+            }
+            // Off cancelled the rest, and nobody wants to hear of it.
+            s.is_on = false
+            s.take_outcome(macro_without([NOTES_ID], ["Notes"]), 3)
+            assert s.trouble == "" && s.overlay.card is .None
+        }
+    }
+}
+
 test "the icon is in the Dock while a window is open or when it is wanted, and stays as it is during a hold" {
     provide { std.sys.Host } {
         with_state { mut s =>

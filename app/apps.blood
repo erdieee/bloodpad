@@ -219,6 +219,11 @@ pub fn State.app_file(s: State, called: str) -> Option<AppFile> {
 
 fn RunningApp.file(r: RunningApp) -> AppFile { AppFile { name: r.name.clone(), bundle_id: r.bundle_id.clone(), path: r.path.clone() } }
 
+/// Whether `called`, a name or a bundle id, is the app with this bundle id.
+pub fn State.means(s: State, called: str, bundle_id: str) -> bool {
+    is_same(called.trim(), bundle_id) || (s.app_file(called) is .Some(a) && is_same(a.bundle_id, bundle_id))
+}
+
 /// What a person calls it.
 pub fn State.app_name(s: State, called: str) -> str { if s.app_file(called) is .Some(a) { a.name.clone() } else { called.clone() } }
 

@@ -106,6 +106,38 @@ test "what waited too long is not started" {
     f.release_mutex()
 }
 
+test "the time limit of a macro's step starts when the keyboard is free for it, not before" {
+    let f = fake()
+    set_world(f, { mut w => w.stuck = "press" })
+    let r = runner(Options {})
+    r.set_macros([new_macro("m", 60_000, [.Run(.Keys("a"))])])
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, FakeSystem(f.share()), FakeCallbacks(f.share()) } {
+        // Something else has the keyboard for longer than the 2 s that the step may take.
+        assert r.submit(.Media(.Next)) && take_job(r, 1) is .Some(_) && r.submit(.Macro("m"))
+        r.alive.store(1, .SeqCst)
+        scope {
+            let t = fork { run_worker(r, 0) }
+            // Only the step that waits moves this clock.
+            let tries: u64 = 0
+            while std.sys.Clock.now() < 3 * SECOND && tries < 5000 {
+                assert r.next_outcome(1 * MS) is .None
+                tries += 1
+            }
+            let free_at = std.sys.Clock.now()
+            assert free_at >= 3 * SECOND && asked(f) == ""
+            assert finish(r, 1, .None)
+            provide { std.sys.Clock.Live } { assert saw(f, "press") }
+            let (step, whole) = r.board.with { mut b => if b.now[0] is .Some(w) { (w.step_until, w.until) } else { (0u64, 0u64) } }
+            assert step >= free_at + 2 * SECOND && step < std.u64.MAX && whole == 60 * SECOND
+            set_world(f, { mut w => w.stuck = "" })
+            assert ended(r) == "macro \"m\": ok" && r.stop(5000 * MS)
+            t.join_ok()
+        }
+    }
+    Runner.close(move r)
+    f.release_mutex()
+}
+
 test "cancel in every state" {
     let f = fake()
     provide { std.sys.Clock.Live, std.tasks.PoolTasks } {

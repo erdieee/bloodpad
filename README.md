@@ -157,7 +157,7 @@ A macro is a list of steps that Bloodpad does for you, one after the other. You 
 </p>
 
 **Wait** gives an app time to open. **Only in** makes sure that a step happens in the right app: if Safari or Notes is still not in front after the wait,
-Bloodpad leaves the step out, and nothing happens in another app. Then draw the shape again, or make the wait longer. A window in full
+Bloodpad leaves the step out and tells you, and nothing happens in another app. Then draw the shape again, or make the wait longer. A window in full
 screen can't be moved, and the macro stops there. To make your own, click **New macro** and add the steps.
 
 ### Your own shapes

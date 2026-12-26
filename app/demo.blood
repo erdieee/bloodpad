@@ -5,6 +5,8 @@ namespace bloodpad.app
 priv struct Pretend {
     volume: f64 = 0.4, brightness: f64 = 0.7, calls: u64 = 0, level_keys: u64 = 0, can_press: bool = true, listen: bool = true, control: bool = false,
     login: bool = false,
+    /// The app that an action opened last is in front for the actions after it, as on a real Mac.
+    front: str = "com.apple.finder",
     /// The strengths that were to be felt.
     felt: Vec<bloodpad.core.HapticStrength> = [],
     /// The web pages that were to be opened.
@@ -30,10 +32,12 @@ priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.Syste
             if dial is .Volume { x.volume = std.num.clamp(x.volume + by, 0.0, 1.0) } else { x.brightness = std.num.clamp(x.brightness + by, 0.0, 1.0) }
         }
     }
-    fn front_app() -> str { "com.apple.finder" }
+    fn front_app() -> str { p.with_mutex { mut x => x.front.clone() } }
     fn find_file(path: str) -> bloodpad.actions.File { bloodpad.actions.File { path: path.clone(), is_folder: false, can_run: false } }
     fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended {
         count(p)
+        // The example layout only opens apps from Apple.
+        if program.args.len() == 2 && program.args[0] == "-a" { p.with_mutex { mut x => x.front = "com.apple.${program.args[1]}" } }
         .Exited(0)
     }
 }

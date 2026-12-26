@@ -219,16 +219,33 @@ priv fn State.take_news(mut s: State, w: Works, mut l: Link, now: u64) -> bool n
     changed || panicked
 }
 
-pub fn State.take_outcome(mut s: State, o: bloodpad.actions.Outcome, now: u64) {
+pub fn State.take_outcome(mut s: State, ended: bloodpad.actions.Outcome, now: u64) {
+    let o = ended.clone()
+    if o.how is .Ok { o.reason = s.late_words(o.left_out) }
     // What Off cancelled is no trouble.
-    if o.how is .Ok {
+    if went_well(o) {
         s.forget_trouble()
     } else if s.is_on {
         s.add_trouble(outcome_words(o))
         s.say(sentence(o.reason), now)
     }
-    let _ = try s.outcomes.insert(0, o.clone())
+    let _ = try s.outcomes.insert(0, o)
     s.outcomes.truncate(MOST_OUTCOMES)
+}
+
+/// Which steps of a macro were left out because an app came too late, or "". Only an app that the macro had opened can be late:
+/// any other `if_app` is a condition, and leaving it out is what the user wanted.
+priv fn State.late_words(s: State, left_out: Vec<bloodpad.actions.LeftOut>) -> str {
+    let steps: u64 = 0
+    let names: Vec<str> = []
+    for x in left_out {
+        if x.opened.any({ called => s.means(called, x.app) }) {
+            steps += 1
+            let name = s.app_name(x.app)
+            if !names.contains(name) { names.push(name) }
+        }
+    }
+    if steps == 0 { "" } else { left_out_words(steps, names) }
 }
 
 /// The newest is in the menu, with how many more there are. All of them are on the page of problems.

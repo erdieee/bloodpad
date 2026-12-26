@@ -17,6 +17,8 @@ priv enum Plan {
 priv struct MacroStep {
     wait_ms: u64 = 0,
     app: str = "",
+    /// The app that the step opens, as `open_app` has it, or "".
+    opens: str = "",
     plan: Option<Plan> = .None,
     lane: Lane = .Free,
     limit: u64 = 0,
@@ -114,7 +116,8 @@ priv fn plan_macro(m: bloodpad.core.Macro, b: Setup) -> Vec<MacroStep> fails { T
 }
 
 priv fn plan_step(app: str, action: bloodpad.core.Action, b: Setup) -> MacroStep fails { Trouble } {
-    MacroStep { app: app.clone(), plan: .Some(plan_for(action, b)?), lane: lane_of(action), limit: limit_of(action, b.options) }
+    let opens = if action is .OpenApp(name) { name.clone() } else { "" }
+    MacroStep { app: app.clone(), opens, plan: .Some(plan_for(action, b)?), lane: lane_of(action), limit: limit_of(action, b.options) }
 }
 
 /// Does it. Looks at `stop` wherever it can. Whether scripts are allowed is asked again right before one would start.

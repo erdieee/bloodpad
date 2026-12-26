@@ -225,10 +225,20 @@ pub fn plain(text: str) -> str {
     out
 }
 
+/// Whether there is nothing to tell. A macro that left out steps for a late app ended well too, but has a reason.
+pub fn went_well(o: bloodpad.actions.Outcome) -> bool { o.how is .Ok && o.reason.is_empty() }
+
 /// What went wrong or worked, in the words of the menu and the viewer.
 pub fn outcome_words(o: bloodpad.actions.Outcome) -> str {
     let what = pretty(o.action)
-    if o.how is .Ok { "$what: done" } else { "$what: ${o.reason}" }
+    if went_well(o) { "$what: done" } else { "$what: ${o.reason}" }
+}
+
+/// Why a macro left out steps: `names` are the apps that came too late, at least one.
+pub fn left_out_words(steps: u64, names: Vec<str>) -> str {
+    let last = names.len() - 1
+    let apps = if last == 0 { "${names[0]} was" } else { "${std.text.join(names[..last].to_vec(), ", ")} and ${names[last]} were" }
+    "$steps ${if steps == 1 { "step" } else { "steps" }} left out, because $apps not in front"
 }
 
 /// For the middle of a sentence.
