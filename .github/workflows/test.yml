@@ -1,0 +1,57 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest macOS that Bloodpad supports, and a newer one. Both on Apple silicon.
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # setup-dev.sh checks what comes out of the cache, and only gets what is missing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .toolchain/blood-0.0.22
+            .toolchain/blood-src
+            .toolchain/pkgs
+          key: blood-${{ matrix.os }}-${{ hashFiles('scripts/setup-dev.sh', 'package.lock') }}
+
+      - name: Get the Blood compiler
+        run: sh scripts/setup-dev.sh
+
+      - name: Get Blood's packages
+        run: |
+          . ./env.sh
+          "$BLOOD_BIN" pkg fetch
+
+      - name: Test
+        run: |
+          . ./env.sh
+          "$BLOOD_BIN" test
+
+      - name: Build the app
+        run: |
+          . ./env.sh
+          "$BLOOD_BIN" build app --release -o build/Bloodpad
+          sh scripts/bundle.sh

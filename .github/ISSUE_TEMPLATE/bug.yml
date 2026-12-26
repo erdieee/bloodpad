@@ -1,0 +1,43 @@
+name: Something doesn't work
+description: Tell us what went wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Bloodpad version
+      description: In Finder, select Bloodpad in your Applications folder and press Cmd+I.
+      placeholder: "0.1.1"
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Your Mac and its macOS
+      description: Apple menu, About This Mac.
+      placeholder: MacBook Air M3, macOS 15.6
+    validations:
+      required: true
+  - type: dropdown
+    id: trackpad
+    attributes:
+      label: Trackpad
+      options:
+        - Built into the MacBook
+        - Magic Trackpad
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: layout
+    attributes:
+      label: Your layout, if it matters
+      description: From ~/.config/bloodpad/layout.toml. Take out private texts and addresses first, because everybody can read this page.
+      render: toml

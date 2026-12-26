@@ -8,6 +8,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/erdieee/bloodpad/actions/workflows/test.yml"><img src="https://github.com/erdieee/bloodpad/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+</p>
+
+<p align="center">
   <img src="docs/images/demo.gif" width="760" alt="Animation: hold the left Option key and the trackpad becomes sliders, buttons and a place to draw. Slides change volume and brightness, or undo and redo. A tap pauses the music, a double tap mutes, press and hold opens Music. A circle opens Safari, a square puts Safari and Notes side by side, a triangle copies the selected text into a new note. Then: 47 window moves, ready-made pads, choosing an app by typing, other buttons for other apps, a new shape learned from three drawings, and changing it all in the settings or with a few lines of Blood. Let go, and it is a normal trackpad again.">
   <br>
   <sub>An animation, not a screen recording. Your trackpad doesn't light up; Bloodpad shows the zones on the screen. The two sliders, the music buttons, the circle, the square and the triangle work from the start; the rest is yours to set up.</sub>
