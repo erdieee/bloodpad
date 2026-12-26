@@ -53,6 +53,14 @@ You can [read the script](scripts/install.sh) first. To update, run the same lin
 this page: GitHub then sends you a message. Bloodpad never looks for updates by itself; **Check for Updates…** in its menu
 opens the release page.
 
+### With your AI agent
+
+Paste this into Claude Code, OpenCode, Codex or another agent that can run commands on your Mac:
+
+```text
+Install Bloodpad on this Mac. First read https://raw.githubusercontent.com/erdieee/bloodpad/main/scripts/install.sh and tell me in short what it does. If I agree, run it with --open. Then help me with "First start" in https://github.com/erdieee/bloodpad#first-start. I turn on the permissions myself.
+```
+
 ### With the browser
 
 1. Download `Bloodpad-…-macos-arm64.zip` from [Releases](../../releases/latest) and double-click it.
