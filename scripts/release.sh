@@ -40,7 +40,7 @@ for member in $members; do
     [ -f "$member/package.blood" ] || fail "workspace.blood lists $member, but there is no such package."
 done
 
-[ -x .toolchain/blood-0.0.22/blood ] || fail "The compiler is missing. Run sh scripts/setup-dev.sh first."
+[ -x .toolchain/blood-0.0.23/blood ] || fail "The compiler is missing. Run sh scripts/setup-dev.sh first."
 export BLOODPAD_ROOT="$root"
 # shellcheck source=../env.sh
 . "$root/env.sh" || fail "The compiler's files are not right, see above."

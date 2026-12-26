@@ -343,7 +343,7 @@ one hand. **Set up** next to **How hard a firm press is** under General, Advance
 For people who write code: the layout as a small program in [Blood](https://github.com/anomalyco/blood). It can do what `layout.toml` does, and also
 decide something at the moment you draw a shape or press a button.
 
-It needs the Blood compiler, version 0.0.22, and Apple's command line tools (`xcode-select --install`). Choose **config.blood** for **Layout comes
+It needs the Blood compiler, version 0.0.23, and Apple's command line tools (`xcode-select --install`). Choose **config.blood** for **Layout comes
 from** under General, Advanced. Bloodpad then puts a complete example there ([`samples/config.blood`](samples/config.blood)) and builds it again every time you save.
 While it is in use, the settings window shows the layout but can't change it.
 

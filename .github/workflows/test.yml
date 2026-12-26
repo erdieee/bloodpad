@@ -32,9 +32,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            .toolchain/blood-0.0.22
+            .toolchain/blood-0.0.23
             .toolchain/blood-src
-            .toolchain/pkgs
           key: blood-${{ matrix.os }}-${{ hashFiles('scripts/setup-dev.sh', 'package.lock') }}
 
       - name: Get the Blood compiler

@@ -268,6 +268,9 @@ priv fn list_field(mut v: ui.View<Msg>, l: Look, o: OpenList) {
         color: .Some(if o.typed.is_empty() { l.muted } else { l.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR), caret_ink: .Some(l.accent),
     })
     v.field("keys", if o.of is .WindowPlace(_) { "Type a place, such as third" } else { "Type the name of an app" }, o.typed, ui.FieldSpec { h: .Fixed(CONTROL_H), style: st }, |move text| .Filter(move text))
+    // A field would keep these two for its caret.
+    v.on_key(.Down, ui.Mods {}, .MarkBy(1))
+    v.on_key(.Up, ui.Mods {}, .MarkBy(-1))
 }
 
 /// Lies behind the entries and has the keyboard. VoiceOver reads the marked entry here.

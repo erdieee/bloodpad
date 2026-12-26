@@ -247,7 +247,8 @@ Bloodpad holds the pointer still only while you hold the key. It lets go:
 - It doesn't see what you type. It is told about the modifier keys, such as ⌘ and Shift. It also reads whether Esc is down while you hold Ctrl, Opt and
   Cmd, and *how many* keys were pressed, not which.
 - What it stores is in `~/.config/bloodpad`: your layout, your settings and the shapes you taught it. `~/Library/Caches/bloodpad` holds only a small
-  file that says Bloodpad is running and, if you use `config.blood`, its build files.
+  file that says Bloodpad is running and, if you use `config.blood`, its build files. Blood itself then keeps a few more in
+  `~/.cache/blood`.
 - To let you choose an app, it reads the names and icons in your Applications folders. To put a window back, it remembers where the last ones were. Both
   stay in memory, and are gone when Bloodpad quits.
 
@@ -296,6 +297,9 @@ sh scripts/bundle.sh                                 # makes build/Bloodpad.app
 `"$BLOOD_BIN" test` runs the tests, and `build/Bloodpad --demo` shows the app with a pretend trackpad that does nothing to your Mac.
 [How Bloodpad is built](docs/architecture.md) explains the parts, and [Decisions](DECISIONS.md) says why it works
 that way. `scripts/pictures.sh` makes the pictures on this page again.
+
+Blood keeps what it builds in `~/.cache/blood`, for all Blood projects together. That stays when you delete the clone. You can delete it at
+any time; the next build then needs `pkg fetch` again.
 
 ## Made with Blood
 

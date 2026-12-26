@@ -115,7 +115,7 @@ Actions may also start programs of macOS, such as `open`. They are stopped when 
 
 ## Dependencies
 
-All of them come from the Blood repository at tag v0.0.22 (MIT licence). They are pinned in `package.lock` and compiled in, so users install nothing.
+All of them come from the Blood repository at tag v0.0.23 (MIT licence). They are pinned in `package.lock` and compiled in, so users install nothing.
 
 - `ui` and its parts: windows, overlay, controls
 - `toml`: reads the settings files and changes single values

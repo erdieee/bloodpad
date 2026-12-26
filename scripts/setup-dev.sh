@@ -3,13 +3,13 @@
 # Only checksummed files are kept, and nothing that was downloaded is run. Safe to run again: what is already right stays.
 set -eu
 
-VERSION=0.0.22
+VERSION=0.0.23
 ARCHIVE=blood-$VERSION-macos-arm64.tar.gz
 # The first one is from the release's SHA256SUMS.txt. The second one is the `blood` program inside the archive, to check a copy that is already unpacked.
-ARCHIVE_SHA=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
-PROGRAM_SHA=ebe937efe9b4639d2767c8978a81a69ca41f9a3b7ffab14624a953df24d551c4
-# The commit behind tag v0.0.22, as in package.lock.
-COMMIT=0d07ddcf89721ce27cff19f8a346029fc0f28937
+ARCHIVE_SHA=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+PROGRAM_SHA=afa1d66753c45e036ff0764befcddab2395ea34f7819cd72b9e70ff7fcab03e3
+# The commit behind tag v0.0.23, as in package.lock.
+COMMIT=f3fc22cb0beab5bef698feaf274a7d472deb61af
 
 # Other addresses are for tests, and only then may they be local files. The checks stay the same.
 curl_from='=https'

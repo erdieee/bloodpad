@@ -145,7 +145,10 @@ test "the helper ends by itself when the app is killed, even while config.blood 
         let dir = std.r#test.TempDir.with_prefix("bloodpad")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let loops = "namespace config\n\nfn layout(mut pad: Pad) {\n    let n: u64 = 0\n    while n < 10 { n = n ^ 1 }\n    pad.layer(\"fn\") { l => l.draw_area(rect(0.0, 0.0, 1.0, 1.0)) }\n}\n"
-        let program = built(std.path.join(dir.path(), "cache"), loops, 1)?
+        let cache = std.path.join(dir.path(), "cache")
+        let program = built(cache, loops, 1)?
+        // What the compiler keeps is where Bloodpad and uninstall.sh delete it.
+        assert std.sys.Fs.exists(std.path.join(project_folder(cache), ".blood/store-main"))?
         // `sleep` stands for the app: it holds the pipe open, and gets no chance to clean up.
         let script = "mkfifo in; sleep 20 > in & app=$!; \"$1\" < in > /dev/null 2>&1 & helper=$!; sleep 0.7; kill -0 $$helper || exit 7; kill -9 $$app; sleep 1.2; if kill -0 $$helper 2>/dev/null; then kill -9 $$helper; exit 8; fi"
         let cmd = std.sys.command("/bin/sh")

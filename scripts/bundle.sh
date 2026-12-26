@@ -15,7 +15,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 program=${1-$root/build/$NAME}
 app=${2-$root/build/$NAME.app}
 version=$(cat "$root/scripts/version.txt")
-blood=$root/.toolchain/blood-0.0.22
+blood=$root/.toolchain/blood-0.0.23
 
 # The old app at that place gets deleted, so it has to be one of ours.
 case "$app" in *.app) ;; *) fail "$app has to end in .app. Nothing was changed." ;; esac

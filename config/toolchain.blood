@@ -2,7 +2,7 @@
 namespace bloodpad.config
 
 /// The version that `bundled.blood` was written for.
-pub const BLOOD_VERSION: str = "0.0.22"
+pub const BLOOD_VERSION: str = "0.0.23"
 
 /// A build that takes longer is given up. The first one, which also builds Bloodpad's part, takes a few seconds.
 priv const BUILD_NS: u64 = 90_000_000_000
@@ -123,7 +123,9 @@ priv fn start_build(at: Place, number: u64, around: Surroundings) -> Build needs
     // A new name each time: macOS may refuse to run a file that was run before and changed.
     let program = std.path.join(at.dir, "helper-$number")
     let cmd = std.sys.command(at.blood)
-    for a in ["build", "helper.main", "--dev", "-o", program.clone()] { std.sys.arg(mut cmd, a) }
+    // Blood's own place for what it keeps from a build is outside this folder, where nothing of ours would ever delete it. A little still goes there.
+    let kept = std.path.join(at.dir, ".blood/store-main")
+    for a in ["build", "helper.main", "--dev", "-o", program.clone(), "--db", kept] { std.sys.arg(mut cmd, a) }
     cmd.cwd = at.dir.clone()
     cmd.env = .Some(around.vars.clone())
     cmd.timeout_ns = BUILD_NS

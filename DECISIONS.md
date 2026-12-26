@@ -8,14 +8,14 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 - [Decisions](#decisions)
 - [How macOS behaves](#how-macos-behaves)
 - [Known limits](#known-limits)
-- [Blood 0.0.22](#blood-0022)
+- [Blood 0.0.23](#blood-0023)
 
 ## Decisions
 
 | Decision | Why |
 |---|---|
 | Written in [Blood](https://github.com/anomalyco/blood) | To see whether this young language can carry a real Mac app. `core` makes no macOS calls, so a move to another language stays possible |
-| Blood pinned to v0.0.22 | Version 0.0.x changes quickly. An update is a step of its own, with all tests run again. The archive's checksum is in `scripts/setup-dev.sh`; Blood's releases are not signed |
+| Blood pinned to v0.0.23 | Version 0.0.x changes quickly. An update is a step of its own, with all tests run again. The archive's checksum is in `scripts/setup-dev.sh`; Blood's releases are not signed |
 | macOS 15 or later, Apple silicon | The oldest macOS that Blood supports, and the only kind of Mac this was built for |
 | The pointer is held by warping it back (`CGWarpMouseCursorPosition`) about every 0.1 s | It works from a background app, and it wears off by itself when Bloodpad dies. `CGAssociateMouseAndMouseCursorPosition` reports success from the background but does nothing |
 | The hold key is left Option by default | It can be changed. Option also types characters and moves by words, so any other key closes the layer until Option is up |
@@ -94,8 +94,14 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 - **Blocking clicks.** A press that begins while the key is held and ends after it: the late button-up is not always seen by the event tap that should
   swallow it.
 
-## Blood 0.0.22
+## Blood 0.0.23
 
+- 0.0.21 and 0.0.22 compile some loops over pairs (`for i in 0..n { for j in i + 1..n`) wrongly. 0.0.23 fixes that.
+- Blood keeps its cache outside the project and refuses one inside it, unless `--db` names the folder. Bloodpad builds `config.blood` with `--db`, so
+  nearly all of those files stay in its own cache folder; about 3 MB still go to `~/.cache/blood`.
+  `BLOOD_CACHE_DIR` would fail for people whose home folder is a Git repository.
+- In a window of `ui`, a text field that has the keyboard gets Up, Down and Cmd+Z before the shortcuts of the window. Where Bloodpad needs these keys,
+  it sets them on the field itself with `on_key`.
 - Builds repeat byte for byte with the same tools. Without `BLOOD_CC`, Blood silently uses another LLVM if it finds one, so always source `env.sh` first.
 - Blood's `pkg/objc` can't be used from outside its own repository. Bloodpad binds the few calls it needs itself.
 - `blood pkg fetch` from a shallow or partial clone of Blood's repository makes git start itself without end. `scripts/setup-dev.sh` makes a full clone,

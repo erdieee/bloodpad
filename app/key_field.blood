@@ -56,7 +56,7 @@ pub fn key_words(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
             text.push_char(char)
             return .Some(char_words(text, mods))
         },
-        .Escape | .Hotkey(_) => return .None,
+        .Escape | .Insert | .Hotkey(_) => return .None,
     }
     .Some("${mod_words(mods)}$name")
 }

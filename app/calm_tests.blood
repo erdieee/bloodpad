@@ -201,6 +201,23 @@ test "Tab and Shift+Tab go through all numbers, in both directions" {
     }
 }
 
+test "Cmd+Z takes back the last change, also while the keyboard is in a field where nothing is typed" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, 1400.0)
+            send(mut s, .PickZone(zone_of(s, .Slider)))
+            send(mut s, .ShowMore(true))
+            d.draw(s)
+            let before = s.shown_sensitivity()
+            d.does(mut s, .Focus { id: zone_part("sensitivity").child("field").child("value").child("text") })
+            d.key(mut s, .Up)
+            assert s.shown_sensitivity() > before && s.draft is .None
+            d.does(mut s, .Key { key: .Char(122), mods: ui.Mods { cmd: true } })
+            assert s.shown_sensitivity() == before
+        }
+    }
+}
+
 test "a click on less and more changes the number" {
     provide { std.sys.Host } {
         on_page { mut s =>

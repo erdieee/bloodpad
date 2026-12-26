@@ -139,6 +139,8 @@ priv fn edit(mut v: ui.View<Msg>, s: State, l: Look, key: str, label: str, field
                 _ => .Pass,
             }
         }
+        // A field would keep Cmd+Z for its own text, also when nothing was typed since the last change.
+        if s.draft is .None { v.on_key(.Char(122), ui.Mods { cmd: true }, .Undo) }
         if !bad.is_empty() && tells { v.text_box("problem", bad, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right), color: .Some(l.alarm) })) }
     }
 }
