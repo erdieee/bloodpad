@@ -1,0 +1,45 @@
+/// Every line goes to the terminal and to a log in `build/check/`.
+namespace bloodpad.check
+
+pub struct Screen { priv path: str, priv start: u64 }
+
+/// `folder` is made if it is missing.
+pub fn Screen.open(folder: str, command: str, now: u64) -> Screen needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let t = std.time.utc(std.sys.Clock.wall())
+    let stamp = std.time.format_datetime_utc(t).replace(":", "").replace("-", "").replace(" ", "-")
+    let s = Screen { path: std.path.join(folder, "$command-$stamp.log"), start: now }
+    std.sys.write_text(s.path, "bloodpad-check $command, ${std.time.format_datetime_utc(t)} UTC\n")?
+    s
+}
+
+/// A full disk must not end a test, so a line that can't be written only gets a note on the error output.
+pub fn Screen.print(s: Screen, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: ${kind.message()}") }
+    try { add_line(s.path, line)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: ${kind.message()}") }
+}
+
+priv fn add_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n")?
+}
+
+priv fn Screen.stamp(s: Screen, now: u64) -> str {
+    let time = number(now.saturating_sub(s.start).to_f64() / 1e9, 1)
+    while time.len() < 5 { time = " $time" }
+    time
+}
+
+/// With the time since the start in front.
+pub fn Screen.print_at(s: Screen, now: u64, line: str) needs { std.sys.Fs, std.sys.Stdio } { s.print("${s.stamp(now)}  $line") }
+
+/// Only to the log.
+pub fn Screen.note_at(s: Screen, now: u64, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { add_line(s.path, "${s.stamp(now)}  $line")? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: ${kind.message()}") }
+}
+
+/// With a beep, for somebody who looks at another window.
+pub fn Screen.call_out(s: Screen, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    s.print("\u{7}>>> $line")
+}

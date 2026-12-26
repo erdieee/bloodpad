@@ -1,0 +1,363 @@
+/// The first process of `clicks` and `faults`: watches the pointer, the finger and the clicks from outside, while the second
+/// one holds the pointer (`second.blood`). It holds and blocks nothing itself.
+namespace bloodpad.check
+
+/// What the first process does to the second one, a second into a hold.
+@derive(Copy, Eq, std.Show)
+pub enum Act { Watch, Signal { number: i32 }, Hang }
+
+/// The moment from which the pointer has to come back.
+@derive(Copy, Eq, std.Show)
+pub enum Begin {
+    Fault,
+    /// The end of a hold of a second or more.
+    Free,
+    /// This long after a hold began.
+    Limit { ms: u64 },
+}
+
+pub struct Plan {
+    /// Without a job there is no second process.
+    pub job: Option<Job> = .None,
+    pub seconds: u64 = 20,
+    pub act: Act = .Watch,
+    pub begin: Begin = .Fault,
+    /// How long to watch after `begin`. A click that gets through ends it sooner, if clicks are counted.
+    pub after_ms: u64 = 2500,
+    pub counts_clicks: bool = false,
+    /// The panic shortcut is part of the test.
+    pub wants_panic: bool = false,
+}
+
+/// One hold in the second process.
+@derive(Copy, Eq, std.Show)
+pub struct Span { pub from: u64, pub to: Option<u64> = .None, pub why: Option<bloodpad.core.Lease.Reason> = .None }
+
+/// The pointer, and how far a lone finger has gone so far.
+@derive(Copy)
+pub struct Look { pub at_ns: u64, pub x: f64, pub y: f64, pub mm: f64 }
+
+/// Everything one run showed. All times are uptime.
+pub struct Scene {
+    pub is_ready: bool = false,
+    pub no_tap: bool = false,
+    pub holds: Vec<Span> = [],
+    pub fault: Option<u64> = .None,
+    pub beat_at: u64 = 0,
+    /// When the second process said that it had swallowed more button events.
+    pub blocked_at: Vec<u64> = [],
+    priv blocked_clicks: u64 = 0,
+    pub blocked: Option<bloodpad.platform.BlockReport> = .None,
+    pub exit: Option<std.sys.Exit> = .None,
+    /// When this process noticed.
+    pub exit_at: Option<u64> = .None,
+    pub looks: Vec<Look> = [],
+    /// Button downs and scroll events that got to the apps.
+    pub clicks: Vec<u64> = [],
+    pub scrolls: Vec<u64> = [],
+    /// Button downs by the hardware's count, whether or not anything got them.
+    pub tries: Vec<u64> = [],
+    priv tries_before: Option<u64> = .None,
+    pub gestures: u64 = 0,
+    /// When macOS had turned the counting off, at the latest from and to.
+    pub gaps: Vec<Span> = [],
+    priv gaps_before: u64 = 0,
+    priv counted_at: u64 = 0,
+    /// All events counted so far, and the start of the last round that found none waiting.
+    priv events_before: u64 = 0,
+    priv quiet_at: u64 = 0,
+    /// When the hold key was let go and pressed, as the first process saw it.
+    pub key_ups: Vec<u64> = [],
+    pub key_downs: Vec<u64> = [],
+    /// The second process holds nothing any more, because all holds together had their time.
+    pub is_enough: bool = false,
+    pub panic_at: Option<u64> = .None,
+    /// Ctrl-C.
+    pub is_left: bool = false,
+    /// What kept this from being a test.
+    pub problem: str = "",
+}
+
+/// What is wrong with the tool or the Mac. The user can't change it by doing the step again.
+priv const NO_COUNTER: str = "macOS refused the tap that counts clicks"
+priv const COUNTER_GONE: str = "the tap that counts clicks is gone"
+priv const COUNT_OFF: str = "macOS turned the counting off"
+priv const NOT_STARTED: str = "the second process could not be started"
+priv const ENDED_ITSELF: str = "the second process ended by itself"
+priv const WRONG_END: str = "the second process should have ended with"
+priv const NOT_STOPPED: str = "the second process did not stop"
+priv const NOT_KILLED: str = "the second process was not seen to be killed"
+priv const NOT_REACHED: str = "the second process could not be reached"
+priv const NO_REPORT: str = "the second process gave no report"
+priv const NO_TIMER: str = "the safety timer did not start"
+priv const TOOL_FAULTS: [str; 11] = [
+    NO_COUNTER, COUNTER_GONE, COUNT_OFF, NOT_STARTED, ENDED_ITSELF, WRONG_END, NOT_STOPPED, NOT_KILLED, NOT_REACHED, NO_REPORT, NO_TIMER,
+]
+
+/// Which of these a verdict is about, or "".
+pub fn tool_fault(why: str) -> str {
+    for f in TOOL_FAULTS { if why.contains(f) { return f.clone() } }
+    ""
+}
+
+/// A minute of scrolling.
+priv const MOST_TIMES: u64 = 10_000
+priv const LOOK_NS: u64 = 10_000_000
+/// How long a step of `clicks` goes on when the second process is done.
+pub const AFTERWARDS_NS: u64 = 5_000_000_000
+
+pub fn Scene.hear(mut s: Scene, word: Word) {
+    match word {
+        .Ready => s.is_ready = true,
+        .NoTap => s.no_tap = true,
+        .Beat { at_ns, clicks } => {
+            s.beat_at = at_ns
+            if clicks > s.blocked_clicks { s.blocked_at.push(at_ns) }
+            s.blocked_clicks = clicks
+        },
+        .Held(at_ns) => if s.holds.len() < MOST_TIMES { s.holds.push(Span { from: at_ns }) },
+        .Free { at_ns, why } => {
+            let n = s.holds.len()
+            if n > 0 && s.holds[n - 1].to is .None { s.holds[n - 1] = Span { from: s.holds[n - 1].from, to: .Some(at_ns), why: .Some(bloodpad.core.Lease.Reason.at(why)) } }
+        },
+        .Fault(at_ns) => if s.fault is .None { s.fault = .Some(at_ns) },
+        .Enough => s.is_enough = true,
+        .Blocked(report) => s.blocked = .Some(report),
+    }
+}
+
+/// How long the hold that is on has lasted, going by the second process and by the key itself.
+pub fn Scene.held_ns(s: Scene, now: u64) -> u64 {
+    let n = s.holds.len()
+    if n == 0 || s.holds[n - 1].to is .Some(_) || s.key_ups.any({ t => t >= s.holds[n - 1].from }) { return 0 }
+    now.saturating_sub(s.holds[n - 1].from)
+}
+
+/// The hold that counts, and when the pointer had to come back; `None` if it hasn't come to that.
+pub fn Scene.turning_point(s: Scene, begin: Begin) -> Option<(Span, u64)> {
+    for h in s.holds {
+        let end = h.to ?? std.u64.MAX
+        match begin {
+            .Fault => if s.fault is .Some(at) && h.from <= at && end.saturating_add(100 * MS) >= at { return .Some((h, at)) },
+            .Free => if h.to is .Some(to) && to.saturating_sub(h.from) >= FAULT_AFTER_NS { return .Some((h, to)) },
+            // An earlier end was not the limit.
+            .Limit(ms) => if end.saturating_add(100 * MS) >= h.from + ms * MS { return .Some((h, h.from + ms * MS)) },
+        }
+    }
+    .None
+}
+
+/// A shorter way than this from the last counted point is the noise of a resting finger, which would add up.
+priv const STEP_MM: f64 = 0.5
+
+/// How far a lone finger has gone. Two fingers scroll, so they say nothing about the pointer.
+@derive(Copy)
+pub struct Trail {
+    /// The last counted point.
+    priv last: Option<(i32, bloodpad.core.Point)> = .None,
+    pub mm: f64 = 0.0,
+}
+
+pub fn Trail.step(mut t: Trail, contacts: Vec<bloodpad.platform.Contact>) {
+    let before = t.last
+    t.last = .None
+    if contacts.len() != 1 { return }
+    let at = bloodpad.core.Point { x: contacts[0].x, y: contacts[0].y }
+    t.last = .Some((contacts[0].id, at))
+    let .Some((id, from)) = before else { return }
+    if id != contacts[0].id { return }
+    let way = distance_mm(from, at)
+    if way >= STEP_MM { t.mm += way } else { t.last = before }
+}
+
+/// Runs one test. The second process is gone when this returns, whatever happened.
+pub fn watch(plan: Plan, now_text: str, screen: Screen) -> Scene needs {
+    Crew, User, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker,
+    bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard, bloodpad.platform.Machine,
+    bloodpad.platform.Passed, bloodpad.platform.Trackpad,
+} fails { bloodpad.platform.ControlError } {
+    let c = bloodpad.platform.Control.new(bloodpad.core.Lease.Limits.default())
+    // Switched off: this process only listens.
+    let (probe, news, lost, remote) = open_session(false, default_layout(), [])
+    defer std.sync.Channel.release(move news)
+    defer Shared.release_atomic(move lost)
+    defer remote.close()
+    let scene = Scene {}
+    let _ = c.run(move probe, bloodpad.platform.RunOptions {}) {
+        if plan.counts_clicks && !bloodpad.platform.Passed.open() {
+            scene.problem = NO_COUNTER.clone()
+        } else {
+            follow_second(plan, now_text, c, news, mut scene, screen)
+        }
+        if plan.counts_clicks { bloodpad.platform.Passed.close() }
+    }?
+    scene
+}
+
+priv fn follow_second(plan: Plan, now_text: str, c: bloodpad.platform.Control, news: std.sync.Channel<News>, mut scene: Scene, screen: Screen) needs {
+    Crew, User, std.sys.Fs, std.sys.Stdio, bloodpad.platform.Cursor, bloodpad.platform.Machine, bloodpad.platform.Passed,
+} {
+    let .Some(job) = plan.job else {
+        screen.call_out(now_text)
+        follow(plan, now_text, .None, c, news, mut scene, screen)
+        return
+    }
+    match try Crew.start(job) {
+        .Ok(second) => {
+            let some: Option<Second> = .Some(move second)
+            follow(plan, now_text, move some, c, news, mut scene, screen)
+        },
+        .Err(e) => scene.problem = "$NOT_STARTED: ${e.kind.message()}",
+    }
+}
+
+/// Counts what got to the apps since the last look.
+pub fn Scene.count(mut s: Scene, now: u64) needs { User, bloodpad.platform.Passed } {
+    let presses = User.clicks()
+    let before = s.tries_before ?? presses
+    s.tries_before = .Some(before)
+    while s.tries.len() < std.num.min(presses.saturating_sub(before), MOST_TIMES) { s.tries.push(now) }
+    while s.clicks.len() < std.num.min(bloodpad.platform.Passed.downs(), MOST_TIMES) { s.clicks.push(now) }
+    while s.scrolls.len() < std.num.min(bloodpad.platform.Passed.count(.Scrolling), MOST_TIMES) { s.scrolls.push(now) }
+    s.gestures = bloodpad.platform.Passed.count(.Gestures)
+    let events = bloodpad.platform.Passed.count(.Clicks) + bloodpad.platform.Passed.count(.Moves) + bloodpad.platform.Passed.count(.Scrolling) + s.gestures
+    let gaps = bloodpad.platform.Passed.gaps()
+    // A round takes one event, so the notice may have waited behind older ones. The counter was on for sure only when a round
+    // last found nothing waiting. It is turned on again in the round that finds the notice, so the gap ends there.
+    if gaps > s.gaps_before {
+        s.gaps.push(Span { from: s.quiet_at, to: .Some(now) })
+    } else if events == s.events_before {
+        s.quiet_at = s.counted_at
+    }
+    s.gaps_before = gaps
+    s.events_before = events
+    s.counted_at = now
+}
+
+/// The second process has ended. Says what is wrong if that came too early.
+priv fn Scene.miss(mut s: Scene, plan: Plan, last_words: str) {
+    if s.fault is .Some(_) || s.turning_point(plan.begin) is .Some(_) || s.no_tap { return }
+    if s.exit is .Some(e) && e != .Code(0) {
+        s.problem = "$ENDED_ITSELF, $e. $last_words"
+    } else if !plan.counts_clicks || plan.act != .Watch {
+        s.problem = "the keys were not held long enough in time"
+    }
+}
+
+/// Whether everything has been seen.
+pub fn Scene.is_over(s: Scene, plan: Plan, now: u64) -> bool {
+    if s.no_tap { return true }
+    // Most steps end with something that is done without the key.
+    if plan.counts_clicks && plan.act == .Watch { return s.exit_at is .Some(t) && now >= t + AFTERWARDS_NS }
+    let .Some((_, at)) = s.turning_point(plan.begin) else { return false }
+    // The first click is what it waits for, and then whether the second process was there still.
+    if plan.counts_clicks && s.clicks.any({ t => t > at }) { return s.clicks.any({ t => t > at && now > t + 500 * MS }) }
+    now >= at + plan.after_ms * MS
+}
+
+priv fn follow(plan: Plan, now_text: str, move second: Option<Second>, c: bloodpad.platform.Control, news: std.sync.Channel<News>, mut scene: Scene, screen: Screen) needs {
+    Crew, User, std.sys.Fs, std.sys.Stdio, bloodpad.platform.Cursor, bloodpad.platform.Machine, bloodpad.platform.Passed,
+} {
+    let trail = Trail {}
+    let is_held = false
+    let is_armed = false
+    let looked_at: u64 = 0
+    let last_words = ""
+    let end = bloodpad.platform.Machine.now_ns() + plan.seconds * 1000 * MS
+    while c.is_running() && scene.problem.is_empty() {
+        if plan.counts_clicks {
+            if !bloodpad.platform.Passed.wait(LOOK_NS) { scene.problem = COUNTER_GONE.clone() }
+        } else {
+            bloodpad.platform.Machine.sleep_us(LOOK_US)
+        }
+        let now = bloodpad.platform.Machine.now_ns()
+        if plan.counts_clicks { scene.count(now) }
+        for _ in 0..MOST_NEWS {
+            match news.try_recv() {
+                .Ok(.Frame { at_ns: _, contacts }) => trail.step(contacts),
+                .Ok(.Keys { held, at_ns }) => {
+                    let is_down = held.contains(HOLD)
+                    if is_held && !is_down { scene.key_ups.push(at_ns) }
+                    if is_down && !is_held { scene.key_downs.push(at_ns) }
+                    is_held = is_down
+                },
+                .Ok(_) => {},
+                .Err(_) => break,
+            }
+        }
+        if now >= looked_at + 8 * MS && bloodpad.platform.Cursor.position() is .Some(at) {
+            looked_at = now
+            scene.looks.push(Look { at_ns: now, x: at.0, y: at.1, mm: trail.mm })
+        }
+        if c.is_barred() && scene.panic_at is .None { scene.panic_at = .Some(now) }
+        if User.wants_out() { scene.is_left = true }
+        if scene.is_left || (scene.panic_at is .Some(_) && !plan.wants_panic) || now >= end { break }
+        if second is .Some(_) {
+            let taken = std.mem.replace(mut second, .None)
+            if move taken is .Some(s) {
+                let was_gone = scene.exit is .Some(_)
+                for line in Crew.lines(mut s) {
+                    if Word.parse(line) is .Some(word) {
+                        let was_ready = scene.is_ready
+                        scene.hear(word)
+                        if !(word is .Beat { .. }) { screen.note_at(now, line) }
+                        if scene.is_ready && !was_ready { screen.call_out(now_text) }
+                        if plan.counts_clicks { call_limit(word, is_held, screen) }
+                    } else {
+                        screen.note_at(now, line)
+                        last_words = line.clone()
+                    }
+                }
+                if scene.exit is .None {
+                    scene.exit = Crew.exit(mut s)
+                    if scene.exit is .Some(_) { scene.exit_at = .Some(now) }
+                }
+                // Its last lines are in by now.
+                if was_gone { scene.miss(plan, last_words) }
+                act_on(plan, mut s, mut is_armed, mut scene)
+                put_second(mut second, move s)
+            }
+        }
+        if scene.is_over(plan, now) { break }
+    }
+    if move second is .Some(s) { finish(move s, mut scene, screen) }
+    screen.call_out("STOP. Let go of everything, and come back to this window.")
+}
+
+/// Says when a limit has ended a hold: from then on clicks get through, although the key is still down.
+priv fn call_limit(word: Word, is_held: bool, screen: Screen) needs { std.sys.Fs, std.sys.Stdio } {
+    if word is .Free { at_ns: _, why } && is_held && bloodpad.core.Lease.Reason.at(why) == .MaxHold { screen.call_out("Time is up: let go of $HOLD_KEY") }
+    if word is .Enough { screen.call_out("No more holds: from now on $HOLD_KEY does nothing. Do the rest without it.") }
+}
+
+/// Ends the second process, and takes the last lines it wrote.
+priv fn finish(move s: Second, mut scene: Scene, screen: Screen) needs { Crew, std.sys.Fs, std.sys.Stdio, bloodpad.platform.Machine } {
+    let is_gone = scene.exit is .Some(_)
+    for line in Crew.lines(mut s) { if Word.parse(line) is .Some(word) { scene.hear(word) } }
+    Crew.end(move s)
+    screen.note_at(bloodpad.platform.Machine.now_ns(), if is_gone { "the second process has ended by itself" } else { "the second process was ended" })
+}
+
+priv fn put_second(mut slot: Option<Second>, move s: Second) needs { Crew } {
+    let old = std.mem.replace(mut slot, .Some(move s))
+    if move old is .Some(o) { Crew.end(move o) }
+}
+
+/// Sends the signal a second into a hold. Before a stop, the process that ends the second one in any case has to run, and
+/// the hold has to be on still: `is_armed` puts one round of reading in between.
+priv fn act_on(plan: Plan, mut s: Second, mut is_armed: bool, mut scene: Scene) needs { Crew, bloodpad.platform.Machine } {
+    if plan.act == .Watch || scene.fault is .Some(_) || scene.exit is .Some(_) { return }
+    let is_due = scene.held_ns(bloodpad.platform.Machine.now_ns()) >= FAULT_AFTER_NS
+    if plan.act is .Hang && !is_armed {
+        if !is_due { return }
+        is_armed = Crew.arm(mut s)
+        if !is_armed { scene.problem = "$NO_TIMER, so nothing was stopped" }
+        return
+    }
+    if !is_due {
+        if is_armed { scene.problem = "$HOLD_KEY was let go too early" }
+        return
+    }
+    let done = if plan.act is .Signal(number) { Crew.signal(mut s, number) } else { Crew.hang(mut s) }
+    if done { scene.fault = .Some(bloodpad.platform.Machine.now_ns()) } else { scene.problem = NOT_REACHED.clone() }
+}

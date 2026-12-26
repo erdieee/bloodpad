@@ -1,0 +1,252 @@
+/// `long`: Bloodpad's parts for many minutes, while the user works as usual.
+namespace bloodpad.check
+
+pub const PULSE_NS: u64 = 10_000_000_000
+pub const USUAL_MINUTES: u64 = 20
+pub const LEAST_MINUTES: u64 = 10
+pub const MOST_MINUTES: u64 = 120
+pub const ENOUGH_FREEZES: u64 = 20
+/// Releases after which the pointer was seen moving.
+pub const ENOUGH_SEEN: u64 = 10
+/// How long to watch after a release.
+priv const WATCH_NS: u64 = 3_000_000_000
+
+/// Memory may grow in the first 10 minutes, or in the first half of a shorter run.
+priv const WARM_UP_PULSES: u64 = 60
+/// Growth up to this, from the lowest fifth to the last, is noise: 16 pages of 16 KB.
+priv const NOISE_BYTES: u64 = 262_144
+priv const FIFTHS: u64 = 5
+priv const PULSES_PER_MINUTE: u64 = 6
+
+/// rusage_info_v4 in sys/resource.h: the uuid, then 35 numbers.
+@repr(C)
+pub struct RusageInfo { pub words: [u64; 37] }
+
+priv const FOOTPRINT_AT: u64 = 9
+priv const RUSAGE_INFO_V4: i32 = 4
+
+/// libproc.h: what the kernel says about a process.
+pub shareable extern service ProcessInfo {
+    fn rusage(pid: i32, flavor: i32, mut out: RusageInfo) -> i32 = "proc_pid_rusage"
+}
+
+pub shareable service Memory {
+    /// What Activity Monitor shows for this process, in bytes, or 0 if macOS doesn't say.
+    fn footprint() -> u64
+}
+
+pub layer Memory.Live: Memory needs { ProcessInfo, std.sys.Process } {
+    fn footprint() -> u64 {
+        let info = RusageInfo { words: [0; 37] }
+        if ProcessInfo.rusage(std.sys.Process.pid().to_i32(), RUSAGE_INFO_V4, mut info) == 0 { info.words[FOOTPRINT_AT] } else { 0 }
+    }
+}
+
+/// CGDirectDisplay.h. `none` is NULL: only the count is wanted.
+pub shareable extern service DisplayList {
+    fn at(move point: bloodpad.platform.ScreenPoint, most: u32, none: u64, mut count: u32) -> i32 = "CGGetDisplaysWithPoint"
+}
+
+/// Nearer to an edge than this, the pointer may stand still although it is free.
+priv const EDGE_PT: f64 = 2.0
+
+pub shareable service Screens {
+    /// Whether some place within EDGE_PT, straight to one side, is on no screen. False if macOS doesn't say.
+    fn is_edge(x: f64, y: f64) -> bool
+}
+
+pub layer Screens.Live: Screens needs { DisplayList } {
+    fn is_edge(x: f64, y: f64) -> bool {
+        for (dx, dy) in [(EDGE_PT, 0.0f64), (0.0 - EDGE_PT, 0.0), (0.0, EDGE_PT), (0.0, 0.0 - EDGE_PT)] {
+            let count: u32 = 0
+            if DisplayList.at(bloodpad.platform.ScreenPoint { x: x + dx, y: y + dy }, 0, 0, mut count) == 0 && count == 0 { return true }
+        }
+        false
+    }
+}
+
+/// How the run is doing, every PULSE_NS.
+@derive(Copy)
+pub struct Pulse { pub footprint: u64, pub gap_ns: u64, pub freezes: u64, pub releases: u64, pub dropped: u64 }
+
+/// What the memory did after the warm-up.
+@derive(Copy, Eq, std.Show)
+pub enum Growth { Flat, Stepped, Steady, Unclear }
+
+pub fn Growth.text(g: Growth) -> str {
+    match g {
+        .Flat => "stayed flat",
+        .Stepped => "rose in one step and then stayed flat",
+        .Steady => "kept growing",
+        .Unclear => "grew, but neither steadily nor in one lasting step",
+    }
+}
+
+/// The median of each fifth, so single peaks don't matter.
+priv fn fifths(sizes: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..FIFTHS {
+        let part: Vec<u64> = [sizes[k] for k in sizes.len() * i / FIFTHS..sizes.len() * (i + 1) / FIFTHS]
+        part.sort_u64()
+        out.push(part[part.len() / 2])
+    }
+    out
+}
+
+/// - Up to NOISE_BYTES more in the last fifth than in the lowest one before it is flat. But if any fifth is higher than an
+///   earlier one by more than that, it is unclear: memory that was freed can hide a leak.
+/// - Otherwise a fifth rose if it is higher than the one before it by more than a tenth of the whole growth.
+/// - It is steady growth, a leak, if at least three of the four later fifths rose, the last one included.
+/// - It was one step if the last fifth did not rise, and at most two neighbouring ones did.
+pub fn judge_growth(sizes: Vec<u64>) -> Growth {
+    if sizes.len() < FIFTHS || sizes.contains(0) { return .Unclear }
+    let middles = fifths(sizes)
+    let lowest = middles[0]
+    for i in 1..FIFTHS - 1 { lowest = std.num.min(lowest, middles[i]) }
+    let whole = middles[FIFTHS - 1].saturating_sub(lowest)
+    if whole <= NOISE_BYTES {
+        let least = middles[0]
+        for v in middles {
+            if v.saturating_sub(least) > NOISE_BYTES { return .Unclear }
+            least = std.num.min(least, v)
+        }
+        return .Flat
+    }
+    let rises: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 1..FIFTHS {
+        if middles[i].saturating_sub(middles[i - 1]) * 10 <= whole { continue }
+        if rises == 0 { first = i }
+        last = i
+        rises += 1
+    }
+    if last == FIFTHS - 1 { return if rises >= 3 { .Steady } else { .Unclear } }
+    if last - first <= 1 { .Stepped } else { .Unclear }
+}
+
+/// What the looks after a release show.
+@derive(Copy, Eq, std.Show)
+pub enum Regain { Moved, Stuck, NotSeen }
+
+/// Stuck is a pointer that stood still under a moving finger before it moved for the first time. Later it may just have
+/// reached the edge of the screen. Without a moving finger nobody can tell.
+pub fn regain_of(looks: Vec<Look>) -> Regain {
+    if looks.is_empty() { return .NotSeen }
+    let from = looks[0].at_ns
+    let moved = moved_at(looks, from)
+    let until = moved ?? std.u64.MAX
+    if got_stuck([l for l in looks if l.at_ns < until], from) { return .Stuck }
+    if moved is .Some(_) && travel(looks, from, std.u64.MAX) >= HOLD_MM { .Moved } else { .NotSeen }
+}
+
+pub struct LongExam {
+    priv minutes: u64
+    priv frames: u64 = 0
+    /// The footprint at each pulse.
+    priv sizes: Vec<u64> = []
+    priv trail: Trail = Trail {}
+    /// A hold has ended, and nobody has looked yet.
+    priv is_let_go: bool = false
+    /// Since that release, if it is being watched.
+    priv looks: Vec<Look> = []
+    /// The pointer was at an edge of the screen then.
+    priv at_edge: bool = false
+    priv moved: u64 = 0
+    priv stuck: u64 = 0
+    priv not_seen: u64 = 0
+}
+
+pub fn LongExam.new(minutes: u64) -> LongExam { LongExam { minutes } }
+
+/// The memory after the warm-up.
+priv fn LongExam.settled(e: LongExam) -> Vec<u64> {
+    let from = std.num.min(WARM_UP_PULSES, e.sizes.len() / 2)
+    [e.sizes[i] for i in from..e.sizes.len()]
+}
+
+/// Counts the release that was watched last.
+priv fn LongExam.settle_release(mut e: LongExam, mut say: Vec<str>) {
+    if e.looks.is_empty() { return }
+    let regain = regain_of(e.looks)
+    if regain == .Moved {
+        e.moved += 1
+    } else if regain == .NotSeen || e.at_edge {
+        e.not_seen += 1
+    } else {
+        e.stuck += 1
+        say.push("STUCK: the pointer didn't move after this release, although a finger did. If it was in a corner of the screen, that is normal: then repeat the test")
+    }
+    e.looks.clear()
+}
+
+impl Exam for LongExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        say.push("Work as you always do for ${e.minutes} minutes. Hold $HOLD_LOUD now and then and slide a finger, at least $ENOUGH_FREEZES times in all, up to the end.")
+        say.push("While you hold it the pointer stands still. Nothing else happens: no action runs, and clicks are not blocked.")
+        say.push("Each time you let go, keep sliding for a moment, so that this can see the pointer move again: at least $ENOUGH_SEEN times. A line comes every minute. Ctrl-C ends it, without a result.")
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        match news {
+            .Frame { at_ns: _, contacts } => {
+                e.frames += 1
+                e.trail.step(contacts)
+            },
+            .Said(.Opened(_)) => {
+                e.settle_release(mut say)
+                e.is_let_go = false
+            },
+            .Said(.Closed { .. }) => e.is_let_go = true,
+            _ => {},
+        }
+    }
+    fn wants_pointer(e: Self) -> bool { e.is_let_go || !e.looks.is_empty() }
+    fn look(mut e: Self, now: u64, x: f64, y: f64, at_edge: bool, mut say: Vec<str>) {
+        e.is_let_go = false
+        if e.looks.is_empty() { e.at_edge = at_edge }
+        e.looks.push(Look { at_ns: now, x, y, mm: e.trail.mm })
+        if now >= e.looks[0].at_ns + WATCH_NS { e.settle_release(mut say) }
+    }
+    fn pulse(mut e: Self, p: Pulse, mut say: Vec<str>) {
+        e.sizes.push(p.footprint)
+        if e.sizes.len() % PULSES_PER_MINUTE != 0 { return }
+        say.push("memory ${p.footprint / 1024} KB, frames ${e.frames} (${p.dropped} dropped), freezes ${p.freezes}, releases ${p.releases}, longest watchdog gap ${number(p.gap_ns.to_f64() / 1e6, 1)} ms")
+    }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let growth = judge_growth(e.settled())
+        say.push("Freezes: ${facts.freezes} ($ENOUGH_FREEZES needed). Trackpad frames: ${e.frames}, dropped: ${facts.dropped}")
+        let ends: Vec<str> = ["${why.text()} $n" for (why, n) in facts.releases]
+        say.push("The pointer was let go: ${if ends.is_empty() { "never" } else { std.text.join(ends, ", ") }}")
+        say.push("After a release the pointer was seen moving ${e.moved} times ($ENOUGH_SEEN needed), stuck ${e.stuck} times. Not seen, because no finger moved or the pointer was at the edge of the screen: ${e.not_seen}")
+        say.push("Longest gap between two looks of the watchdog: ${number(facts.gap_ns.to_f64() / 1e6, 1)} ms")
+        let verdict: Verdict = .Pass
+        if e.sizes.len() >= 2 * FIFTHS {
+            let kb = std.text.join(["${v / 1024}" for v in fifths(e.settled())], " ")
+            say.push("Memory after the warm-up, the median of each fifth: $kb KB. It ${growth.text()}.")
+        }
+        if growth == .Unclear { verdict = .Inconclusive }
+        if facts.freezes < ENOUGH_FREEZES {
+            say.push("Too few freezes.")
+            verdict = .Inconclusive
+        }
+        if e.moved < ENOUGH_SEEN {
+            say.push("Too few releases with a finger that goes on sliding.")
+            verdict = .Inconclusive
+        }
+        if facts.ran_ns + PULSE_NS < e.minutes * 60_000 * MS {
+            say.push("It ended before its time.")
+            verdict = .Inconclusive
+        }
+        if growth == .Steady { verdict = .Fail }
+        if e.stuck > 0 {
+            say.push("The pointer stayed stuck after a release, or was in a corner of the screen.")
+            verdict = .Fail
+        }
+        if facts.dropped > 0 {
+            say.push("Trackpad frames were lost.")
+            verdict = .Fail
+        }
+        say.push("Did you see the pointer stay stuck after you let go of $HOLD_KEY? Then this is a FAIL, whatever stands here.")
+        settle(facts, verdict, mut say)
+    }
+}

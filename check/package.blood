@@ -1,0 +1,13 @@
+/// A command line tool for the hardware tests: runs `bloodpad.session` on the real keys and trackpad, and says what it saw.
+Package {
+    name: "bloodpad.check"
+    entry: "bloodpad.check.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodpad.core" }
+        Dep { name: "bloodpad.platform", caps: [.Env, .Scheduler], allow_ffi: true }
+        Dep { name: "bloodpad.session", caps: [.Env, .Scheduler], allow_ffi: true }
+    ]
+    // The haptic calls of `bloodpad.platform` need `std.Unsafe`, which only a package with this may provide.
+    ffi: Ffi { symbols: ["CGGetDisplaysWithPoint", "proc_pid_rusage"] }
+}

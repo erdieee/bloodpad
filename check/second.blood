@@ -1,0 +1,241 @@
+/// The second process of `clicks` and `faults`: the real session and platform code, which really holds the pointer, and one
+/// thing that goes wrong on purpose. The first process starts it, watches from outside and ends it (`stage.blood`).
+///
+/// It dies with the first one: it writes a line ten times a second, and nobody reading them ends it. Everything it does has a
+/// time limit of its own as well, so nothing here depends on the first process.
+namespace bloodpad.check
+
+/// What goes wrong inside the second process. The first one sends signals itself.
+@derive(Copy, Eq, std.Show)
+pub enum Break { Nothing, Exit, Trap, TouchStall, PumpStall, TapOff }
+
+priv const BREAKS: [(str, Break); 6] = [
+    ("nothing", .Nothing), ("exit", .Exit), ("trap", .Trap), ("touch-stall", .TouchStall), ("pump-stall", .PumpStall), ("tap-off", .TapOff),
+]
+
+@derive(Copy, Eq, std.Show)
+pub struct Job {
+    /// Also block clicks and scrolling.
+    pub blocks: bool = false,
+    /// Ctrl+Option+Cmd hold the pointer, instead of the usual key.
+    pub chord: bool = false,
+    pub break_it: Break = .Nothing,
+    /// The longest hold, and how long it runs.
+    pub hold_ms: u64 = 3000,
+    pub seconds: u64 = 20,
+}
+
+pub const SECOND: str = "--second"
+
+/// With blocking on, a hold is as long as this unless a step needs more, never longer than `MOST_BLOCK_HOLD_MS`, and all of them
+/// together never longer than `MOST_BLOCK_NS`.
+pub const BLOCK_HOLD_MS: u64 = 3000
+pub const MOST_BLOCK_HOLD_MS: u64 = 6000
+pub const MOST_BLOCK_NS: u64 = 10_000_000_000
+pub const MOST_JOB_SECONDS: u64 = 60
+/// The fault comes this long into a hold.
+pub const FAULT_AFTER_NS: u64 = 1_000_000_000
+/// Longer than the 500 ms after which the watchdog acts.
+priv const STALL_US: u32 = 2_000_000
+priv const BEAT_NS: u64 = 100_000_000
+/// How long it goes on when no hold fits in any more: longer than the second tap waits for a button that is still down.
+priv const LINGER_NS: u64 = 5_500_000_000
+
+pub fn Job.args(j: Job) -> Vec<str> {
+    let name = ""
+    for (word, b) in BREAKS { if b == j.break_it { name = word.clone() } }
+    [SECOND, if j.blocks { "block" } else if j.chord { "chord" } else { "hold" }, name, "${j.hold_ms}", "${j.seconds}"]
+}
+
+/// Only what `Job.args` makes, with the limits kept.
+pub fn Job.parse(words: Vec<str>) -> Option<Job> {
+    if words.len() != 5 || words[0] != SECOND || (words[1] != "block" && words[1] != "chord" && words[1] != "hold") { return .None }
+    let found: Option<Break> = .None
+    for (word, b) in BREAKS { if word == words[2] { found = .Some(b) } }
+    let .Some(break_it) = found else { return .None }
+    let blocks = words[1] == "block"
+    let hold_ms = std.num.parse_u64(words[3]) ?? 0
+    let seconds = std.num.parse_u64(words[4]) ?? 0
+    if hold_ms < 1000 || hold_ms > (if blocks { MOST_BLOCK_HOLD_MS } else { 10_000 }) || seconds < 1 || seconds > MOST_JOB_SECONDS { return .None }
+    .Some(Job { blocks, chord: words[1] == "chord", break_it, hold_ms, seconds })
+}
+
+/// Whether one more hold still fits into `MOST_BLOCK_NS`.
+priv fn may_hold(used_ns: u64, hold_ms: u64) -> bool { used_ns + hold_ms * MS <= MOST_BLOCK_NS }
+
+/// A line from the second process. All times are uptime, the same clock in both.
+@derive(Eq, std.Json, std.Show)
+pub enum Word {
+    /// The keys work, and with `Job.blocks` the taps do too.
+    Ready,
+    /// macOS refused the taps. Nothing is held or blocked.
+    NoTap,
+    /// Ten times a second while it runs, with how many button events it has swallowed.
+    Beat { at_ns: u64, clicks: u64 },
+    Held { at_ns: u64 },
+    Free { at_ns: u64, why: u64 },
+    Fault { at_ns: u64 },
+    /// Blocking had its time. From now on nothing is held.
+    Enough,
+    Blocked { report: bloodpad.platform.BlockReport },
+}
+
+pub fn Word.parse(line: str) -> Option<Word> { (try std.json.decode<Word>(line)).ok() }
+
+priv fn tell(word: Word) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out("${std.json.encode(word)}\n")).is_ok() }
+
+/// Takes no orders.
+@derive(Copy)
+priv struct Deaf {}
+
+impl bloodpad.session.OrderSink for Deaf {
+    fn offer(mut s: Self, move order: bloodpad.session.Order) -> bool { true }
+    fn close(move s: Self) {}
+}
+
+/// 0 while all is well; then the index in `BREAKS`.
+priv fn is_broken(fault: Shared<Atomic<u64>>, want: Break) -> bool {
+    let i = fault.with { f => f.load(.SeqCst) }
+    i > 0 && i < BREAKS.len() && BREAKS[i].1 == want
+}
+
+/// The real trackpad, until the touch task hangs or traps in it.
+priv layer bloodpad.platform.Trackpad.Broken(move fault: Shared<Atomic<u64>>): bloodpad.platform.Trackpad needs { bloodpad.platform.Machine, bloodpad.platform.Trackpad } {
+    fn wait(seen: u64, timeout_ns: u64) {
+        if is_broken(fault, .Trap) {
+            let none: Vec<u64> = []
+            bloodpad.platform.Machine.sleep_us(none[seen].to_u32())
+        }
+        if is_broken(fault, .TouchStall) {
+            fault.with { f => f.store(0, .SeqCst) }
+            bloodpad.platform.Machine.sleep_us(STALL_US)
+        }
+        bloodpad.platform.Trackpad.wait(seen, timeout_ns)
+    }
+    ..
+}
+
+/// The real event tap, until the pump hangs in it, or it is closed for good.
+priv layer bloodpad.platform.Keyboard.Broken(move fault: Shared<Atomic<u64>>, move closed: Shared<Atomic<bool>>): bloodpad.platform.Keyboard needs { bloodpad.platform.Keyboard, bloodpad.platform.Machine } {
+    fn wait(timeout_ns: u64) -> bool {
+        if is_broken(fault, .PumpStall) {
+            fault.with { f => f.store(0, .SeqCst) }
+            bloodpad.platform.Machine.sleep_us(STALL_US)
+        }
+        if closed.with({ c => c.load(.SeqCst) }) {
+            bloodpad.platform.Machine.sleep_us(LOOK_US)
+            return true
+        }
+        bloodpad.platform.Keyboard.wait(timeout_ns)
+    }
+    fn is_on(tap: u64) -> bool {
+        if !is_broken(fault, .TapOff) { return bloodpad.platform.Keyboard.is_on(tap) }
+        // A closed tap must not be touched again.
+        if !closed.with({ c => c.swap(true, .SeqCst) }) { bloodpad.platform.Keyboard.close(tap) }
+        false
+    }
+    fn turn_on(tap: u64) -> bool { !closed.with({ c => c.load(.SeqCst) }) && bloodpad.platform.Keyboard.turn_on(tap) }
+    fn close(tap: u64) { if !closed.with({ c => c.swap(true, .SeqCst) }) { bloodpad.platform.Keyboard.close(tap) } }
+    ..
+}
+
+/// What the main thread has told so far.
+@derive(Copy)
+priv struct Teller { notes: u64 = 0, beat_at: u64 = 0, used_ns: u64 = 0, held_at: Option<u64> = .None }
+
+/// Tells what is new. False when nobody listens any more.
+priv fn Teller.turn(mut t: Teller, c: bloodpad.platform.Control, now: u64) -> bool needs { std.sys.Stdio, bloodpad.platform.Blocker } {
+    while c.lease.note_at(t.notes) is .Some(entry) {
+        let (note, us) = entry
+        let at_ns = us * 1000
+        t.notes += 1
+        if note is .Frozen {
+            t.held_at = .Some(at_ns)
+            if !tell(.Held(at_ns)) { return false }
+        }
+        if note is .Released(why) {
+            t.used_ns += at_ns.saturating_sub(t.held_at ?? at_ns)
+            t.held_at = .None
+            if !tell(.Free { at_ns, why: why.code() }) { return false }
+        }
+    }
+    if now < t.beat_at { return true }
+    t.beat_at = now + BEAT_NS
+    tell(.Beat { at_ns: now, clicks: bloodpad.platform.Blocker.report().clicks })
+}
+
+/// Holds the pointer while Ctrl, Option and Cmd are down: the panic shortcut without Esc. In the usual layout the Ctrl key
+/// would end the hold before Esc comes, so nobody could see what the shortcut does.
+priv fn chord_layout() -> bloodpad.core.Layout {
+    let l = default_layout()
+    let layer = l.layers[0].clone()
+    l.layers = [
+        bloodpad.core.Layer { name: "left", hold: [.LeftCtrl, .LeftOption, .LeftCmd], ..layer.clone() },
+        bloodpad.core.Layer { name: "right", hold: [.LeftCtrl, .LeftOption, .RightCmd], ..layer.clone() },
+    ]
+    l
+}
+
+/// Holds the pointer while the hold key is down, until the time is over or something breaks. Nothing is held before the taps
+/// for blocking work.
+pub fn run_second(job: Job) needs {
+    std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Cursor,
+    bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad,
+} fails { bloodpad.platform.ControlError } {
+    let limit = job.hold_ms * MS
+    let c = bloodpad.platform.Control.new(bloodpad.core.Lease.Limits.new(limit, limit))
+    let (session, remote) = bloodpad.session.connect(bloodpad.session.Setup { layout: if job.chord { chord_layout() } else { default_layout() }, haptics: .Off }, Deaf {})
+    defer remote.close()
+    remote.set_on(false)
+    let fault = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move fault)
+    let closed = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move closed)
+    let t = Teller {}
+    let report = provide { bloodpad.platform.Keyboard.Broken(fault.share(), closed.share()), bloodpad.platform.Trackpad.Broken(fault.share()) } {
+        c.run(move session, bloodpad.platform.RunOptions { blocks_input: job.blocks }) { hold_and_break(job, c, remote, fault, mut t) }?
+    }
+    // How the last hold ended.
+    let _ = t.turn(c, bloodpad.platform.Machine.now_ns())
+    if job.blocks { let _ = tell(.Blocked(report.block)) }
+}
+
+priv fn hold_and_break(job: Job, c: bloodpad.platform.Control, remote: bloodpad.session.Remote, fault: Shared<Atomic<u64>>, mut t: Teller) needs { std.sys.Stdio, bloodpad.platform.Blocker, bloodpad.platform.Machine } {
+    let start = bloodpad.platform.Machine.now_ns()
+    let is_ready = false
+    let has_broken = false
+    let enough_at: Option<u64> = .None
+    while c.is_running() && !c.is_barred() {
+        let now = bloodpad.platform.Machine.now_ns()
+        if now.saturating_sub(start) >= job.seconds * 1000 * MS || !t.turn(c, now) { return }
+        if !is_ready {
+            let taps = c.blocking()
+            if !job.blocks || taps == .On {
+                is_ready = true
+                remote.set_on(true)
+                if !tell(.Ready) { return }
+            } else if taps != .Off || now.saturating_sub(start) >= 1000 * MS {
+                let _ = tell(.NoTap)
+                return
+            }
+        }
+        if job.blocks {
+            // They stopped working, so there is nothing left to test.
+            if is_ready && c.blocking() != .On { return }
+            if enough_at is .Some(at) {
+                // A hold that slipped in while the session was turned off.
+                if t.held_at is .Some(_) || now.saturating_sub(at) >= LINGER_NS { return }
+            } else if t.held_at is .None && !may_hold(t.used_ns, job.hold_ms) {
+                remote.set_on(false)
+                enough_at = .Some(now)
+                if !tell(.Enough) { return }
+            }
+        }
+        if !has_broken && job.break_it != .Nothing && c.lease.frozen_ns(now) >= FAULT_AFTER_NS {
+            has_broken = true
+            if !tell(.Fault(bloodpad.platform.Machine.now_ns())) || job.break_it == .Exit { return }
+            for i in 0..BREAKS.len() { if BREAKS[i].1 == job.break_it { fault.with { f => f.store(i, .SeqCst) } } }
+        }
+        bloodpad.platform.Machine.sleep_us(LOOK_US)
+    }
+}

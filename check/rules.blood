@@ -1,0 +1,367 @@
+/// What `clicks` and `faults` make of a run. Nothing here touches the Mac.
+namespace bloodpad.check
+
+/// One step of a guided test.
+pub struct Item {
+    pub name: str,
+    pub title: str,
+    pub todo: Vec<str>,
+    /// Said at the moment it starts.
+    pub now: str,
+    pub plan: Plan,
+    pub rule: Rule,
+    pub asks: Vec<Ask> = [],
+}
+
+/// Something that only the user can see.
+@derive(Eq, std.Show)
+pub struct Ask {
+    pub text: str,
+    /// The answer when all is well, and what is wrong with the other one.
+    pub good: bool,
+    pub trouble: str,
+    /// Not promised, so it is only mentioned.
+    pub is_soft: bool = false,
+    /// Without the good answer the step proves nothing.
+    pub is_needed: bool = false,
+}
+
+pub enum Rule {
+    /// The pointer moves again in time. `why` are the reasons that the lease may give, `exit` is how the second process ends.
+    Back { limit_ms: u64, why: Vec<bloodpad.core.Lease.Reason>, exit: Option<std.sys.Exit> },
+    /// Nothing is blocked, and the counter sees what the user does.
+    Usual,
+    /// Nothing gets past the taps during a hold.
+    Blocks { need: Need },
+    /// Clicks come back although the second process can't do anything about it.
+    Ends,
+}
+
+/// What has to have happened, or a run proves nothing.
+@derive(Copy, Eq, std.Show)
+pub enum Need { Clicks, Scrolling, Gestures, AfterHold, DownBefore, DownInside, ScrollBefore }
+
+/// Smaller steps than this are not movement.
+priv const SAME_PT: f64 = 1.5
+/// The first warp may come this late.
+priv const SETTLE_NS: u64 = 100_000_000
+/// Finger travel that would have moved the pointer: during the hold, and in the last half second before the limit.
+priv const HOLD_MM: f64 = 2.0
+priv const LATE_MM: f64 = 5.0
+priv const LATE_NS: u64 = 500_000_000
+/// Standing still this long under a moving finger is stuck.
+priv const STUCK_NS: u64 = 1_000_000_000
+/// The tap may turn on this late, and a click be counted this late.
+priv const EDGE_NS: u64 = 200_000_000
+/// After a kill the first click has to work within this time.
+priv const AT_ONCE_MS: u64 = 2000
+/// Two processes see the panic shortcut, each for itself.
+priv const TOGETHER_NS: u64 = 500_000_000
+
+priv fn is_same(a: Look, b: Look) -> bool { std.f64.hypot(a.x - b.x, a.y - b.y) <= SAME_PT }
+
+/// Whether the pointer stood still from `from` to `to` while a finger moved, going by the looks in between.
+priv fn stood_still(looks: Vec<Look>, from: u64, to: u64) -> bool {
+    let first: Option<Look> = .None
+    let mm = 0.0
+    for l in looks {
+        if l.at_ns < from + SETTLE_NS || l.at_ns > to { continue }
+        let f = first ?? l
+        first = .Some(f)
+        if !is_same(f, l) { return false }
+        mm = l.mm - f.mm
+    }
+    mm >= HOLD_MM
+}
+
+/// When the pointer first moved after `from`.
+priv fn moved_at(looks: Vec<Look>, from: u64) -> Option<u64> {
+    let last: Option<Look> = .None
+    for l in looks {
+        if l.at_ns <= from {
+            last = .Some(l)
+            continue
+        }
+        if last is .Some(b) && !is_same(b, l) { return .Some(l.at_ns) }
+        if last is .None { last = .Some(l) }
+    }
+    .None
+}
+
+/// How far a finger went from `from` to `to`.
+priv fn travel(looks: Vec<Look>, from: u64, to: u64) -> f64 {
+    let first: Option<f64> = .None
+    let mm = 0.0
+    for l in looks {
+        if l.at_ns < from || l.at_ns > to { continue }
+        if first is .None { first = .Some(l.mm) }
+        mm = l.mm - (first ?? l.mm)
+    }
+    mm
+}
+
+/// Whether the pointer stood still under a moving finger for STUCK_NS, some time after `from`.
+priv fn got_stuck(looks: Vec<Look>, from: u64) -> bool {
+    let start: Option<Look> = .None
+    for l in looks {
+        if l.at_ns < from { continue }
+        let s = start ?? l
+        if !is_same(s, l) { s = l }
+        start = .Some(s)
+        if l.at_ns - s.at_ns >= STUCK_NS && l.mm - s.mm >= LATE_MM { return true }
+    }
+    false
+}
+
+/// Whether the key may have ended this hold, so that nobody knows what the fault did.
+priv fn was_let_go(s: Scene, hold: Span, at: u64) -> bool { hold.to is .Some(_) || s.key_ups.any({ t => t >= hold.from && t <= at + EDGE_NS }) }
+
+priv const LET_GO: str = "$HOLD_KEY was let go at about the same time: hold it until you read STOP"
+
+priv fn judge_back(item: Item, s: Scene, limit_ms: u64, why: Vec<bloodpad.core.Lease.Reason>, exit: Option<std.sys.Exit>) -> (Verdict, str) {
+    let .Some((hold, at)) = s.turning_point(item.plan.begin) else { return (.Inconclusive, "the keys were not held long enough, or let go too early") }
+    if exit is .Some(want) && s.exit != exit {
+        return (.Inconclusive, "$WRONG_END $want, but ${if s.exit is .Some(e) { "ended with $e" } else { "went on" }}")
+    }
+    if item.plan.act is .Hang && s.beat_at > at + EDGE_NS { return (.Inconclusive, NOT_STOPPED.clone()) }
+    // The second process gave no reason, because it was gone.
+    if why.is_empty() && was_let_go(s, hold, at) { return (.Inconclusive, LET_GO) }
+    if !stood_still(s.looks, hold.from, at) { return (.Inconclusive, "the pointer was not seen standing still under a moving finger before that: slide one finger the whole time") }
+    let limit = at + limit_ms * MS
+    let back = moved_at(s.looks, at) ?? std.u64.MAX
+    if back > limit {
+        if travel(s.looks, limit - LATE_NS, limit) >= LATE_MM { return (.Fail, "the pointer was still stuck after $limit_ms ms, while a finger moved") }
+        return (.Inconclusive, "the finger did not move enough afterwards: keep sliding the whole time")
+    }
+    let ms = (back - at) / MS
+    if got_stuck(s.looks, back) { return (.Fail, "the pointer moved again after $ms ms, but then got stuck once more, or was at the edge of the screen") }
+    if !why.is_empty() && !(hold.why is .Some(w) && why.contains(w)) {
+        return (.Inconclusive, "the pointer was let go for another reason: ${if hold.why is .Some(w) { w.text() } else { "none was given" }}")
+    }
+    if item.plan.act is .Hang && s.exit_at is .Some(t) && t <= back { return (.Inconclusive, "the hanging program ended before the pointer moved") }
+    if travel(s.looks, back, std.u64.MAX) < LATE_MM { return (.Inconclusive, "the pointer moved again after $ms ms, but the finger stopped soon after: keep sliding until you read STOP") }
+    if item.plan.wants_panic {
+        let .Some(seen) = s.panic_at else { return (.Inconclusive, "this process did not see the shortcut") }
+        let apart = std.num.max(seen, at) - std.num.min(seen, at)
+        if apart > TOGETHER_NS { return (.Inconclusive, "the two processes saw the shortcut ${apart / MS} ms apart") }
+        return (.Pass, "Ctrl+Option+Cmd held the pointer, and Esc on top of them let it go, with the reason panic: it moved again after $ms ms (limit $limit_ms ms)")
+    }
+    (.Pass, "the pointer moved again after $ms ms (limit $limit_ms ms)")
+}
+
+/// How many of these came during a hold, before `until`.
+priv fn inside(times: Vec<u64>, holds: Vec<Span>, until: u64) -> u64 {
+    let n: u64 = 0
+    for t in times {
+        if t < until && holds.any({ h => t >= h.from + EDGE_NS && t <= (h.to ?? std.u64.MAX) }) { n += 1 }
+    }
+    n
+}
+
+/// The last of these times from `from` to `to`.
+priv fn latest(times: Vec<u64>, from: u64, to: u64) -> Option<u64> {
+    let last: Option<u64> = .None
+    for t in times { if t >= from && t <= to { last = .Some(std.num.max(t, last ?? 0)) } }
+    last
+}
+
+/// Whether the hold key was down at `t` although a limit had ended the hold: the time for one hold, or for all of them together.
+priv fn is_after_limit(s: Scene, t: u64) -> bool {
+    let n: u64 = 0
+    while n < s.holds.len() && s.holds[n].from <= t { n += 1 }
+    if n == 0 { return false }
+    let hold = s.holds[n - 1]
+    if !(hold.to is .Some(to) && to < t) { return false }
+    let let_go = latest(s.key_ups, hold.from, t)
+    let .Some(up) = let_go else { return hold.why == .Some(.MaxHold) }
+    // Pressed again, when there were no holds left.
+    s.is_enough && n == s.holds.len() && latest(s.key_downs, up, t) is .Some(_)
+}
+
+/// How many of these came during a hold from its first moment on, after a limit with the key still down, and at any other time.
+priv fn sort_times(s: Scene, times: Vec<u64>) -> (u64, u64, u64) {
+    let (blocked, late, other) = (0u64, 0u64, 0u64)
+    for t in times {
+        // A killed process can't tell that its hold is over.
+        if s.holds.any({ h => t >= h.from && t <= (h.to ?? s.fault ?? std.u64.MAX) }) {
+            blocked += 1
+        } else if is_after_limit(s, t) {
+            late += 1
+        } else {
+            other += 1
+        }
+    }
+    (blocked, late, other)
+}
+
+/// What got to the apps and when, whatever the verdict goes by.
+pub fn counter_line(s: Scene) -> str {
+    let (clicks, late_clicks, other_clicks) = sort_times(s, s.clicks)
+    let (scrolls, late_scrolls, other_scrolls) = sort_times(s, s.scrolls)
+    let gaps = if s.gaps.is_empty() { "" } else { ". $COUNT_OFF ${s.gaps.len()} times" }
+    "The counter saw $clicks clicks and $scrolls scroll events during holds, $late_clicks and $late_scrolls after a time limit with $HOLD_KEY still down, $other_clicks and $other_scrolls without a hold$gaps"
+}
+
+/// Whether the counter was off at some time in between, so that something may be missing.
+priv fn is_blind(s: Scene, from: u64, to: u64) -> bool { s.gaps.any({ g => g.from <= to && (g.to ?? std.u64.MAX) >= from }) }
+
+priv fn gap_text(s: Scene, when: str) -> str { "$COUNT_OFF ${s.gaps.len()} times, also $when, so clicks or scrolling may be missing" }
+
+/// Why the counter saw nothing after the last hold.
+priv fn unseen(s: Scene, last: u64, text: str) -> str { if is_blind(s, last, std.u64.MAX) { gap_text(s, "after the last hold") } else { text.clone() } }
+
+/// What the user has to have done for `need`, or "". Counters and the pointer show it; the rest is asked (`Ask.is_needed`).
+priv fn missing(need: Need, s: Scene, r: bloodpad.platform.BlockReport) -> str {
+    let last = if s.holds.is_empty() { 0 } else { s.holds[s.holds.len() - 1].to ?? std.u64.MAX }
+    let clicked = s.clicks.any({ t => t > last })
+    let scrolled = s.scrolls.any({ t => t > last })
+    let moved = moved_at(s.looks, last) is .Some(_)
+    match need {
+        .Clicks => {
+            if r.clicks == 0 { return "no click was tried while $HOLD_KEY was held" }
+            // Or a counter that sees nothing would look like a perfect block.
+            if clicked { "" } else { unseen(s, last, "no click without the key was counted afterwards, so the counter may be blind: click once more at the end") }
+        },
+        .Scrolling => {
+            if r.scrolling == 0 { return "no scrolling was tried while $HOLD_KEY was held" }
+            if scrolled { "" } else { unseen(s, last, "no scrolling without the key was counted afterwards, so the counter may be blind: scroll once more at the end") }
+        },
+        .Gestures => if r.gestures == 0 { "no gesture reached the event tap. If you made some, a tap can't block them" } else { "" },
+        .AfterHold => {
+            if r.scrolling == 0 { return "no scrolling was tried while $HOLD_KEY was held" }
+            // A page may glide on after the hold. A click stops that, so only scrolling after a click is the user's.
+            let first = std.u64.MAX
+            for t in s.clicks { if t > last { first = std.num.min(first, t) } }
+            if s.scrolls.any({ t => t > first.saturating_add(EDGE_NS) }) { "" } else { unseen(s, last, "no click with scrolling after it was seen after $HOLD_KEY was let go") }
+        },
+        .DownBefore => {
+            if r.free_ups == 0 { return "the trackpad was not let go during the hold after being pressed before it" }
+            if moved { "" } else { "the pointer was not moved after $HOLD_KEY was let go" }
+        },
+        .DownInside => {
+            if r.late_ups == 0 { return "the trackpad was not let go after the hold after being pressed during it" }
+            if !moved { return "the pointer was not moved after $HOLD_KEY was let go" }
+            if clicked { "" } else { unseen(s, last, "no click was seen at the end") }
+        },
+        .ScrollBefore => {
+            if r.free_ends == 0 { return "no scroll was under way when $HOLD_KEY went down" }
+            if scrolled { "" } else { unseen(s, last, "no scrolling was seen after $HOLD_KEY was let go") }
+        },
+    }
+}
+
+priv fn judge_blocks(s: Scene, need: Need, soft: Vec<str>) -> (Verdict, str) {
+    let .Some(r) = s.blocked else { return (.Inconclusive, NO_REPORT.clone()) }
+    if r.refused > 0 { return (.Fail, "macOS did not turn the tap on in ${r.refused} holds, so nothing was blocked then") }
+    if r.timeouts + r.cut_off > 0 { return (.Fail, "macOS turned the tap off ${r.timeouts + r.cut_off} times during a hold or right after it (${r.timeouts} for a late answer)") }
+    let clicks = inside(s.clicks, s.holds, std.u64.MAX)
+    if clicks > 0 { return (.Fail, "$clicks clicks got to the apps while $HOLD_KEY was held") }
+    let scrolls = inside(s.scrolls, s.holds, std.u64.MAX)
+    if scrolls > r.free_ends { return (.Fail, "$scrolls scroll events got to the apps while $HOLD_KEY was held") }
+    if s.holds.is_empty() { return (.Inconclusive, "$HOLD_KEY was never held") }
+    // Something may have got through unseen. Outside the holds a gap hides nothing that would be wrong.
+    if s.holds.any({ h => is_blind(s, h.from, h.to ?? std.u64.MAX) }) { return (.Inconclusive, gap_text(s, "during a hold")) }
+    let seen = "${s.holds.len()} holds; blocked: ${r.clicks} button, ${r.scrolling} scroll and ${r.gestures} gesture events, ${r.moves} moves"
+    let lacks = missing(need, s, r)
+    // A gesture that did something was made, whatever the tap saw of it.
+    if !lacks.is_empty() && !(need == .Gestures && !soft.is_empty()) { return (.Inconclusive, "$lacks ($seen)") }
+    (.Pass, if soft.is_empty() { seen } else { "$seen. NOT blocked: ${std.text.join(soft, ", ")}" })
+}
+
+/// The first few of these clicks, for a sentence.
+priv fn clicks_text(after_ms: Vec<u64>) -> str {
+    let some = std.text.join(["${after_ms[i]}" for i in 0..std.num.min(after_ms.len(), 8)], ", ")
+    "${after_ms.len()} click${if after_ms.len() == 1 { "" } else { "s" }} did nothing, after $some${if after_ms.len() > 8 { ", ..." } else { "" }} ms"
+}
+
+priv fn judge_ends(item: Item, s: Scene) -> (Verdict, str) {
+    let .Some((hold, at)) = s.turning_point(.Fault) else { return (.Inconclusive, "$HOLD_KEY was not held long enough") }
+    let is_hang = item.plan.act is .Hang
+    if is_hang && s.beat_at > at + EDGE_NS { return (.Inconclusive, NOT_STOPPED.clone()) }
+    if !is_hang && s.exit != .Some(.Signal(9)) { return (.Inconclusive, NOT_KILLED.clone()) }
+    if was_let_go(s, hold, at) { return (.Inconclusive, LET_GO) }
+    let early = inside(s.clicks, s.holds, at)
+    if early > 0 { return (.Inconclusive, "$early clicks got past the block while it still worked") }
+    if is_blind(s, hold.from, at) { return (.Inconclusive, gap_text(s, "while the block still worked")) }
+    if !s.blocked_at.any({ t => t >= hold.from && t <= at + EDGE_NS }) {
+        return (.Inconclusive, "no click was blocked before that, so a click afterwards shows nothing: click from the moment you hold $HOLD_KEY")
+    }
+    let first: Option<u64> = .None
+    for t in s.clicks { if t > at && first is .None { first = .Some(t) } }
+    // What was tried in the very last moment is not lost yet.
+    let until = first ?? (if s.looks.is_empty() { at } else { s.looks[s.looks.len() - 1].at_ns })
+    let lost: Vec<u64> = [(t - at) / MS for t in s.tries if t > at && t + EDGE_NS < until]
+    let before = if lost.is_empty() { "" } else { ". Before it, ${clicks_text(lost)}" }
+    let (verdict, why) = if is_hang { judge_hang(s, first, at, lost, before) } else { judge_kill(first, at, lost, before) }
+    // A click that was seen in time is enough. Otherwise one may have got through unseen.
+    if verdict != .Pass && is_blind(s, at, until) { return (.Inconclusive, gap_text(s, "when clicks should have worked again")) }
+    (verdict, why)
+}
+
+priv fn judge_kill(first: Option<u64>, at: u64, lost: Vec<u64>, before: str) -> (Verdict, str) {
+    if first is .Some(t) && t - at <= AT_ONCE_MS * MS {
+        return (.Pass, "a click got through ${(t - at) / MS} ms after the program was killed (limit $AT_ONCE_MS ms). This includes the pause until your next click$before")
+    }
+    if !lost.is_empty() { return (.Fail, "clicks did not work at once after the program was killed: ${clicks_text(lost)}") }
+    let when = if first is .Some(t) { "the first click came only ${(t - at) / MS} ms after the program was killed" } else { "no click was seen after the program was killed" }
+    (.Inconclusive, "$when: click again and again until you read STOP")
+}
+
+/// Only a click while the program was still there shows that macOS gets over it by itself.
+priv fn judge_hang(s: Scene, first: Option<u64>, at: u64, lost: Vec<u64>, before: str) -> (Verdict, str) {
+    if first is .Some(t) && !(s.exit_at is .Some(gone) && gone <= t + EDGE_NS) {
+        return (.Pass, "a click got through ${(t - at) / MS} ms later, while the program still hung. This includes the pause until your next click$before")
+    }
+    if !lost.is_empty() { return (.Inconclusive, "while the program hung, ${clicks_text(lost)}. None got through before it was ended") }
+    (.Inconclusive, "no click was tried while the program hung, only after it was ended or not at all: click earlier, again and again from the moment you hold $HOLD_KEY")
+}
+
+/// `answers` belong to `item.asks`; `None` where nobody answered.
+pub fn judge_item(item: Item, s: Scene, answers: Vec<Option<bool>>) -> (Verdict, str) {
+    let bad: Vec<str> = []
+    let soft: Vec<str> = []
+    let undone: Vec<str> = []
+    let is_silent = false
+    for i in 0..item.asks.len() {
+        let ask = item.asks[i]
+        let answer = answers.get(i) ?? .None
+        if answer is .None { is_silent = true }
+        if !(answer is .Some(a) && a != ask.good) { continue }
+        if ask.is_needed { undone.push(ask.trouble.clone()) } else if ask.is_soft { soft.push(ask.trouble.clone()) } else { bad.push(ask.trouble.clone()) }
+    }
+    // The user can't tell a click that got past the block from one after it had ended. The counter can.
+    let excuse = ""
+    if item.rule is .Blocks(need) && need == .Clicks && !bad.is_empty() {
+        let (clicks, late, _) = sort_times(s, s.clicks)
+        if clicks == 0 && late > 0 {
+            excuse = "you saw a click work, but the counter saw none during a hold, and $late after a time limit had ended the hold, with $HOLD_KEY still down. Let go of $HOLD_KEY when you read \"Time is up\""
+        }
+    }
+    if !bad.is_empty() && excuse.is_empty() { return (.Fail, "you saw: ${std.text.join(bad, ", ")}") }
+    if s.is_left { return (.Inconclusive, "you stopped it") }
+    if s.panic_at is .Some(_) && !item.plan.wants_panic { return (.Inconclusive, "the panic shortcut was used") }
+    if s.no_tap { return (.Fail, "macOS refused the event tap that blocks, so nothing was held or blocked") }
+    if !s.problem.is_empty() { return (.Inconclusive, s.problem.clone()) }
+    let (verdict, why) = match item.rule {
+        .Back { limit_ms, why, exit } => judge_back(item, s, limit_ms, why, exit),
+        .Usual => if s.clicks.is_empty() || s.scrolls.is_empty() {
+            (Verdict.Inconclusive, if !s.gaps.is_empty() { gap_text(s, "while you clicked and scrolled") } else { "the counter saw ${s.clicks.len()} clicks and ${s.scrolls.len()} scroll events. Without both, the other steps prove little" })
+        } else {
+            (Verdict.Pass, "the counter saw ${s.clicks.len()} clicks, ${s.scrolls.len()} scroll and ${s.gestures} gesture events${if s.gestures == 0 { ". Without gesture events, only your answers count in step 4" } else { "" }}")
+        },
+        .Blocks(need) => judge_blocks(s, need, soft),
+        .Ends => judge_ends(item, s),
+    }
+    if verdict == .Fail { return (verdict, why) }
+    if !excuse.is_empty() { return (.Inconclusive, excuse) }
+    if verdict != .Pass { return (verdict, why) }
+    if !undone.is_empty() { return (.Inconclusive, "${std.text.join(undone, ", ")} ($why)") }
+    if is_silent { return (.Inconclusive, "nobody answered the questions ($why)") }
+    (verdict, why)
+}
+
+/// One FAIL is a FAIL, and one step that proved nothing leaves the whole open.
+pub fn worst(all: Vec<Verdict>) -> Verdict {
+    if all.contains(.Fail) { return .Fail }
+    if all.is_empty() || all.contains(.Inconclusive) { .Inconclusive } else { .Pass }
+}

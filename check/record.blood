@@ -1,0 +1,96 @@
+/// `record`: keeps everything the engine gets, as text for tests. See `bloodpad.core.read_recording`.
+///
+/// The ids and the pressure are the ones that the engine gets. In front of each frame a comment has all numbers of the trackpad, so that a
+/// recording can be made to fit another field later. Whoever reads recordings skips comments, so older ones with fewer numbers still load.
+namespace bloodpad.check
+
+/// About 250 bytes for a frame of one finger, 125 times a second, three minutes long, with room for more fingers.
+priv const MOST_TEXT: u64 = 32_000_000
+
+priv const RAW_WORDS: str = "# raw = all numbers of the frame in the next line, for each contact: path finger size force density major minor angle"
+
+priv fn push_raw(mut out: str, contacts: Vec<bloodpad.platform.Contact>) {
+    out.push("# raw")
+    for i in 0..contacts.len() {
+        let c = contacts[i]
+        if i > 0 { out.push(" |") }
+        out.push(" ${c.path} ${c.finger}")
+        for x in [c.size, c.force, c.density, c.major, c.minor, c.angle] {
+            out.push(" ")
+            out.push_f64_shortest(x.to_f64())
+        }
+    }
+    out.push("\n")
+}
+
+pub struct RecordExam {
+    priv path: str
+    pub text: str
+    priv recorder: bloodpad.core.Recorder
+    priv frames: u64 = 0
+    priv is_full: bool = false
+    priv has_started: bool = false
+    /// The keys of a layer were held, so that something can happen when it is played again.
+    priv has_held: bool = false
+    priv flips: Flips = Flips {}
+}
+
+pub fn RecordExam.new(path: str) -> RecordExam {
+    RecordExam { path: path.clone(), text: "${bloodpad.core.RECORDING_HEADER}\n$RAW_WORDS\n", recorder: bloodpad.core.Recorder.new() }
+}
+
+impl Exam for RecordExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        say.push("Everything your fingers do on the trackpad is written down, and which hold keys are down. No other key is.")
+        say.push("Hold $HOLD_LOUD and do what you want to keep: slide, tap, draw. The pointer is held meanwhile, and nothing is performed.")
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        let raw = ""
+        let input: bloodpad.core.Input = match news {
+            .Frame { at_ns, contacts } => {
+                e.frames += 1
+                e.flips.step(at_ns, contacts)
+                if !contacts.is_empty() { push_raw(mut raw, contacts) }
+                bloodpad.core.Input { at_ns, event: .Frame([bloodpad.session.PRESSURE.contact(c) for c in contacts]) }
+            },
+            .Keys { held, at_ns } => {
+                if default_layout().layers.any({ l => bloodpad.core.Mods.of(l.hold.view_of()) == held }) { e.has_held = true }
+                bloodpad.core.Input { at_ns, event: .Keys(held) }
+            },
+            .OtherKey(at_ns) => bloodpad.core.Input { at_ns, event: .OtherKey },
+            .Revoked { why: _, at_ns } => bloodpad.core.Input { at_ns, event: .HoldRevoked },
+            .Said(_) => return,
+        }
+        if e.text.len() > MOST_TEXT {
+            e.is_full = true
+            return
+        }
+        // So that whoever plays it knows that no key was down before.
+        if !e.has_started {
+            e.has_started = true
+            e.recorder.push(mut e.text, bloodpad.core.Input { at_ns: input.at_ns, event: .Keys(bloodpad.core.Mods.none()) })
+        }
+        e.text.push(raw)
+        e.recorder.push(mut e.text, input)
+    }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let inputs = bloodpad.core.read_recording(e.text) catch {
+            bloodpad.core.RecordingError { line, reason } => {
+                say.push("The recording can't be read back: line $line, $reason.")
+                return settle(facts, .Fail, mut say)
+            },
+        }
+        say.push("${e.frames} frames, ${inputs.len()} lines in all.")
+        let played = bloodpad.core.replay(default_layout(), bloodpad.core.Settings {}, inputs)
+        let lines = played.lines()
+        say.push("Played again with the default layout, ${lines.len()} things happen:")
+        for i in 0..std.num.min(lines.len(), 12) { say.push("  ${lines[i]}") }
+        if lines.len() > 12 { say.push("  ...") }
+        if e.is_full { say.push("The recording got too long, and its end is missing.") }
+        if !e.has_held {
+            let keys = [held_words(bloodpad.core.Mods.of(l.hold.view_of())) for l in default_layout().layers]
+            say.push("You never held ${std.text.join(keys, " or ")}, so no layer was open and nothing could happen. Hold it before you touch the trackpad, and record again.")
+        }
+        settle(facts, e.flips.judge(if e.frames == 0 || e.is_full || !e.has_held { .Inconclusive } else { .Pass }, mut say), mut say)
+    }
+}

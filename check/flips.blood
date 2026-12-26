@@ -1,0 +1,38 @@
+/// Counts how often the numbers of a finger change while it stays on the trackpad. `rest`, `zones` and `record` say it at the end.
+namespace bloodpad.check
+
+/// One finger alone in two frames that belong together is the same finger, if it went less far than this: no finger is that fast, and no
+/// two fingers are that close. Several fingers at once are left out, because then only the numbers could say which is which.
+priv const SAME_FINGER_MM: f64 = 10.0
+priv const STEP_NS: u64 = 50 * MS
+
+pub struct Flips {
+    priv last: Option<(u64, bloodpad.platform.Contact)> = .None
+    /// Pairs of frames that were compared.
+    pub pairs: u64 = 0
+    /// Changes of the number at offset 16, of the one at offset 24, and of the id that the engine gets.
+    pub path: u64 = 0
+    pub finger: u64 = 0
+    pub id: u64 = 0
+}
+
+pub fn Flips.step(mut f: Flips, at_ns: u64, contacts: Vec<bloodpad.platform.Contact>) {
+    let before = f.last
+    f.last = .None
+    if contacts.len() != 1 { return }
+    let c = contacts[0]
+    f.last = .Some((at_ns, c))
+    let .Some((then, old)) = before else { return }
+    let way = distance_mm(bloodpad.core.Point { x: old.x, y: old.y }, bloodpad.core.Point { x: c.x, y: c.y })
+    if at_ns.saturating_sub(then) > STEP_NS || !(way < SAME_FINGER_MM) { return }
+    f.pairs += 1
+    if c.path != old.path { f.path += 1 }
+    if c.finger != old.finger { f.finger += 1 }
+    if c.id != old.id { f.id += 1 }
+}
+
+/// Says one line. The verdict is `Fail` if one finger reached the engine as several.
+pub fn Flips.judge(f: Flips, verdict: Verdict, mut say: Vec<str>) -> Verdict {
+    say.push("While one finger stayed down (${f.pairs} steps), the number at offset 16 changed ${f.path} times, the one at offset 24 ${f.finger} times, and the engine's id ${f.id} times${if f.id > 0 { ": the engine took one finger for several" } else { "" }}.")
+    if f.id > 0 { .Fail } else { verdict }
+}

@@ -1,0 +1,119 @@
+/// Runs one command: the real pump, touch task and watchdog, and an exam that listens on this thread.
+namespace bloodpad.check
+
+/// Whether the pointer is held while the hold key is down, and for how long at most.
+@derive(Copy)
+pub struct Hold { pub is_on: bool = true, pub idle_ns: u64 = bloodpad.core.Lease.MOST_IDLE_NS, pub hold_ns: u64 = bloodpad.core.Lease.MOST_HOLD_NS }
+
+priv const LOOK_US: u32 = 10_000
+
+/// The pointer is free when this returns.
+pub fn run_exam<E: Exam>(mut exam: E, hold: Hold, most_ns: u64, screen: Screen) -> Verdict needs {
+    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker,
+    bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard, bloodpad.platform.Machine,
+    bloodpad.platform.Trackpad, Memory, Screens,
+} fails { bloodpad.platform.ControlError } {
+    if !bloodpad.platform.Access.can_listen() { fail .NoAccess }
+    let say: Vec<str> = []
+    exam.intro(mut say)
+    for line in say { screen.print(line) }
+    screen.print("This ends by itself after ${long_time(most_ns)}. If the pointer is stuck: let go of the key, or press Ctrl+Opt+Cmd+Esc.")
+    screen.print("")
+    let c = bloodpad.platform.Control.new(bloodpad.core.Lease.Limits.new(hold.idle_ns, hold.hold_ns))
+    let (probe, news, lost, remote) = open_session(hold.is_on, exam.layout(), exam.ticks())
+    defer std.sync.Channel.release(move news)
+    defer Shared.release_atomic(move lost)
+    defer remote.close()
+    let picture = bloodpad.session.Picture.new()
+    let ran_ns: u64 = 0
+    let report = c.run(move probe, bloodpad.platform.RunOptions {}) {
+        let start = bloodpad.platform.Machine.now_ns()
+        let end = start.saturating_add(most_ns)
+        let pulse_at = start.saturating_add(PULSE_NS)
+        while c.is_running() {
+            let now = bloodpad.platform.Machine.now_ns()
+            listen(mut exam, news, remote, mut picture, now, screen)
+            let more: Vec<str> = []
+            if exam.wants_pointer() && bloodpad.platform.Cursor.position() is .Some(at) { exam.look(now, at.0, at.1, Screens.is_edge(at.0, at.1), mut more) }
+            if now >= pulse_at {
+                pulse_at += PULSE_NS
+                exam.pulse(pulse_of(c), mut more)
+            }
+            for line in more { screen.print_at(now, line) }
+            ran_ns = now.saturating_sub(start)
+            if now >= end || exam.is_done() || c.is_barred() { break }
+            bloodpad.platform.Machine.sleep_us(LOOK_US)
+        }
+    }?
+    // What came while it was closing down.
+    listen(mut exam, news, remote, mut picture, bloodpad.platform.Machine.now_ns(), screen)
+    let facts = facts_of(c, report, lost.with({ n => n.load(.SeqCst) }))
+    facts.ran_ns = ran_ns
+    let end_say: Vec<str> = []
+    let verdict = exam.judge(facts, mut end_say)
+    screen.print("")
+    for line in end_say { screen.print(line) }
+    screen.print("Result: ${verdict.text()}")
+    verdict
+}
+
+priv fn long_time(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s >= 600 { "${s / 60} minutes" } else { "$s s" }
+}
+
+/// Of the counters that `Control` keeps while it runs.
+priv fn pulse_of(c: bloodpad.platform.Control) -> Pulse needs { Memory, bloodpad.platform.Trackpad } {
+    let releases: u64 = 0
+    for (_, n) in releases_of(c.lease) { releases += n }
+    Pulse {
+        footprint: Memory.footprint(), gap_ns: c.watch_gap_ns(), freezes: c.lease.count(.Frozen), releases,
+        dropped: bloodpad.platform.Trackpad.dropped(),
+    }
+}
+
+priv fn releases_of(l: bloodpad.core.Lease) -> Vec<(bloodpad.core.Lease.Reason, u64)> {
+    let out: Vec<(bloodpad.core.Lease.Reason, u64)> = []
+    for why in bloodpad.core.Lease.REASONS {
+        let n = l.count(.Released(why))
+        if n > 0 { out.push((why, n)) }
+    }
+    out
+}
+
+/// A session with this layout for `Control.run`, and how its news come here. For `ticks` see `Exam.ticks`.
+priv fn open_session(is_on: bool, move layout: bloodpad.core.Layout, move ticks: Vec<u32>) -> (Probe, std.sync.Channel<News>, Shared<Atomic<u64>>, bloodpad.session.Remote) {
+    let news = std.sync.Channel.new<News>(MOST_NEWS)
+    let lost = Shared.new_atomic<u64>(0)
+    let slid = Shared.new_atomic<u64>(0)
+    let (session, remote) = bloodpad.session.connect(
+        bloodpad.session.Setup { layout: move layout }, Reporter { wire: new_wire(news, lost), points: 0, slid: slid.share() })
+    remote.set_on(is_on)
+    let probe = Probe { session: move session, wire: new_wire(news, lost), slid: move slid, ticks: move ticks }
+    (move probe, move news, move lost, move remote)
+}
+
+/// Hands the waiting news to the exam, and prints what it says.
+priv fn listen<E: Exam>(mut exam: E, news: std.sync.Channel<News>, remote: bloodpad.session.Remote, mut picture: bloodpad.session.Picture, now: u64, screen: Screen) needs { std.sys.Fs, std.sys.Stdio } {
+    let say: Vec<str> = []
+    for _ in 0..MOST_NEWS {
+        match news.try_recv() {
+            .Ok(item) => exam.take(item, mut say),
+            .Err(_) => break,
+        }
+    }
+    if remote.look(mut picture) { exam.seen(picture, remote.layer(picture), mut say) }
+    exam.turn(now, mut say)
+    for line in say { screen.print_at(now, line) }
+}
+
+priv fn facts_of(c: bloodpad.platform.Control, report: bloodpad.platform.Report, lost: u64) -> Facts {
+    let f = Facts { released: report.released, dropped: report.dropped_frames, lost, odd_keys: report.pump.bits.bad, keys: report.pump.keys.clone() }
+    f.freezes = c.lease.count(.Frozen)
+    f.errors = c.lease.errors().0
+    for why in [bloodpad.core.Lease.Reason.PumpStall, .TouchStall, .WatchdogStall] { f.stalls += c.lease.count(.Released(why)) }
+    f.panics = c.lease.count(.Barred)
+    f.gap_ns = c.watch_gap_ns()
+    f.releases = releases_of(c.lease)
+    f
+}

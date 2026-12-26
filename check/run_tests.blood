@@ -1,0 +1,346 @@
+/// Whole commands with real threads and the real clock, on a pretend Mac that plays a script.
+namespace bloodpad.check
+
+/// Keys that are down, and fingers on the trackpad, from `at_ms` on.
+priv enum Play { Keys { at_ms: u64, flags: u64, code: u32 }, Fingers { at_ms: u64, places: Vec<(f64, f64)> } }
+
+priv struct Mac {
+    script: Vec<Play>,
+    /// When it began, or 0 before the first look.
+    start: u64 = 0,
+    key_at: u64 = 0,
+    frame_at: u64 = 0,
+    frame: u32 = 0,
+    flags: u64 = 0,
+    listen: bool = true,
+    warps: u64 = 0,
+    ticks: u64 = 0,
+    /// The different kinds of tick, in the order they came first.
+    kinds: Vec<u32> = [],
+    starts: u64 = 0,
+    /// When Esc goes down.
+    esc_ms: u64 = 1_000_000,
+}
+
+/// Milliseconds since the script began.
+priv fn time_of(mut m: Mac, now: u64) -> u64 {
+    if m.start == 0 { m.start = now }
+    now.saturating_sub(m.start) / MS
+}
+
+/// How macOS reports `HOLD`: the flags while it is down, and its key code.
+priv const HOLD_FLAGS: u64 = 0x08_0120
+priv const HOLD_CODE: u32 = 0x3a
+
+/// The next key event that is due.
+priv fn next_key(mut m: Mac, now: u64) -> Option<std.bytes.Bytes> {
+    let time = time_of(mut m, now)
+    while m.key_at < m.script.len() {
+        let item = m.script[m.key_at]
+        if item is .Keys { at_ms, flags, code } {
+            if at_ms > time { return .None }
+            let b = std.bytes.Bytes.zeroed(bloodpad.platform.KEY_SLOT_BYTES)
+            b.put_u64_le(0, now)
+            b.put_u64_le(8, flags)
+            b.put_u32_le(16, 12)
+            b.put_u32_le(20, code)
+            m.flags = flags
+            m.key_at += 1
+            return .Some(b)
+        }
+        m.key_at += 1
+    }
+    .None
+}
+
+priv fn next_frame(mut m: Mac, now: u64) -> Option<std.bytes.Bytes> {
+    let time = time_of(mut m, now)
+    while m.frame_at < m.script.len() {
+        let item = m.script[m.frame_at]
+        if item is .Fingers { at_ms, places } {
+            if at_ms > time { return .None }
+            let b = frame_bytes(m.frame + 1, now, places)
+            m.frame += 1
+            m.frame_at += 1
+            return .Some(b)
+        }
+        m.frame_at += 1
+    }
+    .None
+}
+
+/// A slot as shim.c fills it.
+priv fn frame_bytes(number: u32, now: u64, places: Vec<(f64, f64)>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(bloodpad.platform.SLOT_BYTES)
+    let stamp = (number.to_f64() * 0.008).to_bits()
+    b.put_u64_le(0, now)
+    b.put_u64_le(8, stamp)
+    b.put_u32_le(16, number)
+    b.put_u32_le(20, places.len().to_u32())
+    b.put_u32_le(24, (places.len() * bloodpad.platform.RECORD_BYTES).to_u32())
+    for i in 0..places.len() {
+        let at = bloodpad.platform.SLOT_HEADER + i * bloodpad.platform.RECORD_BYTES
+        b.put_u32_le(at + bloodpad.platform.FRAME_AT, number)
+        b.put_u64_le(at + bloodpad.platform.TIMESTAMP_AT, stamp)
+        b.put_u32_le(at + bloodpad.platform.STATE_AT, 4)
+        b.put_u32_le(at + bloodpad.platform.PATH_AT, i.to_u32() + 1)
+        // As seen on a real one: this number changes in the middle of a touch.
+        b.put_u32_le(at + bloodpad.platform.FINGER_AT, number / 5 % 3 + 1)
+        b.put_u32_le(at + bloodpad.platform.X_AT, places[i].0.to_f32().to_bits())
+        // The device counts y from the bottom.
+        b.put_u32_le(at + bloodpad.platform.Y_AT, (1.0 - places[i].1).to_f32().to_bits())
+        b.put_u32_le(at + bloodpad.platform.SIZE_AT, (0.5f32).to_bits())
+        b.put_u32_le(at + bloodpad.platform.MAJOR_AT, (9.0f32).to_bits())
+    }
+    b
+}
+
+priv fn copy_out(first: Option<std.bytes.Bytes>, mut out: [u8]) -> i32 {
+    let .Some(bytes) = first else { return 0 }
+    if bytes.len() != out.len() { return -1 }
+    let from = bytes.view_of()
+    for i in 0..out.len() { out[i] = from[i] }
+    1
+}
+
+pub layer bloodpad.platform.Access.Play(move m: Shared<Mutex<Mac>>): bloodpad.platform.Access {
+    fn can_listen() -> bool { m.with_mutex { mut m => m.listen } }
+    fn can_post() -> bool { false }
+    fn can_block() -> bool { false }
+}
+
+pub layer bloodpad.platform.Machine.Play: bloodpad.platform.Machine needs { bloodpad.platform.Timer } {
+    fn now_ns() -> u64 { bloodpad.platform.Timer.now_ns() }
+    fn asleep_ns() -> u64 { 0 }
+    fn sleep_us(us: u32) { let _ = bloodpad.platform.Timer.sleep_us(us) }
+    fn exit_now(code: i32) {}
+    fn thread() -> u64 { bloodpad.platform.Timer.thread() }
+}
+
+pub layer bloodpad.platform.Keyboard.Play(move m: Shared<Mutex<Mac>>): bloodpad.platform.Keyboard needs { bloodpad.platform.Timer } {
+    fn open() -> u64 { 5 }
+    fn close(tap: u64) {}
+    fn turn_on(tap: u64) -> bool { true }
+    fn is_on(tap: u64) -> bool { true }
+    fn wait(timeout_ns: u64) -> bool {
+        let _ = bloodpad.platform.Timer.sleep_us(1000)
+        true
+    }
+    fn next(mut out: [u8]) -> i32 {
+        let now = bloodpad.platform.Timer.now_ns()
+        copy_out(m.with_mutex({ mut m => next_key(mut m, now) }), mut out)
+    }
+    fn flags() -> u64 { m.with_mutex { mut m => m.flags } }
+    fn is_esc_down() -> bool {
+        let now = bloodpad.platform.Timer.now_ns()
+        m.with_mutex { mut m => time_of(mut m, now) >= m.esc_ms }
+    }
+    fn is_down(key: bloodpad.platform.HoldKey) -> bool { false }
+    /// A little later than the key's state, or it would be chance which one the pump reads first.
+    fn key_downs() -> u32 {
+        let now = bloodpad.platform.Timer.now_ns()
+        m.with_mutex { mut m => if time_of(mut m, now) >= m.esc_ms + 20 { 1 } else { 0 } }
+    }
+}
+
+pub layer bloodpad.platform.Trackpad.Play(move m: Shared<Mutex<Mac>>): bloodpad.platform.Trackpad needs { bloodpad.platform.Timer } {
+    fn start() -> i32 {
+        m.with_mutex { mut m => m.starts += 1 }
+        0
+    }
+    fn stop() {}
+    fn is_running() -> bool { true }
+    fn bell() -> u64 { 0 }
+    fn ring() {}
+    fn wait(seen: u64, timeout_ns: u64) { let _ = bloodpad.platform.Timer.sleep_us(1000) }
+    fn next(mut out: [u8]) -> i32 {
+        let now = bloodpad.platform.Timer.now_ns()
+        copy_out(m.with_mutex({ mut m => next_frame(mut m, now) }), mut out)
+    }
+    fn dropped() -> u64 { 0 }
+}
+
+pub layer bloodpad.platform.Cursor.Play: bloodpad.platform.Cursor { fn position() -> Option<(f64, f64)> { .Some((100.0, 100.0)) } }
+
+pub layer bloodpad.platform.Haptics.Play(move m: Shared<Mutex<Mac>>): bloodpad.platform.Haptics {
+    fn find() -> Option<bloodpad.platform.HapticEngine> { .Some(bloodpad.platform.HapticEngine { actuator: 1 }) }
+    fn open(engine: bloodpad.platform.HapticEngine) -> i32 { 0 }
+    fn tick(engine: bloodpad.platform.HapticEngine, id: u32) -> i32 {
+        m.with_mutex { mut m =>
+            m.ticks += 1
+            if !m.kinds.any({ k => k == id }) { m.kinds.push(id) }
+        }
+        0
+    }
+    fn close(engine: bloodpad.platform.HapticEngine) -> i32 { 0 }
+    fn free(engine: bloodpad.platform.HapticEngine) {}
+}
+
+pub layer bloodpad.platform.Gate.Play: bloodpad.platform.Gate {
+    fn is_armed() -> bool { false }
+    fn is_blocking() -> bool { false }
+    fn set_blocking(on: bool) {}
+    fn switch_main(on: bool) {}
+    fn switch_leftover(on: bool) {}
+    fn leftover_is_on() -> bool { false }
+    fn owed() -> u64 { 0 }
+    fn forget_owed() {}
+}
+
+pub layer bloodpad.platform.Blocker.Play: bloodpad.platform.Blocker {
+    fn open() -> bool { false }
+    fn wait(timeout_ns: u64) -> bool { false }
+    fn disarm() {}
+    fn report() -> bloodpad.platform.BlockReport { bloodpad.platform.BlockReport {} }
+    fn close() {}
+}
+
+pub layer bloodpad.core.Pointer.Play(move m: Shared<Mutex<Mac>>): bloodpad.core.Pointer {
+    fn hold(x: f64, y: f64) -> i32 {
+        m.with_mutex { mut m => m.warps += 1 }
+        0
+    }
+    fn free() -> i32 { 0 }
+}
+
+/// The left edge is at 0.
+pub layer Screens.Play: Screens { fn is_edge(x: f64, y: f64) -> bool { x < 2.0 } }
+
+pub layer Memory.Play: Memory { fn footprint() -> u64 { 6_000_000 } }
+
+/// Runs an exam while `m` plays. Its verdict, or `None` when the run failed.
+priv fn play<E: Exam>(m: Shared<Mutex<Mac>>, mut exam: E, hold: Hold, most_ns: u64) -> Option<Verdict> needs { bloodpad.platform.Timer, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide {
+        bloodpad.core.Pointer.Play(m.share()), bloodpad.platform.Access.Play(m.share()), bloodpad.platform.Blocker.Play, bloodpad.platform.Cursor.Play,
+        bloodpad.platform.Gate.Play, bloodpad.platform.Haptics.Play(m.share()), bloodpad.platform.Keyboard.Play(m.share()),
+        bloodpad.platform.Machine.Play, bloodpad.platform.Trackpad.Play(m.share()), Memory.Play, Screens.Play,
+    } {
+        let screen = Screen { path: "check.log", start: bloodpad.platform.Machine.now_ns() }
+        try { .Some(run_exam(mut exam, hold, most_ns, screen)?) } catch {
+            bloodpad.platform.ControlError.NoAccess | bloodpad.platform.ControlError.Used => .None,
+            bloodpad.platform.ControlError.Failed(_) => .None,
+        }
+    }
+}
+
+priv fn mac(move script: Vec<Play>) -> Shared<Mutex<Mac>> { Shared.new_mutex(Mac { script }) }
+
+/// One finger goes through `path` in steps of 8 ms, then lifts. Returns when.
+priv fn trace_path(mut script: Vec<Play>, from_ms: u64, path: [(f64, f64)]) -> u64 {
+    let at = from_ms
+    for i in 1..path.len() {
+        for k in 0..10u64 {
+            let part = k.to_f64() / 9.0
+            let x = path[i - 1].0 + (path[i].0 - path[i - 1].0) * part
+            let y = path[i - 1].1 + (path[i].1 - path[i - 1].1) * part
+            script.push(.Fingers { at_ms: at, places: [(x, y)] })
+            at += 8
+        }
+    }
+    script.push(.Fingers { at_ms: at, places: [] })
+    at + 30
+}
+
+test "zones: a whole run holds the pointer, names everything, and performs nothing" {
+    let script: Vec<Play> = [.Fingers { at_ms: 0, places: [] }, .Keys { at_ms: 100, flags: HOLD_FLAGS, code: HOLD_CODE }]
+    let at = trace_path(mut script, 160, [(0.95, 0.9), (0.95, 0.4), (0.95, 0.2)])
+    at = trace_path(mut script, at, [(0.75, 0.1), (0.75, 0.1), (0.75, 0.1)])
+    at = trace_path(mut script, at, [(0.3, 0.6), (0.4, 0.85), (0.65, 0.3)])
+    script.push(.Keys { at_ms: at, flags: 0x100, code: HOLD_CODE })
+    let m = mac(move script)
+    defer Shared.release_mutex(move m)
+    let log = ""
+    let verdict: Option<Verdict> = .None
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("check.log", "")?
+        let e = ZonesExam.new()
+        verdict = play(m, mut e, Hold {}, (at + 300) * MS)
+        log = std.sys.Fs.read_text("check.log")?
+    }
+    let (warps, ticks) = m.with_mutex { mut m => (m.warps, m.ticks) }
+    for part in [
+        "layer media is open", "volume: +", "finger on volume", "button next: would media key next", "drawing in draw_here",
+        "the number at offset 16 changed 0 times", "and the engine's id 0 times", "check, score", "would run the macro new_note", "layer media is closed: the key went up", "Result: PASS",
+    ] {
+        assert log.contains(part)
+    }
+    assert verdict == .Some(.Pass) && warps > 0 && ticks > 0
+}
+
+test "haptics: each strip ticks in its own way, through the whole command" {
+    let script: Vec<Play> = [.Fingers { at_ms: 0, places: [] }, .Keys { at_ms: 100, flags: HOLD_FLAGS, code: HOLD_CODE }]
+    let at: u64 = 160
+    // One after the other, and the pair at the end the other way round.
+    for x in [0.1f64, 0.3, 0.5, 0.9, 0.7] { at = trace_path(mut script, at, [(x, 0.9), (x, 0.4), (x, 0.1)]) }
+    script.push(.Keys { at_ms: at, flags: 0x100, code: HOLD_CODE })
+    let m = mac(move script)
+    defer Shared.release_mutex(move m)
+    let verdict: Option<Verdict> = .None
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let e = HapticsExam.new()
+        verdict = play(m, mut e, Hold {}, (at + 300) * MS)
+    }
+    let ids = [id for (_, id) in CANDIDATES]
+    assert verdict == .Some(.Pass) && m.with_mutex({ mut m => m.kinds.clone() }) == [ids[0], ids[1], ids[2], ids[4], ids[3]]
+}
+
+test "limits: both releases come from the real watchdog, in time" {
+    let script: Vec<Play> = [.Fingers { at_ms: 0, places: [] }, .Keys { at_ms: 100, flags: HOLD_FLAGS, code: HOLD_CODE }]
+    script.push(.Keys { at_ms: 1500, flags: 0x100, code: HOLD_CODE })
+    script.push(.Keys { at_ms: 1600, flags: HOLD_FLAGS, code: HOLD_CODE })
+    for i in 0..280u64 { script.push(.Fingers { at_ms: 1640 + i * 8, places: [(0.5, 0.5 + (i % 10).to_f64() * 0.01)] }) }
+    script.push(.Fingers { at_ms: 3900, places: [] })
+    script.push(.Keys { at_ms: 3950, flags: 0x100, code: HOLD_CODE })
+    let m = mac(move script)
+    defer Shared.release_mutex(move m)
+    let verdict: Option<Verdict> = .None
+    let e = LimitsExam.new(1_000_000_000, 1_800_000_000)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        verdict = play(m, mut e, Hold { idle_ns: 1_000_000_000, hold_ns: 1_800_000_000 }, 5_000_000_000)
+    }
+    assert verdict == .Some(.Pass)
+}
+
+test "keys, pressure and rest never hold the pointer, and end in time" {
+    let script: Vec<Play> = [.Fingers { at_ms: 0, places: [] }, .Keys { at_ms: 100, flags: HOLD_FLAGS, code: HOLD_CODE }]
+    let _ = trace_path(mut script, 160, [(0.95, 0.9), (0.95, 0.2)])
+    script.push(.Keys { at_ms: 400, flags: 0x100, code: HOLD_CODE })
+    let m = mac(move script)
+    defer Shared.release_mutex(move m)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let before = bloodpad.platform.Timer.now_ns()
+        let e = KeysExam.new()
+        assert play(m, mut e, Hold { is_on: false }, 700 * MS) == .Some(.Inconclusive)
+        let took = bloodpad.platform.Timer.now_ns() - before
+        let at = bloodpad.core.MODIFIERS.find_index({ m => m == HOLD }) ?? 9
+        assert at < 9 && e.counts[at].downs == 1 && e.counts[at].ups == 1 && took < 3_000_000_000
+    }
+    let warps = m.with_mutex { mut m => m.warps }
+    assert warps == 0
+}
+
+test "long: a pointer that never moves again after a release fails, through the whole command" {
+    let script: Vec<Play> = [.Keys { at_ms: 50, flags: HOLD_FLAGS, code: HOLD_CODE }, .Keys { at_ms: 500, flags: 0x100, code: HOLD_CODE }]
+    for i in 0..400u64 { script.push(.Fingers { at_ms: i * 8, places: [(0.2 + (i % 50).to_f64() * 0.01, 0.5)] }) }
+    let m = mac(move script)
+    defer Shared.release_mutex(move m)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.write_text("check.log", "")?
+        let e = LongExam.new(10)
+        assert play(m, mut e, Hold {}, 4000 * MS) == .Some(.Fail)
+        assert e.stuck == 1 && std.sys.Fs.read_text("check.log")?.contains("STUCK: the pointer didn't move")
+    }
+}
+
+test "without Input Monitoring nothing starts" {
+    let m = mac([])
+    defer Shared.release_mutex(move m)
+    m.with_mutex { mut m => m.listen = false }
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let e = RestExam.new()
+        assert play(m, mut e, Hold {}, 500 * MS) == .None
+        assert !std.sys.Fs.exists("check.log")?
+    }
+    let starts = m.with_mutex { mut m => m.starts }
+    assert starts == 0
+}

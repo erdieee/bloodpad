@@ -1,0 +1,100 @@
+/// The consumer of this tool: passes everything on to a real session, and tells the main thread what it saw.
+namespace bloodpad.check
+
+/// News that can wait for the main thread: more than ten seconds of frames.
+priv const MOST_NEWS: u64 = 2048
+
+/// The way from the touch task to the main thread. It never waits: what doesn't fit is counted.
+priv struct Wire { news: std.sync.Sink<News>, lost: Shared<Atomic<u64>> }
+
+priv fn new_wire(news: std.sync.Channel<News>, lost: Shared<Atomic<u64>>) -> Wire { Wire { news: news.sink(), lost: lost.share() } }
+
+priv fn Wire.send(w: Wire, move news: News) {
+    if !(w.news.try_send(move news) is .Ok(_)) { let _ = w.lost.with { n => n.fetch_add(1, .Relaxed) } }
+}
+
+priv fn Wire.close(move w: Wire) {
+    let Wire { news, lost } = move w
+    std.sync.Sink.release(move news)
+    Shared.release_atomic(move lost)
+}
+
+/// Takes the session's orders and does nothing with them.
+pub struct Reporter {
+    priv wire: Wire,
+    priv points: u64,
+    /// The zone of the last slider step, for the probe.
+    priv slid: Shared<Atomic<u64>>,
+}
+
+impl bloodpad.session.OrderSink for Reporter {
+    fn offer(mut s: Self, move order: bloodpad.session.Order) -> bool { true }
+    fn saw(mut s: Self, at_ns: u64, engine: bloodpad.core.Engine, output: bloodpad.core.Output) {
+        match output {
+            .LayerOpened(layer) => s.wire.send(.Said(.Opened(layer_name(engine, layer)))),
+            .LayerClosed { layer, reason } => s.wire.send(.Said(.Closed { layer: layer_name(engine, layer), reason })),
+            .Slid { zone, control, steps, step } => {
+                s.slid.with { n => n.store(zone.zone, .Relaxed) }
+                s.wire.send(.Said(.Slid { zone: zone_name(engine, zone), control, steps, step }))
+            },
+            .HapticTick => s.wire.send(.Said(.Tick)),
+            .Pressed { zone, action, how: _ } => s.wire.send(.Said(.Pressed { zone: zone_name(engine, zone), action: action.clone() })),
+            .StrokeStarted { zone, at: _ } => {
+                s.points = 1
+                s.wire.send(.Said(.StrokeStarted(zone_name(engine, zone))))
+            },
+            .StrokePoint(_) => s.points = s.points.wrapping_add(1),
+            .StrokeEnded { .. } => {},
+        }
+    }
+    fn judged(mut s: Self, at_ns: u64, result: bloodpad.core.StrokeResult) { s.wire.send(.Said(.StrokeEnded { points: s.points, result: result.clone() })) }
+    fn close(move s: Self) {
+        let Reporter { wire, points: _, slid } = move s
+        wire.close()
+        Shared.release_atomic(move slid)
+    }
+}
+
+priv fn layer_name(e: bloodpad.core.Engine, index: u64) -> str { if e.layer(index) is .Some(l) { l.name.clone() } else { "?" } }
+priv fn zone_name(e: bloodpad.core.Engine, id: bloodpad.core.ZoneId) -> str { if e.zone(id) is .Some(z) { z.name.clone() } else { "?" } }
+
+pub struct Probe {
+    priv session: bloodpad.session.Session<Reporter>,
+    priv wire: Wire,
+    priv slid: Shared<Atomic<u64>>,
+    /// See `Exam.ticks`.
+    priv ticks: Vec<u32>,
+}
+
+/// Puts the tick of the zone that slid last into the answer.
+priv fn Probe.choose_tick(c: Probe, a: bloodpad.platform.Answer) -> bloodpad.platform.Answer {
+    let zone = c.slid.with { n => n.load(.Relaxed) }
+    if a.tick && zone < c.ticks.len() { bloodpad.platform.Answer { tick_id: .Some(c.ticks[zone]), ..a } } else { a }
+}
+
+impl bloodpad.platform.Consumer for Probe {
+    fn keys(mut c: Self, held: bloodpad.platform.HoldSet, at_ns: u64) -> bloodpad.platform.Answer {
+        c.wire.send(.Keys { held: bloodpad.session.mods_of(held), at_ns })
+        bloodpad.platform.Consumer.keys(mut c.session, held, at_ns)
+    }
+    fn other_key(mut c: Self, at_ns: u64) -> bloodpad.platform.Answer {
+        c.wire.send(.OtherKey(at_ns))
+        bloodpad.platform.Consumer.other_key(mut c.session, at_ns)
+    }
+    fn revoked(mut c: Self, why: bloodpad.core.Lease.Reason, now: u64) -> bloodpad.platform.Answer {
+        c.wire.send(.Revoked { why, at_ns: now })
+        bloodpad.platform.Consumer.revoked(mut c.session, why, now)
+    }
+    fn touches(mut c: Self, frame: bloodpad.platform.Frame) -> bloodpad.platform.Answer {
+        c.wire.send(.Frame { at_ns: frame.at_ns, contacts: frame.contacts.clone() })
+        let answer = bloodpad.platform.Consumer.touches(mut c.session, frame)
+        c.choose_tick(answer)
+    }
+    fn tick(mut c: Self, now: u64) -> bloodpad.platform.Answer { bloodpad.platform.Consumer.tick(mut c.session, now) }
+    fn close(move c: Self) {
+        let Probe { session, wire, slid, ticks: _ } = move c
+        session.close()
+        wire.close()
+        Shared.release_atomic(move slid)
+    }
+}

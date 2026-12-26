@@ -1,0 +1,461 @@
+/// The judgements, with made-up news. No Mac involved.
+namespace bloodpad.check
+
+priv struct Told { say: Vec<str>, now: u64 }
+
+priv fn told() -> Told { Told { say: [], now: 1_000_000_000 } }
+
+priv fn has(t: Told, text: str) -> bool { t.say.any({ s => s.contains(text) }) }
+
+priv fn contact(x: f64, y: f64, size: f32, width: f32) -> bloodpad.platform.Contact {
+    bloodpad.platform.Contact { id: 1, path: 4, finger: 2, x, y, size, major: width, minor: width, angle: 0.0, density: size, force: size * 100.0 }
+}
+
+priv fn hold<E: Exam>(mut e: E, mut t: Told, keys: [bloodpad.core.Modifier]) {
+    t.now += 20 * MS
+    e.take(.Keys { held: bloodpad.core.Mods.of(keys), at_ns: t.now }, mut t.say)
+}
+
+priv fn frame<E: Exam>(mut e: E, mut t: Told, contacts: [bloodpad.platform.Contact]) {
+    t.now += 8 * MS
+    e.take(.Frame { at_ns: t.now, contacts: contacts.to_vec() }, mut t.say)
+    e.turn(t.now, mut t.say)
+}
+
+/// Reports for keys that were held for a second and shown by every source, except for `odd`.
+priv fn good_keys(odd: [(bloodpad.platform.HoldKey, bloodpad.platform.KeyReport)]) -> Vec<bloodpad.platform.KeyReport> {
+    let keys = [bloodpad.platform.KeyReport { downs: 1, ups: 1, events: 2, looks: 10, in_flags: 10, in_state: 10 } for _ in 0..9u64]
+    for (key, report) in odd { keys[key.index()] = report }
+    keys
+}
+
+/// A press that reaches `size`, 100 ms long.
+priv fn press<E: Exam>(mut e: E, mut t: Told, size: f32, width: f32) {
+    for i in 0..13u64 { frame(mut e, mut t, [contact(0.5, 0.5, if i == 6 { size } else { size / 2.0 }, width)]) }
+    frame(mut e, mut t, [])
+}
+
+priv fn keys_exam(skip: Vec<bloodpad.core.Modifier>) -> (KeysExam, Told) {
+    let e = KeysExam.new()
+    let t = told()
+    for key in bloodpad.core.MODIFIERS {
+        if skip.contains(key) { continue }
+        hold(mut e, mut t, [key])
+        hold(mut e, mut t, [])
+    }
+    (move e, move t)
+}
+
+test "keys: every key, one missing, no pair, still down, and sides mixed up" {
+    let (e, t) = keys_exam([.RightCtrl])
+    assert e.judge(Facts { keys: good_keys([]) }, mut t.say) == .Inconclusive && has(t, "No two keys")
+    hold(mut e, mut t, [.Fn])
+    hold(mut e, mut t, [.Fn, .LeftOption])
+    hold(mut e, mut t, [])
+    assert has(t, "together: left Option + fn") && has(t, "right Cmd pressed") && has(t, "right Cmd released")
+    // MacBooks have no right Ctrl.
+    assert e.judge(Facts { keys: good_keys([]) }, mut t.say) == .Pass && has(t, "right Ctrl     never seen")
+    assert e.judge(Facts { odd_keys: 1, keys: good_keys([]) }, mut t.say) == .Fail
+    assert e.judge(Facts { released: false, keys: good_keys([]) }, mut t.say) == .Fail
+    hold(mut e, mut t, [.LeftCmd])
+    assert e.judge(Facts { keys: good_keys([]) }, mut t.say) == .Inconclusive && has(t, "Still down at the end: left Cmd")
+    let (e, t) = keys_exam([.RightOption, .Fn])
+    hold(mut e, mut t, [.LeftCmd, .RightCmd])
+    hold(mut e, mut t, [])
+    assert e.judge(Facts { keys: good_keys([]) }, mut t.say) == .Inconclusive && has(t, "Never seen: right Option, fn")
+    let nothing = KeysExam.new()
+    assert nothing.judge(Facts {}, mut t.say) == .Inconclusive
+}
+
+test "keys: a key that is let go without a key-up never passes" {
+    let (e, t) = keys_exam([.RightCtrl])
+    hold(mut e, mut t, [.Fn, .LeftOption])
+    hold(mut e, mut t, [])
+    assert e.judge(Facts { keys: good_keys([]) }, mut t.say) == .Pass && has(t, "right Ctrl     never seen (normal on a MacBook)")
+    // The hardware's flags lack fn, and it looks like one press and one release.
+    let unread = bloodpad.platform.KeyReport { downs: 1, released: 1, events: 2, down_flags: 0x80_0100, up_flags: 0x100, looks: 10, in_state: 10, hid_flags: 0x100 }
+    assert e.judge(Facts { keys: good_keys([(.Fn, unread)]) }, mut t.say) == .Fail
+    assert has(t, "no key-up came: fn.") && has(t, "The hardware's flags didn't show")
+    assert has(t, "fn: events down 0x800100, up 0x000100; hardware in the flags 0 of 10, in the key state 10 of 10, last flags 0x000100")
+    // One look just before the event of a key-up.
+    let late = bloodpad.platform.KeyReport { downs: 1, released: 1, events: 2, looks: 10, in_flags: 9, in_state: 9 }
+    assert e.judge(Facts { keys: good_keys([(.LeftShift, late)]) }, mut t.say) == .Inconclusive && has(t, "no key-up came: left Shift.")
+    // A tap on the key is over before anyone looks.
+    let brief = bloodpad.platform.KeyReport { downs: 1, ups: 1, events: 2, looks: 1, in_flags: 1 }
+    assert e.judge(Facts { keys: good_keys([(.RightOption, brief)]) }, mut t.say) == .Inconclusive && has(t, "Held too briefly to tell: right Option.")
+}
+
+test "zones: everything seen, something missing, and trouble in the run" {
+    let e = ZonesExam.new()
+    let t = told()
+    let volume = bloodpad.core.Control.Volume
+    for said in [
+        Said.Opened("media"), .Slid { zone: "volume", control: volume, steps: 2, step: 0.02 }, .Tick,
+        .Pressed { zone: "next", action: .Media(.Next) }, .StrokeStarted("draw_here"),
+        .StrokeEnded { points: 40, result: .Act { shape: "circle", score: 0.912, action: .OpenApp("Safari") } },
+        .Closed { layer: "media", reason: .KeyUp },
+    ] {
+        let is_last = said is .Closed { .. }
+        assert is_last || e.judge(Facts { freezes: 1 }, mut t.say) == .Inconclusive
+        e.take(.Said(said.clone()), mut t.say)
+    }
+    assert has(t, "volume: +2 x 2 % volume") && has(t, "button next: would media key next")
+    assert has(t, "circle, score 0.91; would open Safari") && has(t, "Not seen: ")
+    assert e.judge(Facts { freezes: 1 }, mut t.say) == .Pass
+    assert e.judge(Facts {}, mut t.say) == .Inconclusive
+    assert e.judge(Facts { freezes: 1, lost: 1 }, mut t.say) == .Inconclusive
+    for bad in [Facts { freezes: 1, stalls: 1 }, Facts { freezes: 1, errors: 1 }, Facts { freezes: 1, released: false }] {
+        assert e.judge(bad, mut t.say) == .Fail
+    }
+}
+
+test "zones: a tap without a button is told, and the three thirds are counted" {
+    let e = ZonesExam.new()
+    let t = told()
+    // Before the layer opens nothing counts, also not when the finger lifts after that.
+    frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)])
+    frame(mut e, mut t, [])
+    frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)])
+    e.take(.Said(.Opened("media")), mut t.say)
+    frame(mut e, mut t, [])
+    assert !has(t, "tap at")
+    // On a slider, in the canvas, and beside everything.
+    for (x, y) in [(0.01f64, 0.5f64), (0.5, 0.6), (0.15, 0.19)] {
+        for _ in 0..8u64 { frame(mut e, mut t, [contact(x, y, 0.5, 9.0)]) }
+        assert !has(t, "tap at ${number(x, 2)}")
+        frame(mut e, mut t, [])
+        assert has(t, "tap at ${number(x, 2)} ${number(y, 2)}: no button here")
+    }
+    assert e.taps.missed == 3
+    // On a button from corner to corner, a palm, a finger that rests or moves, one that slides or draws.
+    for x in [0.0f64, 0.329, 0.331, 0.5, 0.669, 0.671, 1.0] {
+        frame(mut e, mut t, [contact(x, 0.05, 0.5, 9.0)])
+        frame(mut e, mut t, [])
+    }
+    frame(mut e, mut t, [contact(0.5, 0.5, 8.0, 30.0)])
+    frame(mut e, mut t, [])
+    for _ in 0..200u64 { frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    for i in 0..10u64 { frame(mut e, mut t, [contact(0.5 + i.to_f64() * 0.01, 0.5, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    for said in [Said.StrokeStarted("draw_here"), .Slid { zone: "volume", control: .Volume, steps: 1, step: 0.02 }] {
+        frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)])
+        e.take(.Said(said.clone()), mut t.say)
+        frame(mut e, mut t, [])
+    }
+    assert e.taps.missed == 3
+    // The second of two fingers taps.
+    frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)])
+    frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0), bloodpad.platform.Contact { id: 2, ..contact(0.95, 0.4, 0.5, 9.0) }])
+    frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)])
+    assert e.taps.missed == 4 && has(t, "tap at 0.95 0.4: no button here")
+    for zone in ["previous", "next", "next"] { e.take(.Said(.Pressed { zone: zone.clone(), action: .Media(.Next) }), mut t.say) }
+    let _ = e.judge(Facts { freezes: 1 }, mut t.say)
+    assert has(t, "Top row: left third (previous) 1, middle third (play_pause) 0, right third (next) 2. Taps where no button is: 4.")
+}
+
+test "zones: a short touch that counted as a slide is told with its way and its time" {
+    let e = ZonesExam.new()
+    let t = told()
+    e.take(.Said(.Opened("media")), mut t.say)
+    // In the top right corner, where "next" lies over the volume: 2.3 mm in 80 ms are a tap, 3.5 mm are not, nor are 2.3 mm in 240 ms.
+    for (mm, frames) in [(2.3f64, 10u64), (3.5, 10), (2.3, 30)] {
+        for i in 0..=frames { frame(mut e, mut t, [contact(0.95, 0.05 + mm / 76.8 * i.to_f64() / frames.to_f64(), 0.5, 9.0)]) }
+        frame(mut e, mut t, [])
+    }
+    assert e.taps.slipped == 2 && e.taps.missed == 0 && !has(t, "2.3 mm in 80 ms")
+    assert has(t, "short touch at 0.95 0.05: 3.5 mm in 80 ms, so it counted as a slide and pressed nothing") && has(t, "2.3 mm in 240 ms")
+    // One that gave a step says so itself, and beside the slider there is nothing to slide.
+    for i in 0..=10u64 { frame(mut e, mut t, [contact(0.95, 0.05 + i.to_f64() * 0.01, 0.5, 9.0)]) }
+    e.take(.Said(.Slid { zone: "volume", control: .Volume, steps: 1, step: 0.02 }), mut t.say)
+    frame(mut e, mut t, [])
+    for i in 0..=10u64 { frame(mut e, mut t, [contact(0.75, 0.05 + i.to_f64() * 0.0045, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    assert e.taps.slipped == 2
+    let _ = e.judge(Facts { freezes: 1 }, mut t.say)
+    assert has(t, "Short touches that counted as a slide: 2.")
+}
+
+test "haptics: ticks count for the strip that slid, and all have to be tried" {
+    assert strips().problems().is_empty() && strips().layers[0].hold == default_layout().layers[0].hold
+    let e = HapticsExam.new()
+    let t = told()
+    for zone in ["A", "B", "C", "D"] {
+        e.take(.Said(.Slid { zone: zone.clone(), control: .Scroll, steps: 1, step: 0.08 }), mut t.say)
+        e.take(.Said(.Tick), mut t.say)
+    }
+    assert e.judge(Facts { freezes: 1 }, mut t.say) == .Inconclusive && has(t, "Ticks: A 1, B 1, C 1, D 1, E 0.") && has(t, "Not tried: E.")
+    e.take(.Said(.Slid { zone: "E", control: .Scroll, steps: 1, step: 0.08 }), mut t.say)
+    e.take(.Said(.Tick), mut t.say)
+    assert e.judge(Facts { freezes: 1 }, mut t.say) == .Pass && e.judge(Facts { freezes: 1, stalls: 1 }, mut t.say) == .Fail
+    // Every id is one that the ticker knows, and all are different.
+    let ids = e.ticks()
+    for i in 0..ids.len() { assert bloodpad.platform.TICK_IDS.any({ id => id == ids[i] }) && ids.find_index({ id => id == ids[i] }) == .Some(i) }
+}
+
+test "record: without a hold key it isn't a pass, and says why" {
+    for (keys, want) in [([bloodpad.core.Modifier.LeftCmd], Verdict.Inconclusive), ([HOLD], .Pass)] {
+        let e = RecordExam.new("x")
+        let t = told()
+        hold(mut e, mut t, keys)
+        frame(mut e, mut t, [contact(0.3, 0.1, 0.5, 9.0)])
+        frame(mut e, mut t, [])
+        assert e.judge(Facts {}, mut t.say) == want && has(t, "You never held $HOLD_KEY, so no layer was open") == (want == .Inconclusive)
+    }
+}
+
+test "pressure: clear presses give a line between them" {
+    let e = PressureExam.new()
+    let t = told()
+    // Too short, and two fingers: neither counts.
+    frame(mut e, mut t, [contact(0.5, 0.5, 0.4, 9.0)])
+    frame(mut e, mut t, [])
+    for _ in 0..12u64 { frame(mut e, mut t, [contact(0.2, 0.5, 0.4, 9.0), contact(0.7, 0.5, 0.4, 9.0)]) }
+    frame(mut e, mut t, [])
+    assert has(t, "too short") && has(t, "more than one finger") && e.light.is_empty()
+    // The pointer is moved into place, and a firm finger drags it: neither is a press.
+    for i in 0..40u64 { frame(mut e, mut t, [contact(0.3 + i.to_f64() * 0.005, 0.5, 0.4, 9.0)]) }
+    frame(mut e, mut t, [])
+    assert has(t, "that finger moved") && e.light.is_empty()
+    for i in 0..PRESSES { press(mut e, mut t, 0.4 + i.to_f32() * 0.05, 9.0) }
+    assert has(t, "Now press FIRMLY")
+    // There and back again, 5 mm away in between.
+    for i in 0..40u64 { frame(mut e, mut t, [contact(if i == 20 { 0.55 } else { 0.5 }, 0.5, 2.0, 9.0)]) }
+    frame(mut e, mut t, [])
+    assert e.firm.is_empty()
+    for i in 0..PRESSES { press(mut e, mut t, 1.6 + i.to_f32() * 0.1, 11.0) }
+    assert !e.is_done() && has(t, "Now rest your PALM")
+    for _ in 0..PALMS { press(mut e, mut t, 6.0, 30.0) }
+    assert e.is_done() && e.judge(Facts {}, mut t.say) == .Pass
+    assert has(t, "5 of 5 light and 5 of 5 firm presses are right") && has(t, "firm_on = ") && has(t, "palm_size = 4") && has(t, "palm_width = 20.5")
+    let s = separate(.Size, [0.4, 0.45, 0.5, 0.55, 0.6], [1.6, 1.7, 1.8, 1.9, 2.0])
+    assert s.is_good() && s.wrong == 0 && s.level is .Some(l) && l.on > 0.6 && l.on < 1.6 && l.off < l.on
+}
+
+test "pressure: presses that overlap fail, and too few say nothing" {
+    let e = PressureExam.new()
+    let t = told()
+    for i in 0..PRESSES { press(mut e, mut t, 0.5 + i.to_f32() * 0.3, 9.0) }
+    assert e.judge(Facts {}, mut t.say) == .Inconclusive && has(t, "Too few presses")
+    for i in 0..PRESSES { press(mut e, mut t, 0.6 + i.to_f32() * 0.3, 9.0) }
+    assert e.judge(Facts {}, mut t.say) == .Fail && has(t, "No field tells light from firm")
+    // Light presses that are firmer than the firm ones are no use either.
+    let s = separate(.Force, [5.0, 6.0, 7.0], [1.0, 2.0, 3.0])
+    assert !s.is_good() && s.level is .None && s.gap < 0.0
+    // One firm press among the light ones.
+    let s = separate(.Force, [1.0, 1.0, 1.1, 9.0, 1.0], [8.0, 9.0, 10.0])
+    assert !s.is_good() && s.wrong == 1
+    // Good presses, but a palm looks like a finger.
+    let e = PressureExam.new()
+    for _ in 0..PRESSES { press(mut e, mut t, 0.5, 9.0) }
+    for _ in 0..PRESSES { press(mut e, mut t, 2.0, 11.0) }
+    assert e.judge(Facts {}, mut t.say) == .Inconclusive && has(t, "No palm was measured")
+    for _ in 0..PALMS { press(mut e, mut t, 1.9, 10.0) }
+    assert e.judge(Facts {}, mut t.say) == .Fail && has(t, "a palm is not clearly bigger")
+}
+
+test "rest: frames that keep coming pass, and a silent finger fails" {
+    let e = RestExam.new()
+    let t = told()
+    assert e.judge(Facts {}, mut t.say) == .Inconclusive
+    // Lifted too early, then a finger that slides.
+    for _ in 0..100u64 { frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    assert has(t, "please again")
+    for i in 0..700u64 { frame(mut e, mut t, [contact(0.1 + i.to_f64() * 0.001, 0.5, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    assert !e.is_done() && e.judge(Facts {}, mut t.say) == .Inconclusive
+    for _ in 0..630u64 { frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)]) }
+    assert e.is_done() && e.judge(Facts {}, mut t.say) == .Pass && has(t, "longest wait for one was 8 ms")
+    // Frames stop, and the finger is still there.
+    let e = RestExam.new()
+    for _ in 0..10u64 { frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)]) }
+    e.turn(t.now + 3_000_000_000, mut t.say)
+    assert !e.is_done()
+    e.turn(t.now + 5_000_000_000, mut t.say)
+    assert e.is_done() && e.judge(Facts {}, mut t.say) == .Fail && has(t, "5000 ms")
+    // A gap in the middle counts too.
+    let e = RestExam.new()
+    for i in 0..630u64 {
+        if i == 300 { t.now += 400 * MS }
+        frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)])
+    }
+    assert e.judge(Facts {}, mut t.say) == .Fail && has(t, "408 ms")
+}
+
+test "record: what comes in can be read back, and other keys only count while held" {
+    let e = RecordExam.new("x")
+    let t = told()
+    assert e.judge(Facts {}, mut t.say) == .Inconclusive
+    frame(mut e, mut t, [])
+    e.take(.OtherKey(t.now), mut t.say)
+    hold(mut e, mut t, [HOLD])
+    for i in 0..60u64 { frame(mut e, mut t, [contact(0.95, 0.9 - i.to_f64() * 0.01, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    e.take(.Revoked { why: .Idle, at_ns: t.now + MS }, mut t.say)
+    e.take(.Said(.Tick), mut t.say)
+    hold(mut e, mut t, [])
+    assert e.judge(Facts {}, mut t.say) == .Pass && has(t, "slide volume volume 1 x 0.02") && has(t, "62 frames")
+    assert !e.text.contains("other_key") && e.text.contains("hold_revoked") && e.text.lines()[2].ends_with("keys none")
+    let inputs = bloodpad.core.read_recording(e.text)?
+    let plain = std.text.join([l.clone() for l in e.text.lines() if !l.starts_with("#")], "\n")
+    assert inputs.len() == 66 && bloodpad.core.write_recording(inputs).trim() == plain.trim()
+    // The engine's pressure is the force.
+    assert inputs[3].event is .Frame(contacts) && contacts[0].pressure == 50.0
+    // Each frame with a finger has all numbers of the contact: both of the finger, size, force, density, both widths, angle.
+    let raw = [l.clone() for l in e.text.lines() if l.starts_with("# raw 4 ")]
+    assert raw.len() == 60 && raw[0] == "# raw 4 2 0.5 50.0 0.5 9.0 9.0 0.0"
+    assert e.judge(Facts { dropped: 3 }, mut t.say) == .Inconclusive
+}
+
+test "a recording from before the second number still loads" {
+    let old = "bloodpad-recording 1\n# raw = all numbers of the frame in the next line, for each contact: id size force density major minor angle\n5 keys none\n# raw 3 0.8 56.0 1.6 8.3 7.8 1.5\n9 frame 3 0.08 0.5 0.8 0.8 8.3\n"
+    let inputs = bloodpad.core.read_recording(old)?
+    assert inputs.len() == 2 && inputs[1].event is .Frame(contacts) && contacts[0].id == 3 && contacts[0].size == 0.8
+}
+
+/// One finger that rests, with the numbers that `numbers` gives for each frame: id, path, finger.
+priv fn numbered<E: Exam>(mut e: E, mut t: Told, numbers: [(i32, i32, i32)]) {
+    for (id, path, finger) in numbers {
+        frame(mut e, mut t, [bloodpad.platform.Contact { id, path, finger, ..contact(0.5, 0.5, 0.5, 9.0) }])
+    }
+}
+
+/// The verdict and the line about the numbers, after the finger came with `numbers`.
+priv fn flips_of<E: Exam>(mut e: E, numbers: [(i32, i32, i32)]) -> (Verdict, str) {
+    let t = told()
+    numbered(mut e, mut t, numbers)
+    let verdict = e.judge(Facts { freezes: 1 }, mut t.say)
+    (verdict, std.text.join([l.clone() for l in t.say if l.contains("offset 16")], "\n"))
+}
+
+test "rest, zones and record count the numbers that change, and fail if the engine's id does" {
+    let steady = [(1i32, 7i32, 3i32), (1, 7, 2), (1, 5, 2), (1, 7, 3), (1, 7, 1)]
+    let broken = [(1i32, 7i32, 3i32), (1, 7, 2), (2, 5, 2)]
+    let want = "While one finger stayed down (4 steps), the number at offset 16 changed 2 times, the one at offset 24 3 times, and the engine's id 0 times."
+    for (verdict, line) in [flips_of(mut RestExam.new(), steady), flips_of(mut ZonesExam.new(), steady), flips_of(mut RecordExam.new("x"), steady)] {
+        assert verdict != .Fail && line == want
+    }
+    for (verdict, line) in [flips_of(mut RestExam.new(), broken), flips_of(mut ZonesExam.new(), broken), flips_of(mut RecordExam.new("x"), broken)] {
+        assert verdict == .Fail && line.ends_with("the engine's id 1 times: the engine took one finger for several.")
+    }
+}
+
+test "another finger, a lift or a long wait is no change of a number" {
+    let one = contact(0.3, 0.5, 0.5, 9.0)
+    let other = bloodpad.platform.Contact { id: 2, path: 9, finger: 9, x: 0.5, ..one }
+    let near = bloodpad.platform.Contact { id: 3, path: 8, finger: 8, ..one }
+    for (between, next, ms) in [
+        ([one].to_vec(), other, 8u64), ([], near, 8), ([one, other].to_vec(), near, 8), ([one].to_vec(), near, 60),
+    ] {
+        let f = Flips {}
+        let at = 1000 * MS
+        f.step(at, [one])
+        f.step(at + 8 * MS, between)
+        f.step(at + (8 + ms) * MS, [next])
+        assert f.id == 0 && f.path == 0 && f.finger == 0
+    }
+}
+
+/// Holds the key for a while. The pointer comes back after `freed_ms` because of `why`.
+priv fn limited_hold(mut e: LimitsExam, mut t: Told, finger: bool, freed_ms: u64, why: bloodpad.core.Lease.Reason) {
+    hold(mut e, mut t, [HOLD])
+    e.take(.Said(.Opened("media")), mut t.say)
+    let start = t.now
+    if finger { while t.now + 8 * MS < start + freed_ms * MS { frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)]) } }
+    t.now = start + freed_ms * MS
+    e.take(.Revoked { why, at_ns: t.now }, mut t.say)
+    if finger { frame(mut e, mut t, []) }
+    hold(mut e, mut t, [])
+}
+
+test "limits: in time, too late, too early, not seen" {
+    for (idle_ms, hold_ms, want) in [
+        (3050u64, 8040u64, Verdict.Pass), (3700, 8040, .Fail), (3050, 8600, .Fail), (1500, 8040, .Fail), (3050, 5000, .Fail),
+    ] {
+        let e = LimitsExam.new(3_000_000_000, 8_000_000_000)
+        let t = told()
+        frame(mut e, mut t, [])
+        limited_hold(mut e, mut t, false, idle_ms, .Idle)
+        assert !e.is_done() && has(t, "Step 2") && e.judge(Facts {}, mut t.say) != .Pass
+        limited_hold(mut e, mut t, true, hold_ms, .MaxHold)
+        assert e.is_done() && e.judge(Facts {}, mut t.say) == want
+    }
+    // The user lets go early, or something else ends it.
+    let e = LimitsExam.new(3_000_000_000, 8_000_000_000)
+    let t = told()
+    hold(mut e, mut t, [HOLD])
+    e.take(.Said(.Opened("media")), mut t.say)
+    t.now += 1000 * MS
+    hold(mut e, mut t, [])
+    limited_hold(mut e, mut t, false, 700, .Panic)
+    assert e.judge(Facts {}, mut t.say) == .Inconclusive && has(t, "Other reasons: panic")
+    // It never comes back.
+    hold(mut e, mut t, [HOLD])
+    e.take(.Said(.Opened("media")), mut t.say)
+    e.turn(t.now + 9_000 * MS, mut t.say)
+    assert e.judge(Facts {}, mut t.say) == .Fail && has(t, "longer than allowed")
+    // A lift in between starts the time without a finger again.
+    let e = LimitsExam.new(3_000_000_000, 8_000_000_000)
+    hold(mut e, mut t, [HOLD])
+    e.take(.Said(.Opened("media")), mut t.say)
+    for _ in 0..200u64 { frame(mut e, mut t, [contact(0.5, 0.5, 0.5, 9.0)]) }
+    frame(mut e, mut t, [])
+    e.take(.Revoked { why: .Idle, at_ns: t.now + 3020 * MS }, mut t.say)
+    assert e.idle is .Some(f) && f.took == 3020 * MS && !f.finger
+}
+
+test "the default layout has no problems, and its shapes exist" {
+    let l = default_layout()
+    assert l.problems().is_empty() && l.unknown_shapes(bloodpad.core.ShapeSet.new([]).names()).is_empty()
+}
+
+test "arguments" {
+    for (line, want) in [
+        ("keys", "60"), ("haptics", "60"), ("rest", "30"), ("zones --seconds 180", "180"), ("pressure", "60"), ("limits", "30"), ("limits --full", "100"),
+        ("limits --full --seconds 90", "90"), ("record a.txt --seconds 5", "5"),
+        ("long", "1200"), ("long 10", "600"), ("long 120", "7200"),
+    ] {
+        assert parse_args(line.split_whitespace())? is .Run { seconds, .. } && "$seconds" == want
+    }
+    assert parse_args([])? == .Help && parse_args(["--help"])? == .Help
+    assert parse_args(["faults"])? is .Run { what: .Faults(names), .. } && names.is_empty()
+    assert parse_args(["clicks", "2", "10"])? is .Run { what: .Clicks(names), .. } && names == ["2", "10"]
+    for line in ["keys --seconds", "keys --seconds 4", "keys --seconds 181", "keys --seconds x", "keys --full", "nothing", "record", "record a b", "keys a", "haptics a", "--seconds 5",
+        "long 9", "long 121", "long x", "long 20 20", "long --seconds 60", "faults smoke", "faults kill --seconds 9", "clicks 11", "clicks 1 --full", "--second"] {
+        let bad = false
+        try { let _ = parse_args(line.split_whitespace())? } catch { BadArgs { .. } => bad = true }
+        assert bad
+    }
+}
+
+test "a recording makes its folder inside build, and says elsewhere that it is missing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("build")?
+        make_folder("build/check/new/first.txt", "build")?
+        new_file("build/check/new/first.txt")?
+        make_folder("first.txt", "build")?
+        assert std.sys.Fs.exists("build/check/new")? && !std.sys.Fs.exists("first.txt")?
+        for path in ["elsewhere/first.txt", "build/../other/first.txt", "buildings/first.txt"] {
+            let said = ""
+            try { make_folder(path, "build")? } catch {
+                bloodpad.platform.ControlError.Failed(text) => said = text.clone(),
+                bloodpad.platform.ControlError.NoAccess | bloodpad.platform.ControlError.Used => said = "another problem",
+                std.sys.IoError { kind, .. } => said = kind.message(),
+            }
+            assert said.contains("does not exist. Make it first") && !std.sys.Fs.exists(std.path.parent(path) ?? "")?
+        }
+    }
+}
+
+test "a recording never replaces another one, but an empty file is no recording" {
+    provide { std.sys.MemFs } {
+        new_file("a.txt")?
+        // Stopped before anything was saved.
+        new_file("a.txt")?
+        std.sys.write_text("a.txt", "x")?
+        let refused = false
+        try { new_file("a.txt")? } catch { std.sys.IoError { .. } => refused = true }
+        assert refused && std.sys.Fs.read_text("a.txt")? == "x"
+    }
+}

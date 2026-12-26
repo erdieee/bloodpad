@@ -1,0 +1,258 @@
+/// `pressure`: which number of a contact tells a firm press from a light one, and where the lines for firm and palm go.
+/// Keeps only the highest numbers of each press.
+namespace bloodpad.check
+
+/// The highest value of each of `PRESSURE_FIELDS` during one press.
+@derive(Copy, Eq, std.Show)
+pub struct Peaks { pub values: [f64; 5] = [0.0; 5] }
+
+pub fn Peaks.add(mut p: Peaks, c: bloodpad.platform.Contact) {
+    for i in 0..5u64 {
+        let v = bloodpad.session.PRESSURE_FIELDS[i].of(c)
+        if v > p.values[i] { p.values[i] = v }
+    }
+}
+
+pub fn field_words(f: bloodpad.session.PressureField) -> str {
+    match f {
+        .Size => "size",
+        .Force => "force",
+        .Density => "density",
+        .Major => "width",
+        .Minor => "height",
+    }
+}
+
+/// How well one field tells light from firm.
+@derive(Copy, Eq, std.Show)
+pub struct Separation {
+    pub field: bloodpad.session.PressureField,
+    /// `None` when no line can be drawn.
+    pub level: Option<bloodpad.core.FirmLevel>,
+    /// Presses on the wrong side of the line.
+    pub wrong: u64,
+    /// The gap between the firmest light press and the lightest firm press, as a part of the distance between the
+    /// middles of both. Below 0 when they overlap.
+    pub gap: f64,
+}
+
+/// Less than this is too close for daily use.
+pub const LEAST_GAP: f64 = 0.2
+
+priv fn lowest(xs: Vec<f64>) -> f64 {
+    let out = xs.get(0) ?? 0.0
+    for x in xs { out = std.f64.min(out, x) }
+    out
+}
+
+priv fn highest(xs: Vec<f64>) -> f64 {
+    let out = xs.get(0) ?? 0.0
+    for x in xs { out = std.f64.max(out, x) }
+    out
+}
+
+priv fn median(xs: Vec<f64>) -> f64 {
+    let sorted = xs.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted.get(sorted.len() / 2) ?? 0.0
+}
+
+pub fn separate(field: bloodpad.session.PressureField, light: Vec<f64>, firm: Vec<f64>) -> Separation {
+    let apart = median(firm) - median(light)
+    let gap = if apart > 0.0 { (lowest(firm) - highest(light)) / apart } else { -1.0 }
+    let level = try bloodpad.core.FirmLevel.calibrate(light, firm)
+    match level {
+        .Ok(l) => {
+            let wrong: u64 = 0
+            for x in light { if x >= l.on { wrong += 1 } }
+            for x in firm { if x < l.on { wrong += 1 } }
+            Separation { field, level: .Some(l), wrong, gap }
+        },
+        .Err(_) => Separation { field, level: .None, wrong: light.len() + firm.len(), gap },
+    }
+}
+
+pub fn Separation.is_good(s: Separation) -> bool { s.level is .Some(_) && s.wrong == 0 && s.gap >= LEAST_GAP }
+
+/// A line between fingers and palms, or `None` when they overlap.
+pub fn palm_line(fingers: Vec<f64>, palms: Vec<f64>) -> Option<f64> {
+    if fingers.is_empty() || palms.is_empty() { return .None }
+    let low = highest(fingers)
+    let high = lowest(palms)
+    if high > low * 1.1 { .Some((low + high) / 2.0) } else { .None }
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum Phase { Light, Firm, Palm, Over }
+
+pub const PRESSES: u64 = 5
+pub const PALMS: u64 = 3
+/// A finger that goes further than this moves the pointer, and doesn't press.
+priv const FARTHEST_MM: f64 = 3.0
+/// A shorter touch was no press.
+priv const SHORTEST_NS: u64 = 60 * 1_000_000
+
+pub struct PressureExam {
+    priv light: Vec<Peaks> = []
+    priv firm: Vec<Peaks> = []
+    priv palm: Vec<Peaks> = []
+    /// The press that is going on: when it began, what it reached, and the most contacts at once.
+    priv since: Option<u64> = .None
+    priv peaks: Peaks = Peaks {}
+    priv contacts: u64 = 0
+    /// Where its finger landed, and how far from there it got.
+    priv landed: bloodpad.core.Point = bloodpad.core.Point { x: 0.0, y: 0.0 }
+    priv travel_mm: f64 = 0.0
+}
+
+pub fn PressureExam.new() -> PressureExam { PressureExam {} }
+
+priv fn PressureExam.phase(e: PressureExam) -> Phase {
+    if e.light.len() < PRESSES { return .Light }
+    if e.firm.len() < PRESSES { return .Firm }
+    if e.palm.len() < PALMS { .Palm } else { .Over }
+}
+
+priv fn PressureExam.ask(e: PressureExam) -> str {
+    match e.phase() {
+        .Light => "Now press LIGHTLY $PRESSES times with one finger: touch, wait a moment, lift. Don't click.",
+        .Firm => "Now press FIRMLY $PRESSES times with one finger, until it clicks.",
+        .Palm => "Now rest your PALM on the trackpad $PALMS times, as you would while typing: put it down, wait a moment, lift it.",
+        .Over => "That's all.",
+    }
+}
+
+priv fn peak_words(p: Peaks) -> str {
+    let parts = ["${field_words(bloodpad.session.PRESSURE_FIELDS[i])} ${number(p.values[i], 2)}" for i in 0..5u64]
+    std.text.join(parts, ", ")
+}
+
+priv fn PressureExam.finish(mut e: PressureExam, at_ns: u64, mut say: Vec<str>) {
+    let .Some(since) = e.since else { return }
+    e.since = .None
+    let phase = e.phase()
+    if at_ns.saturating_sub(since) < SHORTEST_NS {
+        say.push("  too short, please again")
+        return
+    }
+    // A palm often is several contacts, which come and go.
+    if e.contacts == 1 && e.travel_mm > FARTHEST_MM {
+        say.push("  that finger moved, so it doesn't count")
+        return
+    }
+    if phase != .Palm && e.contacts > 1 {
+        say.push("  that was more than one finger, please again")
+        return
+    }
+    let words = peak_words(e.peaks)
+    match phase {
+        .Light => {
+            e.light.push(e.peaks)
+            say.push("  light ${e.light.len()} of $PRESSES: $words")
+        },
+        .Firm => {
+            e.firm.push(e.peaks)
+            say.push("  firm ${e.firm.len()} of $PRESSES: $words")
+        },
+        .Palm => {
+            e.palm.push(e.peaks)
+            say.push("  palm ${e.palm.len()} of $PALMS: $words")
+        },
+        .Over => return,
+    }
+    if e.phase() != phase { say.push(e.ask()) }
+}
+
+priv fn column(all: Vec<Peaks>, field: u64) -> Vec<f64> {
+    [p.values[std.num.min(field, 4)] for p in all]
+}
+
+priv fn PressureExam.best(e: PressureExam) -> Option<Separation> {
+    let best: Option<Separation> = .None
+    for i in 0..5u64 {
+        let s = separate(bloodpad.session.PRESSURE_FIELDS[i], column(e.light, i), column(e.firm, i))
+        if !s.is_good() { continue }
+        if best is .Some(b) && b.gap >= s.gap { continue }
+        best = .Some(s)
+    }
+    best
+}
+
+/// Says where the lines for a palm go. False when a palm looks like a finger.
+priv fn PressureExam.judge_palm(e: PressureExam, mut say: Vec<str>) -> bool {
+    let fingers = e.light.clone()
+    fingers.append_copy(e.firm)
+    // Size and width, as in `PRESSURE_FIELDS`.
+    let by_size = palm_line(column(fingers, 0), column(e.palm, 0))
+    let by_width = palm_line(column(fingers, 3), column(e.palm, 3))
+    if by_size is .Some(x) { say.push("  palm_size = ${number(x, 2)}") } else { say.push("  palm_size: a palm is not clearly bigger than a firm finger") }
+    if by_width is .Some(x) { say.push("  palm_width = ${number(x, 1)}") } else { say.push("  palm_width: a palm is not clearly wider than a firm finger") }
+    by_size is .Some(_) || by_width is .Some(_)
+}
+
+impl Exam for PressureExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        say.push("Put the pointer on an empty part of this window: firm presses click there. The pointer is not held in this test.")
+        say.push("Moving the pointer there doesn't count as a press. Only a few numbers for each press are kept.")
+        say.push(e.ask())
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        if news is .Frame { at_ns, contacts } {
+            if contacts.is_empty() {
+                e.finish(at_ns, mut say)
+                return
+            }
+            let at = bloodpad.core.Point { x: contacts[0].x, y: contacts[0].y }
+            if e.since is .None {
+                e.since = .Some(at_ns)
+                e.peaks = Peaks {}
+                e.contacts = 0
+                e.landed = at
+                e.travel_mm = 0.0
+            }
+            e.travel_mm = std.f64.max(e.travel_mm, distance_mm(e.landed, at))
+            e.contacts = std.num.max(e.contacts, contacts.len())
+            for c in contacts { e.peaks.add(c) }
+        }
+    }
+    fn is_done(e: Self) -> bool { e.phase() == .Over }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let most = bloodpad.core.LEAST_PRESSES
+        if e.light.len() < most || e.firm.len() < most {
+            say.push("Too few presses: ${e.light.len()} light and ${e.firm.len()} firm. It takes at least $most of each.")
+            return settle(facts, .Inconclusive, mut say)
+        }
+        say.push("Light against firm (a gap below ${number(LEAST_GAP, 1)} is too close):")
+        for i in 0..5u64 {
+            let light = column(e.light, i)
+            let firm = column(e.firm, i)
+            let s = separate(bloodpad.session.PRESSURE_FIELDS[i], light, firm)
+            say.push("  ${field_words(s.field)}: light ${number(lowest(light), 2)} to ${number(highest(light), 2)}, firm ${number(lowest(firm), 2)} to ${number(highest(firm), 2)}, gap ${number(s.gap, 2)}, ${s.wrong} on the wrong side")
+        }
+        // The settings as they are.
+        let now = bloodpad.core.Settings {}
+        let used = bloodpad.session.PRESSURE_FIELDS.find_index({ f => f == bloodpad.session.PRESSURE }) ?? 0
+        let light = column(e.light, used)
+        let firm = column(e.firm, used)
+        let right_light: u64 = 0
+        let right_firm: u64 = 0
+        for x in light { if x < now.firm.on { right_light += 1 } }
+        for x in firm { if x >= now.firm.on { right_firm += 1 } }
+        say.push("With today's settings (${field_words(bloodpad.session.PRESSURE)} from ${number(now.firm.on, 2)}): $right_light of ${light.len()} light and $right_firm of ${firm.len()} firm presses are right.")
+        let best = e.best()
+        if best is .Some(s) && s.level is .Some(level) {
+            say.push("Best field: ${field_words(s.field)}. Suggested settings:")
+            say.push("  firm_on = ${number(level.on, 3)}")
+            say.push("  firm_off = ${number(level.off, 3)}")
+        } else {
+            say.push("No field tells light from firm well enough.")
+        }
+        if e.palm.is_empty() {
+            say.push("No palm was measured.")
+            return settle(facts, if best is .None { .Fail } else { .Inconclusive }, mut say)
+        }
+        let palm_works = e.judge_palm(mut say)
+        if best is .None || !palm_works { return settle(facts, .Fail, mut say) }
+        settle(facts, if e.palm.len() >= PALMS { .Pass } else { .Inconclusive }, mut say)
+    }
+}

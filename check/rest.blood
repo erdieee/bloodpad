@@ -1,0 +1,72 @@
+/// `rest`: whether frames keep coming while a finger lies still. The engine gives a touch up after `Settings.lost_ns`
+/// without a frame, so it relies on that.
+namespace bloodpad.check
+
+pub const REST_NS: u64 = 5_000_000_000
+/// A finger that went further than this didn't rest.
+priv const STILL_MM: f64 = 3.0
+
+@derive(Copy)
+priv struct Rest { start: u64, last: u64, at: bloodpad.core.Point, frames: u64, longest: u64 }
+
+pub struct RestExam {
+    priv now: Option<Rest> = .None
+    /// The longest wait between two frames, and how many there were, in a rest of 5 s.
+    priv found: Option<(u64, u64)> = .None
+    priv best_ns: u64 = 0
+    priv flips: Flips = Flips {}
+}
+
+pub fn RestExam.new() -> RestExam { RestExam {} }
+
+priv fn distance_mm(a: bloodpad.core.Point, b: bloodpad.core.Point) -> f64 {
+    let s = bloodpad.core.Settings {}
+    std.f64.hypot((a.x - b.x) * s.pad_width_mm, (a.y - b.y) * s.pad_height_mm)
+}
+
+impl Exam for RestExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        say.push("Put ONE finger on the trackpad and keep it completely still for ${seconds(REST_NS)}. I'll say when it's enough.")
+        say.push("The pointer is not held in this test.")
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        if news is .Frame { at_ns, contacts } {
+            e.flips.step(at_ns, contacts)
+            if e.found is .Some(_) { return }
+            if contacts.len() != 1 {
+                if e.now is .Some(r) && r.longest < REST_NS { say.push("  lifted or joined after ${seconds(at_ns.saturating_sub(r.start))}; please again, with one finger") }
+                e.now = .None
+                return
+            }
+            let at = bloodpad.core.Point { x: contacts[0].x, y: contacts[0].y }
+            let rest = e.now ?? Rest { start: at_ns, last: at_ns, at, frames: 0, longest: 0 }
+            // Landing moves the middle of a finger a little, and that isn't held against it.
+            if distance_mm(rest.at, at) > STILL_MM { rest = Rest { start: at_ns, last: at_ns, at, frames: 0, longest: 0 } }
+            rest.frames += 1
+            rest.longest = std.num.max(rest.longest, at_ns.saturating_sub(rest.last))
+            rest.last = at_ns
+            e.now = .Some(rest)
+        }
+    }
+    fn turn(mut e: Self, now: u64, mut say: Vec<str>) {
+        let .Some(rest) = e.now else { return }
+        if e.found is .Some(_) { return }
+        // A lift always sends a frame, so without one the finger is still there.
+        let long = now.saturating_sub(rest.start)
+        e.best_ns = std.num.max(e.best_ns, long)
+        if long < REST_NS { return }
+        e.found = .Some((std.num.max(rest.longest, now.saturating_sub(rest.last)), rest.frames))
+        say.push("Thank you, that's enough.")
+    }
+    fn is_done(e: Self) -> bool { e.found is .Some(_) }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let .Some((longest, frames)) = e.found else {
+            say.push("No finger lay still long enough. The longest was ${seconds(e.best_ns)}.")
+            return settle(facts, e.flips.judge(.Inconclusive, mut say), mut say)
+        }
+        let limit = bloodpad.core.Settings {}.lost_ns
+        say.push("$frames frames in ${seconds(REST_NS)}. The longest wait for one was ${longest / MS} ms; more than ${limit / MS} ms would end a touch.")
+        if longest > limit { say.push("So a finger that lies still is lost. lost_ns has to change.") }
+        settle(facts, e.flips.judge(if longest > limit { .Fail } else { .Pass }, mut say), mut say)
+    }
+}

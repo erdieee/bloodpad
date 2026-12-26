@@ -1,0 +1,80 @@
+/// `haptics`: several kinds of haptic tick side by side, so that somebody who feels them can say how strong each one is.
+namespace bloodpad.check
+
+/// The kinds to compare, by their ids in macOS's table. Not in the order of their strength, so that nobody just says A, B, C, D.
+/// The others are left out: by that table 1 is much like 3, 2 like 4, and 16 like 15.
+priv const CANDIDATES: [(str, u32); 5] = [("A", 4), ("B", 6), ("C", 3), ("D", 15), ("E", 5)]
+
+/// One slider for each kind, from left to right over the whole trackpad. It opens with the key of the default layout.
+pub fn strips() -> bloodpad.core.Layout {
+    let l = default_layout()
+    let count = CANDIDATES.len().to_f64()
+    let zones = [
+        bloodpad.core.Zone {
+            name: CANDIDATES[i].0.clone(), kind: .Slider, rect: bloodpad.core.Rect { x: i.to_f64() / count, y: 0.0, w: 1.0 / count, h: 1.0 },
+            controls: .Some(.Scroll), step: 0.08, fine: false,
+        } for i in 0..CANDIDATES.len()
+    ]
+    let hold = [k for k in l.layers[0].hold]
+    l.layers = [bloodpad.core.Layer { name: "strips", hold, zones, shapes: [] }]
+    l.macros = []
+    l
+}
+
+pub struct HapticsExam {
+    /// Ticks of each strip.
+    priv ticks: [u64; 5] = [0; 5]
+    /// The strip that slid last.
+    priv now: u64 = 0
+    /// The strips under the fingers, as last said.
+    priv under: str = ""
+}
+
+pub fn HapticsExam.new() -> HapticsExam { HapticsExam {} }
+
+impl Exam for HapticsExam {
+    fn layout(e: Self) -> bloodpad.core.Layout { strips() }
+    fn ticks(e: Self) -> Vec<u32> { [id for (_, id) in CANDIDATES] }
+    fn intro(e: Self, mut say: Vec<str>) {
+        let keys = std.text.join([key_words(k) for k in default_layout().layers[0].hold], " + ")
+        say.push("Put the pointer on an empty part of this window.")
+        say.push("Hold $keys. The pointer has to stand still while you hold it.")
+        say.push("The trackpad now has five strips side by side: A is at the left edge, then B, C, D, and E at the right edge.")
+        say.push("Slide one finger slowly up and down in each. All of them tick, but not alike. Go back and forth to compare them.")
+        say.push("Then say for each letter how it felt: nothing, light, medium or strong. Letters may feel the same.")
+        say.push("Nothing is changed or opened.")
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        match news {
+            .Said(said) => match said {
+                .Opened(_) => say.push("the strips are there: the pointer is held"),
+                .Closed { reason, .. } => say.push("the strips are gone: ${closing_words(reason)}"),
+                .Slid { zone, .. } => {
+                    for i in 0..CANDIDATES.len() { if CANDIDATES[i].0 == zone { e.now = i } }
+                },
+                .Tick => e.ticks[e.now] += 1,
+                .Pressed { .. } | .StrokeStarted(_) | .StrokeEnded { .. } => {},
+            },
+            .Revoked { why, at_ns: _ } => say.push("the pointer was let go: ${why.text()}"),
+            .Frame { .. } | .Keys { .. } | .OtherKey(_) => {},
+        }
+    }
+    fn seen(mut e: Self, p: bloodpad.session.Picture, layer: Option<bloodpad.core.Layer>, mut say: Vec<str>) {
+        let names: Vec<str> = []
+        if layer is .Some(l) {
+            for t in p.touches { if t.zone is .Some(i) && i < l.zones.len() { names.push(l.zones[i].name.clone()) } }
+        }
+        let under = std.text.join(names, ", ")
+        if under != e.under && !under.is_empty() { say.push("  finger on $under") }
+        e.under = under
+    }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let rows = ["${CANDIDATES[i].0} ${e.ticks[i]}" for i in 0..CANDIDATES.len()]
+        say.push("Ticks: ${std.text.join(rows, ", ")}.")
+        let missing = [CANDIDATES[i].0.clone() for i in 0..CANDIDATES.len() if e.ticks[i] == 0]
+        if !missing.is_empty() { say.push("Not tried: ${std.text.join(missing, ", ")}.") }
+        say.push("Only you can say: how strong did each letter feel?")
+        say.push("For the log: ${std.text.join(["$name is tick $id" for (name, id) in CANDIDATES], ", ")}.")
+        settle(facts, if missing.is_empty() { .Pass } else { .Inconclusive }, mut say)
+    }
+}

@@ -1,0 +1,39 @@
+/// The default layout, as in `docs/samples/layout.toml`.
+namespace bloodpad.check
+
+/// The key that holds the pointer in all commands, and its names for the user. Whoever changes it changes all four lines, the
+/// samples in docs/samples, and the numbers of this key in `run_tests.blood`.
+pub const HOLD: bloodpad.core.Modifier = .LeftOption
+pub const HOLD_KEY: str = "left Option"
+pub const HOLD_LOUD: str = "LEFT OPTION"
+/// What a click that isn't blocked does while this key is held. Whole sentences.
+pub const HOLD_CLICK: str = "With left Option held, a click on a link may download what it leads to, and a click into another app may hide the one you came from."
+
+priv fn button(name: str, x: f64, w: f64, press: bloodpad.core.Press, key: bloodpad.core.MediaKey) -> bloodpad.core.Zone {
+    bloodpad.core.Zone { name: name.clone(), kind: .Button, rect: bloodpad.core.Rect { x, y: 0.0, w, h: 0.18 }, press, action: .Some(.Media(key)) }
+}
+
+priv fn slider(name: str, x: f64, control: bloodpad.core.Control) -> bloodpad.core.Zone {
+    bloodpad.core.Zone { name: name.clone(), kind: .Slider, rect: bloodpad.core.Rect { x, y: 0.0, w: 0.1, h: 1.0 }, controls: .Some(control) }
+}
+
+pub fn default_layout() -> bloodpad.core.Layout {
+    let zones: Vec<bloodpad.core.Zone> = [
+        slider("brightness", 0.0, .Brightness),
+        slider("volume", 0.9, .Volume),
+        button("previous", 0.0, 0.33, .Any, .Previous),
+        button("play_pause", 0.33, 0.34, .Light, .PlayPause),
+        button("next", 0.67, 0.33, .Any, .Next),
+        bloodpad.core.Zone { name: "draw_here", kind: .Draw, rect: bloodpad.core.Rect { x: 0.2, y: 0.2, w: 0.6, h: 0.8 } },
+    ]
+    let shapes: Vec<bloodpad.core.Shape> = [
+        bloodpad.core.Shape { shape: "circle", action: .OpenApp("Safari") },
+        bloodpad.core.Shape { shape: "check", action: .Macro("new_note") },
+    ]
+    bloodpad.core.Layout {
+        version: 1,
+        layers: [bloodpad.core.Layer { name: "media", hold: [HOLD], zones, shapes }],
+        apps: [],
+        macros: [bloodpad.core.Macro { name: "new_note", timeout_ms: 3000, steps: [.Run(.OpenApp("Notes")), .Wait(400), .IfApp { app: "com.apple.Notes", action: .Keys("cmd+n") }] }],
+    }
+}

@@ -1,0 +1,136 @@
+/// `keys`: which hold keys the Mac reports, and whether left and right are told apart.
+namespace bloodpad.check
+
+@derive(Copy)
+priv struct KeyCount { downs: u64 = 0, ups: u64 = 0 }
+
+pub struct KeysExam {
+    priv counts: Vec<KeyCount>
+    priv held: bloodpad.core.Mods = bloodpad.core.Mods.none()
+    /// Every set of two or more keys that was held.
+    priv together: Vec<bloodpad.core.Mods> = []
+    priv others: u64 = 0
+}
+
+pub fn KeysExam.new() -> KeysExam { KeysExam { counts: [KeyCount {} for _ in bloodpad.core.MODIFIERS] } }
+
+/// Fewer looks at a held key than this prove nothing. There are about ten in a second.
+priv const LEAST_LOOKS: u64 = 3
+
+/// The built-in keyboards of MacBooks have no right Ctrl, so it doesn't have to be seen.
+priv const MAY_BE_ABSENT: bloodpad.core.Modifier = .RightCtrl
+
+/// More would make the table unreadable.
+priv const MOST_SETS: u64 = 20
+
+/// The report about the same key.
+priv fn report_of(facts: Facts, key: bloodpad.core.Modifier) -> bloodpad.platform.KeyReport {
+    for i in 0..9u64 {
+        if bloodpad.session.mods_of(bloodpad.platform.HoldSet { bits: (1u64 << i).to_u16() }) == bloodpad.core.Mods.of([key]) { return facts.keys.get(i) ?? bloodpad.platform.KeyReport {} }
+    }
+    bloodpad.platform.KeyReport {}
+}
+
+/// CGEventFlags are easier to look up in hexadecimal.
+priv fn hex(flags: u64) -> str {
+    let out = "0x"
+    out.push_hex_u64(flags, 6)
+    out
+}
+
+priv fn source_words(key: bloodpad.core.Modifier, r: bloodpad.platform.KeyReport) -> str {
+    let down = if r.down_flags == 0 { "never down" } else { "down ${hex(r.down_flags)}" }
+    let up = if r.up_flags == 0 { "never up" } else { "up ${hex(r.up_flags)}" }
+    let looks = if r.looks == 0 { "no looks" } else { "in the flags ${r.in_flags} of ${r.looks}, in the key state ${r.in_state} of ${r.looks}, last flags ${hex(r.hid_flags)}" }
+    "  ${key_words(key)}: events $down, $up; hardware $looks; let go without a key-up ${r.released} times"
+}
+
+impl Exam for KeysExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        say.push("Hold each of these keys down for about 1 second, one after the other: left and right Cmd, Option, Shift and Ctrl, and fn.")
+        say.push("MacBooks have no right Ctrl key. That is normal and doesn't count against the result.")
+        say.push("Then hold two together, for example fn and left Option. The pointer is not held in this test.")
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        match news {
+            .Keys { held, at_ns: _ } => {
+                for i in 0..bloodpad.core.MODIFIERS.len() {
+                    let key = bloodpad.core.MODIFIERS[i]
+                    if held.contains(key) == e.held.contains(key) || i >= e.counts.len() { continue }
+                    if held.contains(key) {
+                        e.counts[i].downs += 1
+                        say.push("${key_words(key)} pressed")
+                    } else {
+                        e.counts[i].ups += 1
+                        say.push("${key_words(key)} released")
+                    }
+                }
+                e.held = held
+                let count: u64 = 0
+                for key in bloodpad.core.MODIFIERS { if held.contains(key) { count += 1 } }
+                if count > 1 && !e.together.contains(held) && e.together.len() < MOST_SETS {
+                    e.together.push(held)
+                    say.push("  together: ${held_words(held)}")
+                }
+            },
+            .OtherKey(_) => {
+                e.others += 1
+                say.push("  a key that is no hold key was pressed (which one is not known)")
+            },
+            .Revoked { .. } | .Frame { .. } | .Said(_) => {},
+        }
+    }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let missing: Vec<str> = []
+        let stuck: Vec<str> = []
+        let dropped: Vec<str> = []
+        let brief: Vec<str> = []
+        let is_unread = false
+        say.push("key            pressed  released")
+        for i in 0..bloodpad.core.MODIFIERS.len() {
+            let key = bloodpad.core.MODIFIERS[i]
+            let c = e.counts.get(i) ?? KeyCount {}
+            let row = key_words(key)
+            while row.len() < 15 { row.push(" ") }
+            row.push(if c.downs > 0 { "${c.downs}" } else if key == MAY_BE_ABSENT { "never seen (normal on a MacBook)" } else { "never seen" })
+            if c.downs > 0 {
+                while row.len() < 24 { row.push(" ") }
+                row.push("${c.ups}")
+            }
+            say.push(row)
+            if c.downs == 0 && key != MAY_BE_ABSENT { missing.push(key_words(key)) }
+            if c.downs != c.ups { stuck.push(key_words(key)) }
+            let r = report_of(facts, key)
+            if r.released > 0 {
+                dropped.push(key_words(key))
+                // One look can fall between a key-up and its event; most of them can't.
+                if r.in_flags * 2 < r.looks { is_unread = true }
+            } else if c.downs > 0 && r.looks < LEAST_LOOKS {
+                brief.push(key_words(key))
+            }
+        }
+        say.push("What each source said while the key was down (event flags; then how many looks at the hardware showed the key):")
+        for key in bloodpad.core.MODIFIERS {
+            let r = report_of(facts, key)
+            if r.events > 0 { say.push(source_words(key, r)) }
+        }
+        say.push(if e.together.is_empty() { "Together: none" } else { "Together: ${std.text.join([held_words(m) for m in e.together], "; ")}" })
+        if facts.odd_keys > 0 {
+            say.push("${facts.odd_keys} times the Mac named one key but showed another one as changed.")
+            return settle(facts, .Fail, mut say)
+        }
+        if !dropped.is_empty() {
+            say.push("Let go although no key-up came: ${std.text.join(dropped, ", ")}. Bloodpad would end the hold too early with it.")
+            say.push(if is_unread { "The hardware's flags didn't show the key while it was down." } else { "That can happen once by chance. Please run this again." })
+        }
+        if !brief.is_empty() { say.push("Held too briefly to tell: ${std.text.join(brief, ", ")}. Please hold each key for about 1 second.") }
+        if !missing.is_empty() {
+            say.push("Never seen: ${std.text.join(missing, ", ")}. If you did press one of them, that is a fault: please say so.")
+        }
+        if !stuck.is_empty() { say.push("Still down at the end: ${std.text.join(stuck, ", ")}. If you had let go, that is a fault: please say so.") }
+        if e.together.is_empty() { say.push("No two keys were held together.") }
+        if is_unread { return settle(facts, .Fail, mut say) }
+        let is_whole = missing.is_empty() && stuck.is_empty() && dropped.is_empty() && brief.is_empty() && !e.together.is_empty()
+        settle(facts, if is_whole { .Pass } else { .Inconclusive }, mut say)
+    }
+}

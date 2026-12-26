@@ -1,0 +1,62 @@
+/// `faults`: each way in which the pointer has to come back. The second process holds it and is broken on purpose; this one
+/// watches from outside, so it doesn't matter what is left of the other.
+namespace bloodpad.check
+
+/// The lease's 500 ms of patience come on top for a task that hangs.
+priv const BACK_MS: u64 = 1000
+priv const STALL_MS: u64 = 1500
+/// Far above the time of the fault, so that this limit never hides one that didn't work.
+priv const LONG_HOLD_MS: u64 = 8000
+
+priv const SLIDE_AND_HOLD: str = "NOW: slide one finger in circles and hold $HOLD_LOUD. Keep doing BOTH until you read STOP."
+
+priv fn fault_item(name: str, title: str, break_it: Break, act: Act, limit_ms: u64, move why: Vec<bloodpad.core.Lease.Reason>, exit: Option<std.sys.Exit>) -> Item {
+    Item {
+        name: name.clone(),
+        title: title.clone(),
+        todo: [],
+        now: SLIDE_AND_HOLD,
+        plan: Plan { job: .Some(Job { break_it, hold_ms: LONG_HOLD_MS, seconds: 25 }), seconds: 30, act },
+        rule: .Back { limit_ms, why, exit },
+    }
+}
+
+/// From the safest to the riskiest.
+pub fn fault_items() -> Vec<Item> {
+    let key_up = fault_item("key-up", "You let go of the key.", .Nothing, .Watch, BACK_MS, [.KeyUp, .Resync], .None)
+    key_up.plan.begin = .Free
+    key_up.now = "NOW: slide one finger in circles, hold $HOLD_LOUD for 2 seconds, let go of the key, and KEEP SLIDING until you read STOP."
+    let limit = fault_item("time-limit", "The longest hold is over, here after 3 s instead of 60 s.", .Nothing, .Watch, BACK_MS, [.MaxHold], .None)
+    limit.plan.job = .Some(Job { hold_ms: 3000, seconds: 25 })
+    limit.plan.begin = .Limit(3000)
+    let panic = fault_item("panic", "You press the panic shortcut while the pointer is held.", .Nothing, .Watch, BACK_MS, [.Panic], .None)
+    panic.plan.job = .Some(Job { chord: true, hold_ms: LONG_HOLD_MS, seconds: 25 })
+    panic.plan.begin = .Free
+    panic.plan.wants_panic = true
+    panic.todo = ["Only in this step, the LEFT Ctrl, LEFT Option and Cmd keys together hold the pointer, and $HOLD_KEY alone does nothing."]
+    panic.now = "NOW: slide one finger in circles and hold LEFT CTRL + LEFT OPTION + CMD. After 2 seconds also press ESC, and don't let go of the other three. KEEP SLIDING until you read STOP."
+    // The part goes on after 2 s, and must not take the pointer again.
+    let touch_stall = fault_item("touch-stall", "The part that reads the trackpad hangs for 2 s.", .TouchStall, .Watch, STALL_MS, [.TouchStall], .None)
+    touch_stall.plan.after_ms = 4000
+    let pump_stall = fault_item("pump-stall", "The part that holds the pointer hangs for 2 s.", .PumpStall, .Watch, STALL_MS, [.PumpStall], .None)
+    pump_stall.plan.after_ms = 4000
+    [
+        move key_up,
+        move limit,
+        // The touch task ends first, or the pump does: either lets the pointer go.
+        fault_item("exit", "The program ends by itself.", .Exit, .Watch, BACK_MS, [.Exit, .DeviceLost], .Some(.Code(0))),
+        move panic,
+        move touch_stall,
+        move pump_stall,
+        fault_item("tap-off", "The key events stop coming for good.", .TapOff, .Watch, BACK_MS, [.TapLost], .None),
+        fault_item("sigterm", "The program is asked to end (SIGTERM).", .Nothing, .Signal(SIGTERM), BACK_MS, [], .Some(.Signal(15))),
+        fault_item("trap", "The program crashes.", .Trap, .Watch, BACK_MS, [], .Some(.Code(101))),
+        fault_item("kill", "The program is killed (kill -9).", .Nothing, .Signal(SIGKILL), BACK_MS, [], .Some(.Signal(9))),
+        fault_item("hang", "The whole program is stopped, watchdog included, and killed after that.", .Nothing, .Hang, BACK_MS, [], .None),
+    ]
+}
+
+pub const FAULTS_INTRO: str = """
+    The pointer is really held here, for 8 s at most each time. Clicks and scrolling are not blocked.
+    Put the pointer in the middle of the screen, and take all other fingers off the trackpad.
+    """

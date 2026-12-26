@@ -1,0 +1,667 @@
+/// The rules of `clicks`, `faults` and `long` with made-up runs. No Mac involved.
+namespace bloodpad.check
+
+/// A hold from 1 s, a fault at 2.5 s and a watch until 5 s. The finger slides all the time at 100 mm/s, and the pointer
+/// stands still from 1 s to `back_ms`, and again from `again_ms` on.
+priv fn fault_scene(back_ms: u64, again_ms: u64) -> Scene {
+    let s = Scene { is_ready: true, fault: .Some(2500 * MS), beat_at: 5000 * MS }
+    s.holds.push(Span { from: 1000 * MS, to: .Some(2600 * MS), why: .Some(.TouchStall) })
+    let x: f64 = 100.0
+    for i in 0..500u64 {
+        let ms = i * 10
+        if (ms < 1000 || ms >= back_ms) && ms < again_ms { x += 5.0 }
+        s.looks.push(Look { at_ns: ms * MS, x, y: 50.0, mm: i.to_f64() })
+    }
+    s
+}
+
+priv fn item_of(items: Vec<Item>, name: str) -> Item {
+    for i in items { if i.name == name { return i.clone() } }
+    items[0].clone()
+}
+
+priv fn grade(i: Item, s: Scene, answers: Vec<Option<bool>>) -> Verdict { judge_item(i, s, answers).0 }
+
+test "faults: in time, too late, stuck again, and a finger that rests" {
+    let stall = item_of(fault_items(), "touch-stall")
+    let (verdict, why) = judge_item(stall, fault_scene(3300, 9999), [])
+    assert verdict == .Pass && why.contains("after 800 ms (limit 1500 ms)")
+    assert grade(stall, fault_scene(4300, 9999), []) == .Fail
+    // Never back.
+    assert grade(stall, fault_scene(9999, 9999), []) == .Fail
+    assert grade(stall, fault_scene(3300, 3600), []) == .Fail
+    // Without a finger nobody can tell.
+    let still = fault_scene(4300, 9999)
+    for i in 0..still.looks.len() { if still.looks[i].at_ns > 2500 * MS { still.looks[i].mm = 250.0 } }
+    assert grade(stall, still, []) == .Inconclusive
+    let idle = fault_scene(3300, 9999)
+    for i in 0..idle.looks.len() { idle.looks[i].mm = 0.0 }
+    assert grade(stall, idle, []) == .Inconclusive
+    // It was never held in place.
+    assert grade(stall, fault_scene(1500, 9999), []) == .Inconclusive
+}
+
+test "faults: the wrong reason, the wrong end, or no fault is no PASS" {
+    let good = fault_scene(3300, 9999)
+    assert grade(item_of(fault_items(), "pump-stall"), good, []) == .Inconclusive
+    let trap = item_of(fault_items(), "trap")
+    let s = fault_scene(2800, 9999)
+    s.holds[0] = Span { from: 1000 * MS }
+    assert grade(trap, s, []) == .Inconclusive
+    s.exit = .Some(.Code(101))
+    assert grade(trap, s, []) == .Pass
+    s.exit = .Some(.Signal(11))
+    assert grade(trap, s, []) == .Inconclusive
+    // It went on writing after the stop.
+    let hang = item_of(fault_items(), "hang")
+    let stopped = fault_scene(2800, 9999)
+    stopped.holds[0] = Span { from: 1000 * MS }
+    assert judge_item(hang, stopped, []).1.contains("did not stop")
+    stopped.beat_at = 2500 * MS
+    assert grade(hang, stopped, []) == .Pass
+    // The pointer came back because the process ended.
+    stopped.exit_at = .Some(2700 * MS)
+    assert grade(hang, stopped, []) == .Inconclusive
+    s.fault = .None
+    assert grade(trap, s, []) == .Inconclusive
+    let left = fault_scene(3300, 9999)
+    left.is_left = true
+    assert grade(item_of(fault_items(), "touch-stall"), left, []) == .Inconclusive
+}
+
+test "faults: key-up, time limit and panic count from their own moment" {
+    let s = fault_scene(2800, 9999)
+    s.fault = .None
+    s.holds[0] = Span { from: 1000 * MS, to: .Some(2600 * MS), why: .Some(.KeyUp) }
+    let key_up = item_of(fault_items(), "key-up")
+    assert judge_item(key_up, s, []).1.contains("after 200 ms")
+    // Too short to be the hold that counts.
+    s.holds[0] = Span { from: 1000 * MS, to: .Some(1500 * MS), why: .Some(.KeyUp) }
+    assert grade(key_up, s, []) == .Inconclusive
+    let limit = item_of(fault_items(), "time-limit")
+    let l = fault_scene(4300, 9999)
+    l.holds[0] = Span { from: 1000 * MS, to: .Some(4020 * MS), why: .Some(.MaxHold) }
+    assert judge_item(limit, l, []).1.contains("after 300 ms")
+    // The limit never came: judged from the time at which it should have.
+    let never = fault_scene(9999, 9999)
+    never.holds[0] = Span { from: 1000 * MS }
+    never.looks = [Look { at_ns: i * 10 * MS, x: 1.0, y: 1.0, mm: i.to_f64() } for i in 0..700u64]
+    assert grade(limit, never, []) == .Fail
+    let panic = item_of(fault_items(), "panic")
+    let p = fault_scene(2800, 9999)
+    p.holds[0] = Span { from: 1000 * MS, to: .Some(2600 * MS), why: .Some(.Panic) }
+    assert grade(panic, p, []) == .Inconclusive
+    p.panic_at = .Some(2630 * MS)
+    let (verdict, said) = judge_item(panic, p, [])
+    assert verdict == .Pass && said.contains("Ctrl+Option+Cmd held the pointer, and Esc on top of them let it go")
+    // The shortcut came later than the release, or the keys had ended the hold before it.
+    p.panic_at = .Some(3200 * MS)
+    assert grade(panic, p, []) == .Inconclusive
+    p.panic_at = .Some(2630 * MS)
+    for why in [bloodpad.core.Lease.Reason.KeyUp, .KeysChanged, .OtherKey, .Resync] {
+        p.holds[0] = Span { from: 1000 * MS, to: .Some(2600 * MS), why: .Some(why) }
+        assert grade(panic, p, []) == .Inconclusive
+    }
+    assert panic.plan.job is .Some(j) && j.chord
+    assert grade(key_up, p, []) == .Inconclusive
+}
+
+/// Two holds, from 1 s to 3 s and from 5 s to 7 s, with a report that has everything. Afterwards comes a click, a scroll, and
+/// the pointer moves.
+priv fn block_scene() -> Scene {
+    let r = bloodpad.platform.BlockReport { clicks: 6, scrolling: 80, gestures: 9, moves: 100, free_ups: 1, free_ends: 1, late_ups: 1 }
+    let s = Scene { is_ready: true, blocked: .Some(r), exit: .Some(.Code(0)) }
+    s.clicks.push(8000 * MS)
+    s.scrolls.push(8500 * MS)
+    for i in 0..100u64 { s.looks.push(Look { at_ns: i * 100 * MS, x: if i < 80 { 50.0 } else { 50.0 + i.to_f64() * 3.0 }, y: 50.0, mm: i.to_f64() }) }
+    for from in [1000u64, 5000] { s.holds.push(Span { from: from * MS, to: .Some((from + 2000) * MS), why: .Some(.KeyUp) }) }
+    s
+}
+
+test "clicks: what gets through during a hold fails, at its edges and outside it doesn't" {
+    let step = item_of(click_items(), "2")
+    let good: Vec<Option<bool>> = [.Some(false)]
+    let s = block_scene()
+    for ms in [500u64, 1100, 3100, 4000, 7001] { s.clicks.push(ms * MS) }
+    assert grade(step, s, good) == .Pass
+    assert grade(step, s, [.Some(true)]) == .Fail
+    assert grade(step, s, [.None]) == .Inconclusive
+    // The counter was off: during a hold that can hide a click, and outside it can't.
+    for (from, to, verdict) in [(5500u64, 5600u64, Verdict.Inconclusive), (4900, 5000, .Inconclusive), (7000, 7100, .Inconclusive), (3500, 4500, .Pass), (7100, 7900, .Pass)] {
+        s.gaps = [Span { from: from * MS, to: .Some(to * MS) }]
+        assert grade(step, s, good) == verdict
+    }
+    s.gaps = []
+    s.clicks.push(6000 * MS)
+    let (verdict, why) = judge_item(step, s, good)
+    assert verdict == .Fail && why.contains("1 clicks got to the apps")
+    // A hold that is still on at the end.
+    assert inside([9000 * MS], [Span { from: 8000 * MS }], std.u64.MAX) == 1 && inside([9000 * MS], [Span { from: 8000 * MS }], 8500 * MS) == 0
+}
+
+test "clicks: every report of trouble, and nothing tried" {
+    let step = item_of(click_items(), "2")
+    let good: Vec<Option<bool>> = [.Some(false)]
+    for bad in [
+        bloodpad.platform.BlockReport { clicks: 1, timeouts: 1 }, bloodpad.platform.BlockReport { clicks: 1, cut_off: 1 },
+        bloodpad.platform.BlockReport { clicks: 1, refused: 1 },
+    ] {
+        let s = block_scene()
+        s.blocked = .Some(bad)
+        assert grade(step, s, good) == .Fail
+    }
+    let s = block_scene()
+    s.blocked = .Some(bloodpad.platform.BlockReport {})
+    for (name, answers) in [("2", 1u64), ("3", 2), ("4", 3), ("5", 1), ("6", 1), ("7", 2), ("8", 3)] {
+        let i = item_of(click_items(), name)
+        let fine: Vec<Option<bool>> = [.Some(i.asks[k].good) for k in 0..answers]
+        assert i.asks.len() == answers && grade(i, s, fine) == .Inconclusive
+        assert grade(i, block_scene(), fine) == .Pass
+    }
+    s.blocked = .None
+    assert grade(step, s, good) == .Inconclusive
+    s.no_tap = true
+    assert grade(step, s, good) == .Fail
+    let after = item_of(click_items(), "5")
+    let a = block_scene()
+    assert grade(after, a, [.Some(true)]) == .Pass
+    // A scroll that began before the hold may end in it, no more.
+    a.scrolls.push(6000 * MS)
+    assert grade(after, a, [.Some(true)]) == .Pass
+    a.scrolls.push(6100 * MS)
+    assert grade(after, a, [.Some(true)]) == .Fail
+}
+
+test "clicks: gestures that a tap can't block are said, not failed" {
+    let step = item_of(click_items(), "4")
+    let (verdict, why) = judge_item(step, block_scene(), [.Some(true), .Some(true), .Some(false)])
+    assert verdict == .Pass && why.contains("NOT blocked: zooming") && !why.contains("swipes")
+    let first = item_of(click_items(), "1")
+    let s = Scene { clicks: [1] }
+    assert grade(first, s, [.Some(true)]) == .Inconclusive
+    s.scrolls.push(2)
+    assert grade(first, s, [.Some(true)]) == .Pass && grade(first, s, [.Some(false)]) == .Fail
+}
+
+/// Step 9 and 10: a fault at 2.5 s into a hold from 1 s on, clicks that were blocked before it, and looks until 9.5 s.
+priv fn end_scene() -> Scene {
+    let s = Scene { fault: .Some(2500 * MS), beat_at: 2500 * MS, blocked_at: [1400 * MS, 1700 * MS], holds: [Span { from: 1000 * MS }] }
+    for i in 0..950u64 { s.looks.push(Look { at_ns: i * 10 * MS, x: 1.0, y: 1.0, mm: 0.0 }) }
+    s
+}
+
+test "clicks: after a kill a click has to work at once" {
+    let killed = item_of(click_items(), "9")
+    let yes: Vec<Option<bool>> = [.Some(true)]
+    let s = end_scene()
+    s.exit = .Some(.Signal(9))
+    s.exit_at = .Some(2520 * MS)
+    // Six seconds later, and nothing tried before: nobody knows.
+    s.clicks.push(8500 * MS)
+    s.tries.push(8500 * MS)
+    let (verdict, why) = judge_item(killed, s, yes)
+    assert verdict == .Inconclusive && why.contains("only 6000 ms after")
+    // Tried before, and swallowed.
+    s.tries = [2300 * MS, 2900 * MS, 3300 * MS, 8500 * MS]
+    let (verdict, why) = judge_item(killed, s, yes)
+    assert verdict == .Fail && why.contains("2 clicks did nothing, after 400, 800 ms")
+    s.clicks = []
+    assert grade(killed, s, yes) == .Fail
+    // Within the limit, with one that was lost.
+    s.clicks = [3300 * MS]
+    let (verdict, why) = judge_item(killed, s, yes)
+    assert verdict == .Pass && why.contains("800 ms after") && why.contains("1 click did nothing, after 400 ms")
+    s.clicks = [4501 * MS]
+    assert grade(killed, s, yes) == .Fail
+    // The counter was off for a while: the click that worked may just not have been counted.
+    s.gaps = [Span { from: 2900 * MS, to: .Some(2920 * MS) }]
+    let (verdict, why) = judge_item(killed, s, yes)
+    assert verdict == .Inconclusive && why.contains("turned the counting off 1 times")
+    // One that was seen in time is enough. But before the kill, clicks may have got through all the time.
+    s.clicks = [3300 * MS]
+    assert grade(killed, s, yes) == .Pass
+    s.gaps = [Span { from: 1500 * MS, to: .Some(1520 * MS) }]
+    assert grade(killed, s, yes) == .Inconclusive
+    // Long before the hold, or after the click that came too late, it hides nothing.
+    s.clicks = [4501 * MS]
+    for at in [500u64, 6000] {
+        s.gaps = [Span { from: at * MS, to: .Some((at + 20) * MS) }]
+        assert grade(killed, s, yes) == .Fail
+    }
+    s.gaps = []
+    // Nothing done, nothing blocked before, or the key let go before the kill.
+    s.clicks = []
+    s.tries = []
+    assert grade(killed, s, yes) == .Inconclusive
+    s.clicks = [2900 * MS]
+    assert grade(killed, s, yes) == .Pass
+    s.key_ups = [2450 * MS]
+    assert grade(killed, s, yes) == .Inconclusive
+    s.key_ups = []
+    s.blocked_at = [900 * MS]
+    assert grade(killed, s, yes) == .Inconclusive
+}
+
+test "clicks: a click that came only when the hanging program had ended is no PASS" {
+    let hung = item_of(click_items(), "10")
+    let yes: Vec<Option<bool>> = [.Some(true)]
+    let s = end_scene()
+    s.clicks = [9400 * MS]
+    s.exit_at = .Some(9300 * MS)
+    let (verdict, why) = judge_item(hung, s, yes)
+    assert verdict == .Inconclusive && why.contains("click earlier")
+    // macOS takes the taps away a moment before the end can be seen.
+    s.exit_at = .Some(9450 * MS)
+    assert grade(hung, s, yes) == .Inconclusive
+    s.tries = [3000 * MS, 9400 * MS]
+    let (verdict, why) = judge_item(hung, s, yes)
+    assert verdict == .Inconclusive && why.contains("1 click did nothing, after 500 ms")
+    s.exit_at = .Some(9700 * MS)
+    assert grade(hung, s, yes) == .Pass
+    s.clicks = []
+    s.tries = []
+    assert grade(hung, s, yes) == .Inconclusive
+}
+
+test "a step goes on until a click is known to be in time" {
+    let plan = item_of(click_items(), "10").plan
+    let s = end_scene()
+    assert !s.is_over(plan, 9400 * MS) && s.is_over(plan, 9500 * MS)
+    s.clicks = [9450 * MS]
+    assert !s.is_over(plan, 9500 * MS) && s.is_over(plan, 9951 * MS)
+    // The other steps end with something without the key, so they go on after the second process.
+    let step = item_of(click_items(), "2").plan
+    assert !s.is_over(step, 9500 * MS)
+    s.exit_at = .Some(9000 * MS)
+    assert !s.is_over(step, 13_999 * MS) && s.is_over(step, 14_000 * MS)
+}
+
+/// The good answers.
+priv fn fine(i: Item) -> Vec<Option<bool>> { [.Some(a.good) for a in i.asks] }
+
+test "clicks: nothing done, or done too late, is never a PASS" {
+    for i in click_items() {
+        // Every question answered well, but nothing happened.
+        assert grade(i, Scene { is_ready: true }, fine(i)) != .Pass
+        let empty = block_scene()
+        empty.blocked = .Some(bloodpad.platform.BlockReport {})
+        if i.name != "1" { assert grade(i, empty, fine(i)) != .Pass }
+    }
+    // Nothing after the last hold: the counter may be blind, and the pointer wasn't tried.
+    for name in ["2", "3", "5", "6", "7", "8"] {
+        let i = item_of(click_items(), name)
+        let s = block_scene()
+        s.clicks = [500 * MS]
+        s.scrolls = [500 * MS]
+        for k in 0..s.looks.len() { s.looks[k].x = 50.0 }
+        assert grade(i, s, fine(i)) == .Inconclusive
+        // The key is still down.
+        let held = block_scene()
+        held.clicks = []
+        held.scrolls = []
+        held.holds[1] = Span { from: 5000 * MS }
+        assert grade(i, held, fine(i)) == .Inconclusive
+    }
+    // Gliding is no scrolling after the hold.
+    let after = item_of(click_items(), "5")
+    let glide = block_scene()
+    glide.scrolls = [7100 * MS, 7900 * MS]
+    assert grade(after, glide, fine(after)) == .Inconclusive
+    // Not scrolled, but "it glided".
+    let scroll = item_of(click_items(), "3")
+    let none = block_scene()
+    none.blocked = .Some(bloodpad.platform.BlockReport { clicks: 3 })
+    assert grade(scroll, none, [.Some(false), .Some(true)]) == .Inconclusive
+    assert grade(scroll, block_scene(), [.Some(false), .Some(true)]) == .Pass
+    // Only one of the gestures was made.
+    let zoom = item_of(click_items(), "4")
+    assert grade(zoom, block_scene(), [.Some(false), .Some(false), .Some(false)]) == .Inconclusive
+    let begun = item_of(click_items(), "8")
+    assert grade(begun, block_scene(), [.Some(false), .Some(false), .Some(true)]) == .Inconclusive
+}
+
+test "faults: nothing done, or a key let go at the wrong moment, is never a PASS" {
+    for i in fault_items() {
+        assert grade(i, Scene { is_ready: true }, []) != .Pass
+        // A finger that stopped once the pointer was back can't show that it stays free.
+        let s = fault_scene(2700, 9999)
+        s.holds[0] = Span { from: 1000 * MS }
+        s.exit = .Some(.Signal(9))
+        s.beat_at = 2500 * MS
+        if i.name != "kill" && i.name != "hang" { continue }
+        assert grade(i, s, []) == .Pass
+        for up in [2450u64, 2650] {
+            s.key_ups = [up * MS]
+            assert grade(i, s, []) == .Inconclusive
+        }
+        s.key_ups = []
+        s.holds[0].to = .Some(2480 * MS)
+        assert grade(i, s, []) == .Inconclusive
+        s.holds[0].to = .None
+        for k in 0..s.looks.len() { s.looks[k].mm = std.f64.min(s.looks[k].mm, 270.0) }
+        assert grade(i, s, []) == .Inconclusive
+    }
+    // Long enough to see the part that hung go on.
+    for name in ["touch-stall", "pump-stall"] { assert item_of(fault_items(), name).plan.after_ms >= 2000 + 1000 + 500 }
+}
+
+test "clicks: the first click after a kill or during a hang is measured" {
+    let killed = item_of(click_items(), "9")
+    let s = end_scene()
+    assert judge_item(killed, s, [.Some(true)]).1.contains("not seen to be killed")
+    s.exit = .Some(.Signal(9))
+    assert grade(killed, s, [.Some(true)]) == .Inconclusive
+    s.clicks.push(2840 * MS)
+    s.clicks.push(3100 * MS)
+    let (verdict, why) = judge_item(killed, s, [.Some(true)])
+    assert verdict == .Pass && why.contains("a click got through 340 ms after the program was killed")
+    assert grade(killed, s, [.Some(false)]) == .Fail
+    let hung = item_of(click_items(), "10")
+    s.exit = .None
+    assert judge_item(hung, s, [.Some(true)]).1.contains("while the program still hung")
+    s.beat_at = 3000 * MS
+    assert grade(hung, s, [.Some(true)]) == .Inconclusive
+    s.beat_at = 2500 * MS
+    s.clicks.push(1500 * MS)
+    assert grade(hung, s, [.Some(true)]) == .Inconclusive
+}
+
+test "one FAIL decides, and an open step leaves the whole open" {
+    assert worst([.Pass, .Pass]) == .Pass && worst([]) == .Inconclusive
+    assert worst([.Pass, .Inconclusive]) == .Inconclusive && worst([.Inconclusive, .Fail, .Pass]) == .Fail
+}
+
+test "no step can block for more than ten seconds, and every step is bounded" {
+    assert may_hold(0, BLOCK_HOLD_MS) && may_hold(7000 * MS, 3000) && !may_hold(7001 * MS, 3000)
+    assert MOST_BLOCK_HOLD_MS == 6000 && may_hold(0, MOST_BLOCK_HOLD_MS) && !may_hold(4001 * MS, MOST_BLOCK_HOLD_MS)
+    // One second until it is stopped, one for the timer to start.
+    assert KILL_SECONDS * 1000 + 2000 <= 10_000
+    for i in click_items() {
+        assert i.plan.counts_clicks && i.plan.seconds <= 40 && !i.asks.is_empty()
+        let .Some(job) = i.plan.job else { continue }
+        assert job.blocks && job.hold_ms >= BLOCK_HOLD_MS && job.hold_ms <= MOST_BLOCK_HOLD_MS && job.seconds < i.plan.seconds && i.plan.after_ms < KILL_SECONDS * 1000
+    }
+    for i in fault_items() {
+        let .Some(job) = i.plan.job else { assert false }
+        assert !job.blocks && job.hold_ms <= LONG_HOLD_MS && job.seconds < i.plan.seconds && i.plan.seconds <= 30
+    }
+}
+
+test "the arguments of the second process go there and back, and nothing else is taken" {
+    for i in fault_items() { if i.plan.job is .Some(job) { assert Job.parse(job.args()) == .Some(job) } }
+    for i in click_items() { if i.plan.job is .Some(job) { assert Job.parse(job.args()) == .Some(job) } }
+    for bad in [
+        "--second", "--second block nothing 3000", "--second block nothing 6001 20", "--second hold nothing 10001 20",
+        "--second hold nothing 999 20", "--second hold nothing 3000 61", "--second hold nothing 3000 0", "--second hold smoke 3000 20",
+        "--second both nothing 3000 20", "--second hold nothing 3000 20 more", "second hold nothing 3000 20",
+    ] {
+        assert Job.parse([w.clone() for w in bad.split(" ")]) is .None
+    }
+}
+
+test "the second process's lines are read, and other lines are not" {
+    let s = Scene {}
+    let report = bloodpad.platform.BlockReport { clicks: 7 }
+    for word in [Word.Ready, .Held(5), .Beat { at_ns: 6, clicks: 4 }, .Fault(7), .Free { at_ns: 8, why: bloodpad.core.Lease.Reason.Panic.code() }, .Blocked(report.clone())] {
+        let text = std.json.encode(word)
+        assert !text.contains("\n") && Word.parse(text) == .Some(word.clone())
+        s.hear(word)
+    }
+    assert s.is_ready && s.beat_at == 6 && s.blocked_at == [6] && s.fault == .Some(7) && s.blocked == .Some(report)
+    assert s.holds == [Span { from: 5, to: .Some(8), why: .Some(.Panic) }]
+    assert Word.parse("blood trap: index out of bounds") is .None && Word.parse("") is .None
+    // The key's own word counts too: a process that is stopped can't tell that the hold is over.
+    let h = Scene { holds: [Span { from: 1000 }] }
+    assert h.held_ns(5000) == 4000
+    h.key_ups.push(3000)
+    assert h.held_ns(5000) == 0
+}
+
+test "lines come out whole" {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("one\ntw")
+    assert take_lines(mut inbox) == ["one"] && take_lines(mut inbox) == []
+    inbox.push_str("o\n\nthree\n")
+    assert take_lines(mut inbox) == ["two", "", "three"] && inbox.is_empty()
+}
+
+priv fn at(x: f64, id: i32) -> bloodpad.platform.Contact { bloodpad.platform.Contact { id, x, y: 0.5, size: 0.5, major: 9.0, minor: 9.0, angle: 0.0, density: 0.5, force: 1.0 } }
+
+test "the finger's way counts only while one finger is down" {
+    let t = Trail {}
+    t.step([at(0.1, 1)])
+    t.step([at(0.2, 1)])
+    let one = t.mm
+    assert one > 5.0
+    t.step([at(0.3, 1), at(0.6, 2)])
+    t.step([at(0.9, 1)])
+    t.step([])
+    t.step([at(0.1, 2)])
+    t.step([at(0.4, 3)])
+    assert t.mm == one
+    // Noise of a finger that rests, 0.02 mm a frame. A slow finger counts.
+    let width = bloodpad.core.Settings {}.pad_width_mm
+    let still = Trail {}
+    for i in 0..5000u64 { still.step([at(0.5 + (if i % 2 == 0 { 0.02 } else { 0.0 }) / width, 1)]) }
+    assert still.mm == 0.0
+    let slow = Trail {}
+    for i in 0..5000u64 { slow.step([at(0.1 + i.to_f64() * 0.02 / width, 1)]) }
+    assert slow.mm > 99.0 && slow.mm < 100.1
+}
+
+priv const KB: u64 = 1024
+priv const BASE: u64 = 6_000_000
+
+/// Noise from 0 to `most`, the same on every run.
+priv fn noise(i: u64, most: u64) -> u64 { (i * 7919 + i * i * 104_729) % 1009 * most / 1008 }
+
+test "long: flat, noisy, stepped and leaking memory" {
+    assert judge_growth([BASE + noise(i, 400 * KB) for i in 0..300u64]) == .Flat
+    assert judge_growth([BASE - i * KB for i in 0..300u64]) == .Flat
+    // Peaks of one sample each.
+    assert judge_growth([if i % 10 == 9 { BASE + 50_000 * KB } else { BASE } for i in 0..300u64]) == .Flat
+    // It rests in the second fifth.
+    assert judge_growth([BASE + (if i < 60 { i } else if i < 120 { 60 } else { i - 60 }) * 8 * KB for i in 0..300u64]) == .Steady
+    for at in [60u64, 90, 150, 200] { assert judge_growth([if i < at { BASE } else { BASE + 2000 * KB } for i in 0..300u64]) == .Stepped }
+    assert judge_growth([if i < 250 { BASE } else { BASE + 2000 * KB } for i in 0..300u64]) == .Unclear
+    // The leak of a run whose memory was freed just before the last fifth.
+    let middles: [u64; 5] = [4864, 5072, 5296, 5520, 4304]
+    assert judge_growth([middles[i / 60] * KB for i in 0..300u64]) == .Unclear
+    // Too few, or macOS didn't say.
+    assert judge_growth([BASE, BASE]) == .Unclear && judge_growth([if i == 7 { 0 } else { BASE } for i in 0..60u64]) == .Unclear
+}
+
+/// One release at `at_ms`, watched for 3.2 s: the finger slides at 100 mm/s or not, and the pointer moves from `back_ms` on.
+priv fn let_go(mut e: LongExam, at_ms: u64, back_ms: u64, slides: bool, at_edge: bool) {
+    let say: Vec<str> = []
+    e.take(.Said(.Closed { layer: "media", reason: .KeyUp }), mut say)
+    for i in 0..320u64 {
+        e.take(.Frame { at_ns: 0, contacts: if slides { [at(0.2 + (i % 50).to_f64() * 0.01, 1)] } else { [] } }, mut say)
+        if e.wants_pointer() { e.look((at_ms + i * 10) * MS, if i * 10 < back_ms { 7.0 } else { 7.0 + i.to_f64() * 2.0 }, 7.0, at_edge, mut say) }
+    }
+}
+
+test "long: a pointer that stays stuck is a FAIL, and one that nobody tried is not seen" {
+    let good = Facts { freezes: 20, ran_ns: 1200_000 * MS }
+    let (e, say) = long_run(0)
+    assert e.moved == 10 && e.stuck == 0 && e.judge(good.clone(), mut say) == .Pass
+    let_go(mut e, 900_000, 99_999, false, false)
+    assert e.not_seen == 1 && e.stuck == 0 && !e.wants_pointer() && e.judge(good.clone(), mut say) == .Pass
+    let_go(mut e, 910_000, 99_999, true, false)
+    assert e.stuck == 1 && e.judge(good.clone(), mut say) == .Fail && say.any({ s => s.contains("stuck 1 times") })
+    // Late, but by itself: more than a second is stuck.
+    let_go(mut e, 920_000, 1500, true, false)
+    assert e.stuck == 2
+    // At an edge nobody can tell, unless it moves.
+    let edge = LongExam.new(20)
+    let_go(mut edge, 1000, 99_999, true, true)
+    assert edge.stuck == 0 && edge.not_seen == 1
+    let_go(mut edge, 9000, 250, true, true)
+    assert edge.moved == 1
+    // The next release is judged by its own place.
+    let_go(mut edge, 19_000, 99_999, true, false)
+    assert edge.stuck == 1
+    // The next hold ends the watch.
+    e.take(.Said(.Closed { layer: "media", reason: .KeyUp }), mut say)
+    e.look(930_000 * MS, 1.0, 1.0, false, mut say)
+    e.take(.Said(.Opened("media")), mut say)
+    assert e.not_seen == 2 && !e.wants_pointer()
+    // A user who never slides after a release.
+    let idle = LongExam.new(20)
+    for i in 0..120u64 { idle.pulse(Pulse { footprint: BASE, gap_ns: 0, freezes: i, releases: i, dropped: 0 }, mut say) }
+    for i in 0..30u64 { let_go(mut idle, i * 5000, 0, false, false) }
+    assert idle.not_seen == 30 && idle.judge(good, mut say) == .Inconclusive
+}
+
+test "long: the edge of the screen after moving is not stuck" {
+    let looks = [Look { at_ns: i * 10 * MS, x: std.f64.min(i.to_f64() * 5.0, 200.0), y: 1.0, mm: i.to_f64() } for i in 0..300u64]
+    assert regain_of(looks) == .Moved && regain_of([]) == .NotSeen
+}
+
+priv fn long_run(leak: u64) -> (LongExam, Vec<str>) {
+    let e = LongExam.new(20)
+    let say: Vec<str> = []
+    for i in 0..10u64 { let_go(mut e, i * 5000, 250, true, false) }
+    for i in 0..120u64 { e.pulse(Pulse { footprint: BASE + i * leak + noise(i, 128 * KB), gap_ns: 60 * MS, freezes: i, releases: i, dropped: 0 }, mut say) }
+    (move e, move say)
+}
+
+test "long: 20 freezes, the whole time, and no leak make a PASS" {
+    let (e, say) = long_run(0)
+    assert say.len() == 20 && say[19].contains("freezes 119, releases 119, longest watchdog gap 60 ms")
+    let good = Facts { freezes: 20, ran_ns: 1200_000 * MS, releases: [(.KeyUp, 19), (.MaxHold, 1)] }
+    assert e.judge(good, mut say) == .Pass
+    assert say.any({ s => s.contains("key") && s.contains("19") }) && say.any({ s => s.contains("stayed flat") })
+    for (facts, verdict) in [
+        (Facts { freezes: 19, ..good.clone() }, Verdict.Inconclusive), (Facts { ran_ns: 1100_000 * MS, ..good.clone() }, .Inconclusive),
+        (Facts { lost: 1, ..good.clone() }, .Inconclusive), (Facts { dropped: 1, ..good.clone() }, .Fail), (Facts { stalls: 1, ..good.clone() }, .Fail),
+        (Facts { errors: 1, ..good.clone() }, .Fail), (Facts { released: false, ..good.clone() }, .Fail),
+    ] {
+        assert e.judge(facts, mut say) == verdict
+    }
+    let (leaking, _) = long_run(20 * KB)
+    assert leaking.judge(good, mut say) == .Fail
+    // Growth during the warm-up is none.
+    let early = LongExam.new(20)
+    for i in 0..10u64 { let_go(mut early, i * 5000, 250, true, false) }
+    for i in 0..120u64 { early.pulse(Pulse { footprint: BASE + std.num.min(i, 59) * 50 * KB, gap_ns: 0, freezes: 0, releases: 0, dropped: 0 }, mut say) }
+    assert early.judge(good, mut say) == .Pass
+    assert LongExam.new(20).judge(good, mut say) == .Inconclusive
+}
+
+test "clicks: the steps leave a calm person enough time" {
+    for (name, hold_ms, holds) in [("2", 4500u64, 2u64), ("3", 3000, 3), ("6", 6000, 1), ("7", 6000, 1), ("9", 3000, 1), ("10", 3000, 1)] {
+        let .Some(job) = item_of(click_items(), name).plan.job else { assert false }
+        // A hold really ends up to 15 ms late.
+        assert job.hold_ms == hold_ms && may_hold((holds - 1) * (hold_ms + 15) * MS, hold_ms)
+    }
+    for name in ["6", "7"] { assert item_of(click_items(), name).asks[0].text.starts_with("When you moved the pointer at the end, did the selection still follow the pointer?") }
+    // Several steps in one go.
+    let names: Vec<str> = ["2", "6", "7", "9", "10"]
+    assert parse_args(["clicks", "2", "6", "7", "9", "10"])? is .Run { what: .Clicks { names: got }, seconds: _ } && got == names.clone()
+    assert find_items(click_items(), names) == [1, 5, 6, 8, 9]
+}
+
+/// Step 2 of the first run on a real Mac: three of the four holds ended by the time limit of 3 s. The holds and the report
+/// are the ones from its log. The clicks and the key are not in there, so they are made up: the user clicked on and let go late.
+priv fn first_run() -> Scene {
+    let r = bloodpad.platform.BlockReport { late_ups: 1, clicks: 23, moves: 48, gestures: 419 }
+    let s = Scene { is_ready: true, blocked: .Some(r), exit: .Some(.Code(0)), is_enough: true }
+    let holds = [
+        (2_504_035_599_159_000u64, 2_504_038_604_742_000u64, 5u64), (2_504_041_250_539_000, 2_504_044_260_598_000, 5),
+        (2_504_045_160_519_000, 2_504_045_253_528_000, 0), (2_504_046_816_283_000, 2_504_049_826_050_000, 5),
+    ]
+    for (from, to, why) in holds {
+        s.hear(.Held(from))
+        s.hear(.Free { at_ns: to, why })
+        if why == 5 { s.clicks.push(to + 300 * MS) }
+        s.key_ups.push(if why == 5 { to + 600 * MS } else { to })
+    }
+    // Without the key, at the end.
+    s.clicks.push(2_504_052_000_000_000)
+    s
+}
+
+test "clicks: a click that worked after the time limit, with the key still down, is no failed block" {
+    let step = item_of(click_items(), "2")
+    let yes: Vec<Option<bool>> = [.Some(true)]
+    let s = first_run()
+    let (verdict, why) = judge_item(step, s, yes)
+    assert verdict == .Inconclusive && why.contains("you saw a click work, but the counter saw none during a hold, and 3 after a time limit")
+    assert counter_line(s).contains("0 clicks and 0 scroll events during holds, 3 and 0 after a time limit with $HOLD_KEY still down, 1 and 0 without a hold")
+    assert grade(step, s, [.Some(false)]) == .Pass
+    // One in a hold, even in its first moment, and the user is right.
+    for at in [2_504_036_000_000_000u64, 2_504_035_600_000_000] {
+        let t = first_run()
+        t.clicks.push(at)
+        assert grade(step, t, yes) == .Fail && counter_line(t).contains("saw 1 clicks")
+    }
+    // The key was up already, so the limit explains nothing.
+    let t = first_run()
+    t.key_ups = [h.to ?? 0 for h in t.holds]
+    assert grade(step, t, yes) == .Fail && counter_line(t).contains(" 0 and 0 after a time limit")
+    // Pressed again when all holds together had their time.
+    t.key_downs = [2_504_051_000_000_000]
+    assert grade(step, t, yes) == .Inconclusive
+    t.is_enough = false
+    assert grade(step, t, yes) == .Fail
+    // What macOS says about the tap comes first, and the other questions have no such excuse.
+    let t = first_run()
+    t.blocked = .Some(bloodpad.platform.BlockReport { clicks: 23, cut_off: 1 })
+    assert judge_item(step, t, yes).1.contains("macOS turned the tap off")
+    assert grade(item_of(click_items(), "3"), first_run(), [.Some(true), .Some(false)]) == .Fail
+}
+
+test "what the user can't change is the tool's fault" {
+    let step = item_of(click_items(), "2")
+    let s = block_scene()
+    s.gaps = [Span { from: 5500 * MS, to: .Some(5600 * MS) }]
+    assert tool_fault(judge_item(step, s, fine(step)).1) == COUNT_OFF && counter_line(s).contains("turned the counting off 1 times")
+    // The click at the end fell into the gap, or there was none.
+    let t = block_scene()
+    t.clicks = []
+    assert tool_fault(judge_item(step, t, fine(step)).1) == ""
+    t.gaps = [Span { from: 7900 * MS, to: .Some(8100 * MS) }]
+    assert tool_fault(judge_item(step, t, fine(step)).1) == COUNT_OFF
+    let hung = end_scene()
+    hung.beat_at = 9000 * MS
+    assert tool_fault(judge_item(item_of(click_items(), "10"), hung, [.Some(true)]).1) == NOT_STOPPED
+    assert tool_fault(judge_item(step, first_run(), [.Some(true)]).1) == "" && tool_fault("you stopped it") == ""
+}
+
+/// A counter that has seen `n` events of one group, and `gaps`.
+priv layer bloodpad.platform.Passed.Told(group: bloodpad.platform.EventGroup, n: u64, gaps: u64): bloodpad.platform.Passed {
+    fn open() -> bool { true }
+    fn wait(timeout_ns: u64) -> bool { true }
+    fn count(of: bloodpad.platform.EventGroup) -> u64 { if of == group { n } else { 0 } }
+    fn downs() -> u64 { 0 }
+    fn gaps() -> u64 { gaps }
+    fn close() {}
+}
+
+priv layer User.Still: User {
+    fn clicks() -> u64 { 0 }
+    fn wants_out() -> bool { false }
+    fn listen(wait_ns: u64) -> Heard { .Gone }
+}
+
+test "clicks: a gap whose notice waited behind other events goes back to when nothing waited" {
+    let step = item_of(click_items(), "2")
+    for group in [bloodpad.platform.EventGroup.Clicks, .Moves, .Scrolling, .Gestures] {
+        let s = block_scene()
+        // The hold lasts from 5 to 7 s. The loop stands still from 5.1 to 7.3 s, and macOS turns the counter off at 6.2 s. Then
+        // comes an older event, and only after it the notice.
+        for (ms, n, gaps) in [(5080u64, 3u64, 0u64), (5090, 3, 0), (5100, 3, 0), (7300, 4, 0), (7305, 4, 1)] {
+            provide { User.Still, bloodpad.platform.Passed.Told(group, n, gaps) } { s.count(ms * MS) }
+        }
+        assert s.gaps == [Span { from: 5090 * MS, to: .Some(7305 * MS) }]
+        let (verdict, why) = judge_item(step, s, [.Some(false)])
+        assert verdict == .Inconclusive && why.contains("during a hold")
+    }
+    // With nothing waiting, a gap after the hold stays there.
+    let s = block_scene()
+    for (ms, gaps) in [(7280u64, 0u64), (7290, 0), (7300, 0), (7305, 1)] {
+        provide { User.Still, bloodpad.platform.Passed.Told(.Moves, 0, gaps) } { s.count(ms * MS) }
+    }
+    assert s.gaps == [Span { from: 7290 * MS, to: .Some(7305 * MS) }] && grade(step, s, [.Some(false)]) == .Pass
+}

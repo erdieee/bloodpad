@@ -1,0 +1,190 @@
+namespace bloodpad.check
+
+priv const NO_ACCESS: str = """
+    This program has no Input Monitoring access, so it can't see the hold keys. Nothing was started, and nobody was asked.
+    Open System Settings > Privacy & Security > Input Monitoring, turn on the app you run this from (iTerm or Terminal),
+    then quit that app, open it again and repeat the command.
+    """
+
+/// Next to this program, so that it is found again from any folder.
+priv fn log_folder() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.path.join(build_folder()?, "check")
+}
+
+priv fn build_folder() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    std.path.parent(me) ?? "."
+}
+
+/// Makes the folder for `path` if it is missing and belongs into `build`. Anywhere else it may just be misspelled.
+pub fn make_folder(path: str, build: str) needs { std.sys.Fs } fails { bloodpad.platform.ControlError, std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() || std.sys.Fs.exists(folder)? { return }
+    let full = std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, folder))
+    if !std.path.is_under_in(std.path.host_flavor(), full, std.sys.Fs.resolve(build)?) {
+        fail .Failed("the folder $folder does not exist. Make it first, or save the recording in $build/check")
+    }
+    std.sys.Fs.make_dir_all(folder)?
+}
+
+/// Makes the file at once, so that a bad name is noticed before the recording. Never writes over another one, unless it is
+/// empty, as one is after a run that was stopped.
+pub fn new_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        let s = std.sys.Fs.stat(path)?
+        if s.kind == .File && s.len == 0 { return }
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.close(move fd)?
+}
+
+/// Exit status: 0 PASS, 1 something failed, 2 bad arguments, 3 no Input Monitoring access, 4 it hung while it ended,
+/// 5 FAIL, 6 INCONCLUSIVE.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let words = std.os.args()
+        let is_second = !words.is_empty() && words[0] == SECOND
+        let request: Request = if is_second { .Help } else { parse_args(words)? }
+        if request is .Help && !is_second {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+        provide {
+            bloodpad.platform.AccessSystem, bloodpad.platform.BlockShim, bloodpad.platform.CursorSystem, bloodpad.platform.KeyShim,
+            bloodpad.platform.KeySystem, bloodpad.platform.Timer, bloodpad.platform.TouchShim, DisplayList, ProcessInfo, std.Unsafe, std.os.Libc,
+            std.sys.Signals.Live,
+        } {
+            let watcher = watch_signals(request)?
+            defer drop_signals(move watcher)
+            provide {
+                Crew.Live, Memory.Live, Screens.Live, User.Live(signal_fd(watcher)), bloodpad.core.Pointer.Warp, bloodpad.platform.Access.Live,
+                bloodpad.platform.Actuators, bloodpad.platform.Blocker.Live, bloodpad.platform.Cursor.Live, bloodpad.platform.Gate.Live,
+                bloodpad.platform.Haptics.Live, bloodpad.platform.Keyboard.Live, bloodpad.platform.Loader, bloodpad.platform.Machine.Live,
+                bloodpad.platform.Passed.Live, bloodpad.platform.Trackpad.Live, std.tasks.PoolTasks,
+            } {
+                match request {
+                    .Run { what, seconds } => match run_command(what, seconds * 1_000_000_000)? {
+                        .Pass => 0,
+                        .Fail => 5,
+                        .Inconclusive => 6,
+                    },
+                    // Only this process may block clicks, so only here the pointer goes through `Pointer.Blocking`.
+                    .Help => provide { bloodpad.core.Pointer.Blocking } { run_as_second(words)? },
+                }
+            }
+        }
+    } catch {
+        BadArgs { message } => {
+            std.sys.Stdio.eprintln("Error: $message.\n$USAGE")
+            2
+        },
+        bloodpad.platform.ControlError.NoAccess => {
+            std.sys.Stdio.eprintln(NO_ACCESS)
+            3
+        },
+        bloodpad.platform.ControlError.Used => 1,
+        bloodpad.platform.ControlError.Failed(text) => {
+            std.sys.Stdio.eprintln("Error: $text.")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("Error: $path: ${kind.message()}.")
+            1
+        },
+    }
+}
+
+/// `faults` and `clicks` have to end their second process before they end themselves. Everything else may just die of a
+/// Ctrl-C: macOS frees the pointer then.
+priv fn watch_signals(request: Request) -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } fails { std.sys.IoError } {
+    let has_second = match request {
+        .Run { what, seconds: _ } => what is .Faults(_) || what is .Clicks(_),
+        .Help => false,
+    }
+    if has_second { .Some(std.sys.Signals.open([.Int, .Term, .Hup])?) } else { .None }
+}
+
+priv fn drop_signals(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } {
+    if move w is .Some(s) {
+        try { std.sys.Signals.close(move s)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: ${kind.message()}") }
+    }
+}
+
+/// -1 without a watcher: poll(2) ignores that one.
+priv fn signal_fd(w: Option<std.sys.SignalWatcher>) -> i32 needs { std.sys.Signals } {
+    if w is .Some(s) && std.sys.Signals.poll_fd(s) is .Some(fd) { fd.raw_fd() } else { -1 }
+}
+
+/// The second process of `faults` and `clicks`. Nobody should start it by hand: what it prints is not for people.
+priv fn run_as_second(words: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Cursor,
+    bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad,
+} fails { bloodpad.platform.ControlError } {
+    let job = Job.parse(words)
+    if job is .None || std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Error: faults and clicks start this part themselves.")
+        return 2
+    }
+    if job is .Some(j) { run_second(j)? }
+    0
+}
+
+/// Everything after the arguments, with the Mac behind services.
+pub fn run_command(what: What, most_ns: u64) -> Verdict needs {
+    Crew, Memory, Screens, User, bloodpad.platform.Passed, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access,
+    bloodpad.platform.Blocker, bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard,
+    bloodpad.platform.Machine, bloodpad.platform.Trackpad,
+} fails { bloodpad.platform.ControlError, std.sys.IoError } {
+    // Before any file is made.
+    if !bloodpad.platform.Access.can_listen() { fail .NoAccess }
+    if what is .Clicks(_) && !bloodpad.platform.Access.can_block() {
+        fail .Failed("this program has no Accessibility access, so it can't block clicks. Nothing was started, and nobody was asked. Turn on the app you run this from in System Settings > Privacy & Security > Accessibility, then quit that app, open it again and repeat the command")
+    }
+    if what is .Record(path) {
+        make_folder(path, build_folder()?)?
+        new_file(path)?
+    }
+    let screen = Screen.open(log_folder()?, what.name(), bloodpad.platform.Machine.now_ns())?
+    let verdict = match what {
+        .Keys => {
+            let e = KeysExam.new()
+            run_exam(mut e, Hold { is_on: false }, most_ns, screen)?
+        },
+        .Zones => {
+            let e = ZonesExam.new()
+            run_exam(mut e, Hold {}, most_ns, screen)?
+        },
+        .Haptics => {
+            let e = HapticsExam.new()
+            run_exam(mut e, Hold {}, most_ns, screen)?
+        },
+        .Pressure => {
+            let e = PressureExam.new()
+            run_exam(mut e, Hold { is_on: false }, most_ns, screen)?
+        },
+        .Rest => {
+            let e = RestExam.new()
+            run_exam(mut e, Hold { is_on: false }, most_ns, screen)?
+        },
+        .Record(path) => {
+            let e = RecordExam.new(path)
+            let v = run_exam(mut e, Hold {}, most_ns, screen)?
+            std.sys.write_text(path, e.text)?
+            screen.print("Saved in $path")
+            v
+        },
+        .Limits(full) => {
+            let (idle_ns, hold_ns) = limits_for(full)
+            let e = LimitsExam.new(idle_ns, hold_ns)
+            run_exam(mut e, Hold { idle_ns, hold_ns }, most_ns, screen)?
+        },
+        .Faults(names) => run_items(fault_items(), names, FAULTS_INTRO, screen)?,
+        .Clicks(names) => run_items(click_items(), names, CLICKS_INTRO, screen)?,
+        .Long(minutes) => {
+            let e = LongExam.new(minutes)
+            run_exam(mut e, Hold {}, most_ns, screen)?
+        },
+    }
+    screen.print("Log: ${screen.path}")
+    verdict
+}

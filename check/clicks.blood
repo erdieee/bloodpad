@@ -1,0 +1,131 @@
+/// `clicks`: whether clicks, scrolling and gestures are blocked while the hold key is down, and only then. The second process
+/// blocks; this one counts what gets to the apps, and ends the other one.
+///
+/// What bounds the blocking: a hold ends after 3 s, or up to 6 s where a step needs it, all holds of a step together after
+/// 10 s, and the second process ends when this one is gone. A second process that hangs is killed after KILL_SECONDS by a third
+/// one. The panic shortcut works in both of the first two.
+namespace bloodpad.check
+
+priv const PAGE: str = "Keep the pointer over the page. Click only on plain text there, not on a link."
+priv const STILL_SELECTS: str = "When you moved the pointer at the end, did the selection still follow the pointer? (Text that just stays highlighted is a no.)"
+
+priv fn block_item(name: str, title: str, todo: Vec<str>, hold_ms: u64, seconds: u64, now: str, need: Need, move asks: Vec<Ask>) -> Item {
+    Item {
+        name: name.clone(),
+        title: title.clone(),
+        todo: todo.clone(),
+        now: now.clone(),
+        plan: Plan { job: .Some(Job { blocks: true, hold_ms, seconds }), seconds: seconds + AFTERWARDS_NS / (1000 * MS), counts_clicks: true },
+        rule: .Blocks(need),
+        asks,
+    }
+}
+
+priv fn end_item(name: str, title: str, todo: Vec<str>, act: Act) -> Item {
+    Item {
+        name: name.clone(),
+        title: title.clone(),
+        todo: todo.clone(),
+        now: "NOW: hold $HOLD_LOUD and click on plain text again and again, about 3 times a second. Keep doing BOTH until you read STOP.",
+        plan: Plan {
+            job: .Some(Job { blocks: true, hold_ms: BLOCK_HOLD_MS, seconds: 25 }), seconds: 34, act, counts_clicks: true,
+            after_ms: 7000,
+        },
+        rule: .Ends,
+        asks: [ask("Do clicks, scrolling and the pointer all work now?", true, "clicks, scrolling or the pointer don't work")],
+    }
+}
+
+priv fn ask(text: str, good: bool, trouble: str) -> Ask { Ask { text: text.clone(), good, trouble: trouble.clone() } }
+priv fn soft_ask(text: str, trouble: str) -> Ask { Ask { text: text.clone(), good: false, trouble: trouble.clone(), is_soft: true } }
+/// Whether the user did what nothing here can see.
+priv fn need_ask(text: str, trouble: str) -> Ask { Ask { text: text.clone(), good: true, trouble: trouble.clone(), is_needed: true } }
+
+pub fn click_items() -> Vec<Item> {
+    [
+        Item {
+            name: "1",
+            title: "Counting only. Nothing is held or blocked.",
+            todo: ["On the page: click twice, scroll with two fingers, zoom with two fingers, swipe with three and with four fingers. You have 25 seconds."],
+            now: "NOW: click, scroll, zoom, swipe.",
+            plan: Plan { seconds: 25, counts_clicks: true },
+            rule: .Usual,
+            asks: [ask("Did the page and the Mac react as they always do?", true, "the Mac behaved differently although nothing was blocked")],
+        },
+        block_item("2", "Clicks while you hold $HOLD_KEY.",
+            [
+                "Hold $HOLD_KEY, click two or three times on plain text, let go of $HOLD_KEY. Do that twice. Then click once without the key.",
+                "Each time, $HOLD_KEY works for 4 seconds. You have 20 seconds.",
+            ],
+            4500, 20, "NOW: hold $HOLD_KEY, click, let go. Twice. Then click once without the key.", .Clicks,
+            [ask("While you held $HOLD_KEY, did a click do anything?", false, "clicks were not blocked")]),
+        block_item("3", "Scrolling while you hold $HOLD_KEY.",
+            ["Hold $HOLD_KEY, scroll with two fingers, lift them, let go of $HOLD_KEY. Three times. Then scroll once without the key. You have 20 seconds."],
+            BLOCK_HOLD_MS, 20, "NOW: hold $HOLD_KEY, scroll, let go. Three times. Then scroll once without the key.", .Scrolling,
+            [
+                ask("While you held $HOLD_KEY, did the page scroll?", false, "scrolling was not blocked"),
+                soft_ask("Did the page go on moving by itself after you let go of $HOLD_KEY?", "gliding after the release"),
+            ]),
+        block_item("4", "Zooming and swiping while you hold $HOLD_KEY.",
+            [
+                "One at a time. Hold $HOLD_KEY, do it, let go of $HOLD_KEY: zoom with two fingers; swipe up with three, then with four;",
+                "swipe sideways with three, then with four. Be quick: all holds together get 10 seconds. You have 30 seconds.",
+            ],
+            BLOCK_HOLD_MS, 30, "NOW: hold $HOLD_KEY, zoom, let go. Then the swipes.", .Gestures,
+            [
+                need_ask("Did you try both, zooming and swiping, while you held $HOLD_KEY?", "you didn't try both, zooming and swiping"),
+                soft_ask("While you held $HOLD_KEY, did the page zoom?", "zooming"),
+                soft_ask("While you held $HOLD_KEY, did a swipe do anything?", "swipes"),
+            ]),
+        block_item("5", "After letting go of $HOLD_KEY everything works as usual.",
+            [
+                "Hold $HOLD_KEY for a second while you scroll with two fingers, and let go of the key. Then, without the key: click on plain text, scroll,",
+                "and drag the browser window a little by its top edge. You have 25 seconds.",
+            ],
+            BLOCK_HOLD_MS, 25, "NOW: hold $HOLD_KEY and scroll. Let go. Then click, scroll, drag.", .AfterHold,
+            [ask("After you let go of $HOLD_KEY, did click, scroll and drag all work normally?", true, "something didn't work after the hold")]),
+        block_item("6", "The trackpad is pressed before the key.",
+            [
+                "Once, in this order. The key works for 6 seconds. You have 30 seconds.",
+                "  1. Press the trackpad down on some text and keep it pressed. Move a little, so that text is selected.",
+                "  2. Press $HOLD_KEY and keep it pressed too.   3. Let go of the trackpad.   4. Let go of $HOLD_KEY, and move the pointer.",
+            ],
+            MOST_BLOCK_HOLD_MS, 30, "NOW: press the trackpad, then $HOLD_KEY, let go of the trackpad, let go of $HOLD_KEY, move.", .DownBefore,
+            [ask(STILL_SELECTS, false, "a button stayed down")]),
+        block_item("7", "The trackpad is pressed during the hold, and let go after it.",
+            [
+                "Once, in this order. The key works for 6 seconds. You have 30 seconds.",
+                "  1. Hold $HOLD_KEY.   2. Press the trackpad down on some text and keep it pressed.   3. Let go of $HOLD_KEY.",
+                "  4. Let go of the trackpad within 4 seconds, and move the pointer.   5. Click once on plain text.",
+            ],
+            MOST_BLOCK_HOLD_MS, 30, "NOW: hold $HOLD_KEY, press the trackpad, let go of $HOLD_KEY, let go of the trackpad, move, click.", .DownInside,
+            [
+                ask(STILL_SELECTS, false, "a button stayed down"),
+                ask("Did the click at the end work normally?", true, "the next click didn't work"),
+            ]),
+        block_item("8", "A movement that is under way when the key goes down.",
+            [
+                "  1. Scroll. While the fingers still move, press $HOLD_KEY. Lift the fingers, let go of $HOLD_KEY, and scroll once more.",
+                "  2. The same with a zoom.   3. The same with a swipe left or right with three fingers.   You have 30 seconds.",
+            ],
+            BLOCK_HOLD_MS, 30, "NOW: begin to scroll, press $HOLD_KEY, lift the fingers, let go. Then the same with a zoom and a swipe.", .ScrollBefore,
+            [
+                need_ask("Did you do all three: scroll, zoom and swipe?", "you didn't do all three"),
+                ask("After you let go, did a zoom, scroll or swipe stay stuck halfway?", false, "a movement stayed stuck halfway"),
+                ask("Without the key, did zooming, scrolling and swiping work normally again?", true, "gestures didn't work after the hold"),
+            ]),
+        end_item("9", "The program is killed while it blocks. Clicks have to work again at once.", [], .Signal(SIGKILL)),
+        end_item("10", "The program hangs while it blocks.",
+            [
+                "For some seconds clicks, scrolling and the pointer may not work: this measures how long. It ends by itself after 10 seconds at the latest.",
+                "The keyboard should go on working, but that has never been tested. To end it sooner: Ctrl+Opt+Cmd+Esc, or Cmd+Tab to this window and Ctrl-C.",
+            ], .Hang),
+    ]
+}
+
+pub const CLICKS_INTRO: str = """
+    Put this window on one side of the screen, and next to it a NEW browser window with nothing but one long article.
+    No forms, no mail, no shop, nothing you are writing. $PAGE
+    Click only on plain text, also because of the key: $HOLD_CLICK
+    When this window beeps and says "Time is up", let go of $HOLD_KEY: from then on nothing is blocked.
+    """

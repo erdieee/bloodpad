@@ -1,0 +1,137 @@
+/// Takes the user through the steps of `clicks` and `faults`. Nobody has to be there: without an answer it ends by itself.
+namespace bloodpad.check
+
+/// How long an answer may take.
+priv const PATIENCE_NS: u64 = 180_000_000_000
+priv const TRIES: u64 = 3
+
+@derive(Copy, Eq, std.Show)
+priv enum Choice { Go, Skip, Quit }
+
+/// The next line that is typed, in small letters; `None` when nobody answers or everything is to end.
+priv fn hear_line() -> Option<str> needs { User, bloodpad.platform.Machine } {
+    let end = bloodpad.platform.Machine.now_ns() + PATIENCE_NS
+    while !User.wants_out() && bloodpad.platform.Machine.now_ns() < end {
+        match User.listen(LOOK_NS * 10) {
+            .Nothing => {},
+            .Line(text) => return .Some(std.text.ascii_lower_str(text.trim())),
+            .Gone => return .None,
+        }
+    }
+    .None
+}
+
+/// Forgets what was typed before the question: during a step that was meant for nobody.
+priv fn forget_typed() needs { User } {
+    for _ in 0..100u64 { if !(User.listen(0) is .Line(_)) { return } }
+}
+
+priv fn choose(question: str, screen: Screen) -> Choice needs { User, std.sys.Fs, std.sys.Stdio, bloodpad.platform.Machine } {
+    forget_typed()
+    screen.print(question)
+    match hear_line() {
+        .Some("s") => .Skip,
+        .Some("q") | .None => .Quit,
+        .Some(_) => .Go,
+    }
+}
+
+priv fn yes_or_no(question: str, screen: Screen) -> Option<bool> needs { User, std.sys.Fs, std.sys.Stdio, bloodpad.platform.Machine } {
+    forget_typed()
+    for _ in 0..10u64 {
+        screen.print("$question Type y or n, then Return.")
+        let .Some(line) = hear_line() else { return .None }
+        if line == "y" || line == "yes" || line == "n" || line == "no" {
+            screen.print("Your answer: $line")
+            return .Some(line.starts_with("y"))
+        }
+    }
+    .None
+}
+
+priv fn find_items(all: Vec<Item>, names: Vec<str>) -> Vec<u64> {
+    if names.is_empty() { return [i for i in 0..all.len()] }
+    [i for i in 0..all.len() if names.contains(all[i].name)]
+}
+
+/// The steps with these names, or all of them.
+pub fn run_items(all: Vec<Item>, names: Vec<str>, intro: str, screen: Screen) -> Verdict needs {
+    Crew, User, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker,
+    bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard, bloodpad.platform.Machine,
+    bloodpad.platform.Passed, bloodpad.platform.Trackpad,
+} fails { bloodpad.platform.ControlError } {
+    for line in intro.trim().lines() { screen.print(line) }
+    screen.print("Quit Bloodpad first if it runs. Don't press Ctrl-Z.")
+    screen.print("If the pointer is stuck: let go of the key, or press Ctrl+Opt+Cmd+Esc. If that doesn't help: Cmd+Tab to this window and Ctrl-C.")
+    let results: Vec<str> = []
+    let verdicts: Vec<Verdict> = []
+    for i in find_items(all, names) {
+        let item = all[i]
+        screen.print("")
+        screen.print("== ${item.name}: ${item.title}")
+        for line in item.todo { screen.print(line) }
+        let choice = choose("Press Return to start. s and Return skips this, q and Return ends the test.", screen)
+        let verdict: Verdict = .Inconclusive
+        let why = "skipped"
+        let tries: u64 = 0
+        let fault_before = ""
+        while choice == .Go {
+            let (v, w) = run_item(item, screen)?
+            verdict = v
+            why = w
+            tries += 1
+            let fault = if v == .Inconclusive { tool_fault(w) } else { "" }
+            let is_stuck = !fault.is_empty() && fault == fault_before
+            fault_before = fault
+            if is_stuck { why = "$w (twice, so it is the tool's fault, not yours)" }
+            screen.print("${item.name}: ${v.text()}: $why")
+            if User.wants_out() {
+                choice = .Quit
+            } else if v == .Pass {
+                break
+            } else if v == .Fail {
+                choice = if choose("That failed. Return goes on with the next step, q and Return ends the test.", screen) == .Quit { .Quit } else { .Skip }
+            } else if is_stuck {
+                choice = if choose("The same thing got in the way twice. You can't change that: it is the tool's fault. Return goes on with the next step, q and Return ends the test.", screen) == .Quit { .Quit } else { .Skip }
+            } else if tries >= TRIES {
+                break
+            } else {
+                choice = choose("That proved nothing either way. Return tries it again, s and Return goes on, q and Return ends the test.", screen)
+            }
+        }
+        verdicts.push(verdict)
+        results.push("  ${item.name}  ${verdict.text()}: $why")
+        if choice == .Quit {
+            verdicts.push(.Inconclusive)
+            results.push("  The test was ended here.")
+            break
+        }
+    }
+    let verdict = worst(verdicts)
+    screen.print("")
+    screen.print("Results")
+    for line in results { screen.print(line) }
+    screen.print("Nothing is held or blocked any more.")
+    screen.print("Result: ${verdict.text()}")
+    verdict
+}
+
+priv fn run_item(item: Item, screen: Screen) -> (Verdict, str) needs {
+    Crew, User, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker,
+    bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics, bloodpad.platform.Keyboard, bloodpad.platform.Machine,
+    bloodpad.platform.Passed, bloodpad.platform.Trackpad,
+} fails { bloodpad.platform.ControlError } {
+    let scene = watch(item.plan, item.now, screen)?
+    // Otherwise nothing happened that could be asked about.
+    let is_whole = !scene.is_left && !scene.no_tap && scene.problem.is_empty()
+    let answers: Vec<Option<bool>> = []
+    if is_whole { for a in item.asks { answers.push(yes_or_no(a.text, screen)) } }
+    // Not before the answers, which should say what the user saw.
+    if item.plan.counts_clicks { screen.print(counter_line(scene)) }
+    let (verdict, why) = judge_item(item, scene, answers)
+    if !is_whole { return (verdict, why) }
+    if verdict == .Inconclusive && item.rule is .Back { .. } && yes_or_no("Did the pointer stay stuck after that?", screen) == .Some(true) {
+        return (.Fail, "it stayed stuck, as you said ($why)")
+    }
+    (verdict, why)
+}

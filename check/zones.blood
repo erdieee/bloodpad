@@ -1,0 +1,187 @@
+/// `zones`: the default layout on the real trackpad, with the pointer held. Actions are only named.
+namespace bloodpad.check
+
+/// The buttons of the top row, from left to right.
+priv const TOP_ROW: [(str, str); 3] = [("left", "previous"), ("middle", "play_pause"), ("right", "next")]
+
+/// A finger on the trackpad that may still be a tap.
+@derive(Copy)
+priv struct Tapper {
+    id: i32,
+    start: bloodpad.core.Point,
+    landed: u64,
+    travel_mm: f64 = 0.0,
+    /// How long it was down in the last frame.
+    down_ns: u64 = 0,
+    /// It counted as a slide.
+    is_slide: bool = false,
+}
+
+/// Finds the taps that hit no button, and those that counted as a slide. It goes by the same limits as the engine, but looks for itself.
+pub struct Taps {
+    /// The buttons for one finger.
+    priv buttons: Vec<bloodpad.core.Rect>
+    /// What one finger can slide or draw on.
+    priv movers: Vec<bloodpad.core.Rect>
+    /// Fingers that can't tap any more stay in `down`, but not in `fingers`.
+    priv fingers: Vec<Tapper> = []
+    priv down: Vec<i32> = []
+    pub missed: u64 = 0
+    /// Short touches on a button that counted as a slide, but went too little for a step.
+    pub slipped: u64 = 0
+}
+
+pub fn Taps.new(layer: bloodpad.core.Layer) -> Taps {
+    Taps {
+        buttons: [z.rect for z in layer.zones if z.kind is .Button && z.fingers == 1],
+        movers: [z.rect for z in layer.zones if !(z.kind is .Button) && z.fingers == 1],
+    }
+}
+
+/// The fingers that are down now slide, draw, or landed before the layer opened.
+pub fn Taps.forget(mut t: Taps) { t.fingers.clear() }
+
+/// One frame. New fingers only count while the layer is open.
+pub fn Taps.step(mut t: Taps, at_ns: u64, contacts: Vec<bloodpad.platform.Contact>, is_open: bool, mut say: Vec<str>) {
+    let s = bloodpad.core.Settings {}
+    for f in t.fingers {
+        if f.is_slide && !contacts.any({ c => c.id == f.id }) && f.down_ns < s.tap_ns {
+            t.slipped += 1
+            say.push("short touch at ${number(f.start.x, 2)} ${number(f.start.y, 2)}: ${number(f.travel_mm, 1)} mm in ${f.down_ns / MS} ms, so it counted as a slide and pressed nothing")
+            continue
+        }
+        if contacts.any({ c => c.id == f.id }) || f.travel_mm > s.tap_mm || at_ns.saturating_sub(f.landed) >= s.tap_ns { continue }
+        if t.buttons.any({ r => r.contains(f.start) }) { continue }
+        t.missed += 1
+        say.push("tap at ${number(f.start.x, 2)} ${number(f.start.y, 2)}: no button here")
+    }
+    t.fingers.retain { f => contacts.any({ c => c.id == f.id && !is_palm(c, s) }) }
+    for c in contacts {
+        let at = bloodpad.core.Point { x: c.x, y: c.y }
+        for f in mut t.fingers {
+            if f.id != c.id { continue }
+            f.travel_mm = std.f64.max(f.travel_mm, distance_mm(f.start, at))
+            f.down_ns = at_ns.saturating_sub(f.landed)
+            let is_shared = t.buttons.any({ r => r.contains(f.start) }) && t.movers.any({ r => r.contains(f.start) })
+            if is_shared && f.travel_mm > s.move_mm && (f.travel_mm > s.share_mm || f.down_ns >= s.share_ns) { f.is_slide = true }
+        }
+        if is_open && !t.down.contains(c.id) && !is_palm(c, s) { t.fingers.push(Tapper { id: c.id, start: at, landed: at_ns }) }
+    }
+    t.down = [c.id for c in contacts]
+}
+
+priv fn is_palm(c: bloodpad.platform.Contact, s: bloodpad.core.Settings) -> bool { c.size.to_f64() > s.palm_size || c.major.to_f64() > s.palm_width }
+
+pub struct ZonesExam {
+    priv taps: Taps
+    priv is_open: bool = false
+    /// Presses of each button in `TOP_ROW`.
+    priv thirds: [u64; 3] = [0; 3]
+    priv opened: u64 = 0
+    priv slides: u64 = 0
+    priv ticks: u64 = 0
+    priv presses: u64 = 0
+    priv strokes: u64 = 0
+    priv shapes: u64 = 0
+    /// The zones under the fingers, as last said.
+    priv under: str = ""
+    priv flips: Flips = Flips {}
+}
+
+pub fn ZonesExam.new() -> ZonesExam { ZonesExam { taps: Taps.new(default_layout().layers[0]) } }
+
+pub fn result_words(r: bloodpad.core.StrokeResult) -> str {
+    match r {
+        .Act { shape, score, action } => "$shape, score ${number(score, 2)}; would ${action_words(action)}",
+        .Nothing(why) => match why {
+            .NotLifted(how) => if how == .TooLong { "too long, so nothing" } else { "cancelled, so nothing" },
+            .Unclear(what) => match what {
+                .TooShort => "too small, so nothing",
+                .LowScore { nearest, score } => "no known shape (nearest: ${nearest ?? "none"}, score ${number(score, 2)}), so nothing",
+                .OtherShape { name, score } => "looks like $name (score ${number(score, 2)}), which this layer doesn't use, so nothing",
+                .TooClose { first, second, margin } => "either $first or $second (only ${number(margin, 2)} apart), so nothing",
+            },
+        },
+    }
+}
+
+impl Exam for ZonesExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        say.push("Put the pointer on an empty part of this window. A firm press still clicks there.")
+        say.push("Hold $HOLD_LOUD. The pointer has to stand still while you hold it. Then:")
+        say.push("  - slide one finger up and down at the right edge (volume) and at the left edge (brightness)")
+        say.push("  - tap the left, middle and right third of the top row, also in the corners: previous, play/pause, next")
+        say.push("  - draw a circle and a check mark in the middle")
+        say.push("Nothing is really changed or opened. You should feel a small tap at each slider step.")
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        match news {
+            .Said(said) => match said {
+                .Opened(layer) => {
+                    e.opened += 1
+                    e.is_open = true
+                    e.taps.forget()
+                    say.push("layer $layer is open: the pointer is held")
+                },
+                .Closed { layer, reason } => {
+                    e.is_open = false
+                    e.taps.forget()
+                    say.push("layer $layer is closed: ${closing_words(reason)}")
+                },
+                .Slid { zone, control, steps, step } => {
+                    e.slides += 1
+                    e.taps.forget()
+                    say.push("$zone: ${if steps > 0 { "+" } else { "" }}$steps x ${number(step * 100.0, 1)} % ${control_words(control)}")
+                },
+                .Tick => e.ticks += 1,
+                .Pressed { zone, action } => {
+                    e.presses += 1
+                    for i in 0..3u64 { if TOP_ROW[i].1 == zone { e.thirds[i] += 1 } }
+                    say.push("button $zone: would ${action_words(action)}")
+                },
+                .StrokeStarted(zone) => {
+                    e.taps.forget()
+                    say.push("drawing in $zone ...")
+                },
+                .StrokeEnded { points, result } => {
+                    e.strokes += 1
+                    if result is .Act { .. } { e.shapes += 1 }
+                    say.push("stroke of $points points: ${result_words(result)}")
+                },
+            },
+            .Revoked { why, at_ns: _ } => say.push("the pointer was let go: ${why.text()}"),
+            .Frame { at_ns, contacts } => {
+                e.flips.step(at_ns, contacts)
+                e.taps.step(at_ns, contacts, e.is_open, mut say)
+            },
+            .Keys { .. } | .OtherKey(_) => {},
+        }
+    }
+    fn seen(mut e: Self, p: bloodpad.session.Picture, layer: Option<bloodpad.core.Layer>, mut say: Vec<str>) {
+        let names: Vec<str> = []
+        if layer is .Some(l) {
+            for t in p.touches {
+                if t.zone is .Some(i) && i < l.zones.len() { names.push("${l.zones[i].name}${if t.is_firm { " (firm)" } else { "" }}") }
+                if t.is_palm { names.push("a palm (ignored)") }
+            }
+        }
+        let under = std.text.join(names, ", ")
+        if under != e.under && !under.is_empty() { say.push("  finger on $under") }
+        e.under = under
+    }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        say.push("Layer opened ${e.opened} times, pointer held ${facts.freezes} times.")
+        say.push("${e.slides} slider movements, ${e.ticks} haptic ticks, ${e.presses} buttons, ${e.strokes} strokes, ${e.shapes} of them known shapes.")
+        let row = ["${TOP_ROW[i].0} third (${TOP_ROW[i].1}) ${e.thirds[i]}" for i in 0..3u64]
+        say.push("Top row: ${std.text.join(row, ", ")}. Taps where no button is: ${e.taps.missed}. Short touches that counted as a slide: ${e.taps.slipped}.")
+        let missing: Vec<str> = []
+        if facts.freezes == 0 { missing.push("a hold") }
+        if e.slides == 0 { missing.push("a slider") }
+        if e.ticks == 0 { missing.push("a haptic tick") }
+        if e.presses == 0 { missing.push("a button") }
+        if e.shapes == 0 { missing.push("a known shape") }
+        if !missing.is_empty() { say.push("Not seen: ${std.text.join(missing, ", ")}.") }
+        say.push("Only you can say: did the pointer stand still, did it come back each time, and did you feel the ticks?")
+        settle(facts, e.flips.judge(if missing.is_empty() { .Pass } else { .Inconclusive }, mut say), mut say)
+    }
+}

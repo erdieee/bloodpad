@@ -1,0 +1,61 @@
+/// Plain English for keys, times and actions.
+namespace bloodpad.check
+
+priv const MS: u64 = 1_000_000
+
+pub fn key_words(m: bloodpad.core.Modifier) -> str {
+    match m {
+        .LeftCmd => "left Cmd",
+        .RightCmd => "right Cmd",
+        .LeftOption => "left Option",
+        .RightOption => "right Option",
+        .LeftShift => "left Shift",
+        .RightShift => "right Shift",
+        .LeftCtrl => "left Ctrl",
+        .RightCtrl => "right Ctrl",
+        .Fn => "fn",
+    }
+}
+
+pub fn held_words(held: bloodpad.core.Mods) -> str {
+    std.text.join([key_words(k) for k in bloodpad.core.MODIFIERS if held.contains(k)], " + ")
+}
+
+/// `x` with a few digits after the point.
+pub fn number(x: f64, digits: u8) -> str {
+    let out = ""
+    if x.is_finite() { out.push_f64_trimmed(x, digits) } else { out.push("?") }
+    out
+}
+
+/// A length of time in seconds.
+pub fn seconds(ns: u64) -> str { "${number(ns.to_f64() / 1e9, 2)} s" }
+
+pub fn action_words(a: bloodpad.core.Action) -> str {
+    match a {
+        .OpenApp(name) => "open $name",
+        .OpenUrl(url) => "open $url",
+        .OpenFile(path) => "open $path",
+        .Keys(keys) => "press $keys",
+        .Text(_) => "type a text",
+        .Media(key) => "media key ${std.json.encode(key).replace("\"", "")}",
+        .Window(place) => "move the window: $place",
+        .WindowAt { x, y, width, height } => "move the window: x $x, y $y, $width x $height %",
+        .Shortcut(name) => "run the shortcut $name",
+        .Applescript(_) => "run an AppleScript",
+        .Shell(_) => "run a shell command",
+        .Macro(name) => "run the macro $name",
+        .Callback(id) => "call $id",
+    }
+}
+
+pub fn control_words(c: bloodpad.core.Control) -> str { std.json.encode(c).replace("\"", "") }
+
+pub fn closing_words(r: bloodpad.core.CloseReason) -> str {
+    match r {
+        .KeyUp => "the key went up",
+        .OtherModifier => "another hold key went down",
+        .OtherKey => "another key was pressed",
+        .Revoked => "the pointer was let go by a safety rule",
+    }
+}

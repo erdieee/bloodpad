@@ -1,0 +1,120 @@
+/// `limits`: the pointer has to come back by itself, without a finger after one time and in any case after another.
+namespace bloodpad.check
+
+/// How much later than the limit a release may be: one look of the watchdog, the call, and the way to us.
+pub const SLACK_NS: u64 = 500_000_000
+/// A release this much too early is just imprecise clocks.
+priv const EARLY_NS: u64 = 100_000_000
+
+/// One release that a limit caused, and how long it took.
+@derive(Copy, Eq, std.Show)
+priv struct Freed { took: u64, finger: bool }
+
+pub struct LimitsExam {
+    priv idle_ns: u64
+    priv hold_ns: u64
+    priv pressed_at: Option<u64> = .None
+    /// The pointer is held, as far as we know.
+    priv is_held: bool = false
+    priv finger: bool = false
+    priv finger_at: u64 = 0
+    priv idle: Option<Freed> = .None
+    priv longest: Option<Freed> = .None
+    /// A hold that went on beyond both limits.
+    priv too_long: u64 = 0
+    /// What else ended a hold.
+    priv others: Vec<str> = []
+}
+
+pub fn LimitsExam.new(idle_ns: u64, hold_ns: u64) -> LimitsExam { LimitsExam { idle_ns, hold_ns } }
+
+/// The limits of the short form, and the real ones.
+pub fn limits_for(full: bool) -> (u64, u64) {
+    if full { (bloodpad.core.Lease.MOST_IDLE_NS, bloodpad.core.Lease.MOST_HOLD_NS) } else { (3_000_000_000, 8_000_000_000) }
+}
+
+priv fn LimitsExam.ask(e: LimitsExam) -> str {
+    if e.idle is .None { return "Step 1: take your fingers off the trackpad. Hold $HOLD_LOUD and wait for about ${seconds(e.idle_ns)}. Then move a finger: the pointer has to move, although you still hold the key." }
+    if e.longest is .None { return "Step 2: let go of $HOLD_KEY. Hold it again, and this time keep one finger moving on the trackpad for about ${seconds(e.hold_ns)}, until the pointer moves again." }
+    "Let go of the key. That's all."
+}
+
+priv fn LimitsExam.check_length(mut e: LimitsExam, now: u64) {
+    if e.is_held && e.pressed_at is .Some(at) { e.too_long = std.num.max(e.too_long, now.saturating_sub(at).saturating_sub(e.hold_ns + SLACK_NS)) }
+}
+
+priv fn is_right(freed: Freed, limit: u64) -> bool { freed.took + EARLY_NS >= limit && freed.took <= limit + SLACK_NS }
+
+impl Exam for LimitsExam {
+    fn intro(e: Self, mut say: Vec<str>) {
+        if e.hold_ns < bloodpad.core.Lease.MOST_HOLD_NS {
+            say.push("This is the short form, with ${seconds(e.idle_ns)} and ${seconds(e.hold_ns)} instead of 10 s and 60 s. The rules are the same ones.")
+        }
+        say.push(e.ask())
+    }
+    fn take(mut e: Self, news: News, mut say: Vec<str>) {
+        match news {
+            .Keys { held, at_ns } => {
+                e.check_length(at_ns)
+                e.is_held = false
+                e.pressed_at = .None
+                if held == bloodpad.core.Mods.of([HOLD]) { e.pressed_at = .Some(at_ns) }
+            },
+            .Said(said) => if said is .Opened(_) {
+                e.is_held = true
+                say.push("the pointer is held")
+            },
+            .Frame { at_ns, contacts } => {
+                if e.finger || !contacts.is_empty() { e.finger_at = at_ns }
+                e.finger = !contacts.is_empty()
+            },
+            .OtherKey(_) => e.is_held = false,
+            .Revoked { why, at_ns } => {
+                let .Some(pressed) = e.pressed_at else { return }
+                if !e.is_held { return }
+                e.is_held = false
+                if why == .Idle {
+                    let took = at_ns.saturating_sub(std.num.max(pressed, e.finger_at))
+                    say.push("the pointer was let go, ${seconds(took)} after the last touch")
+                    if e.idle is .None { e.idle = .Some(Freed { took, finger: e.finger }) }
+                } else if why == .MaxHold {
+                    let took = at_ns.saturating_sub(pressed)
+                    say.push("the pointer was let go, ${seconds(took)} after the key went down")
+                    if e.longest is .None { e.longest = .Some(Freed { took, finger: e.finger }) }
+                } else {
+                    say.push("the pointer was let go: ${why.text()}")
+                    if e.others.len() < 10 { e.others.push(why.text()) }
+                    return
+                }
+                say.push(e.ask())
+            },
+        }
+    }
+    fn turn(mut e: Self, now: u64, mut say: Vec<str>) { e.check_length(now) }
+    /// Not before the key is up, so that nothing is left over.
+    fn is_done(e: Self) -> bool { e.idle is .Some(_) && e.longest is .Some(_) && e.pressed_at is .None }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict {
+        let verdict: Verdict = .Pass
+        for (name, freed, limit) in [("Without a finger", e.idle, e.idle_ns), ("In any case", e.longest, e.hold_ns)] {
+            if freed is .Some(f) {
+                let good = is_right(f, limit)
+                say.push("$name: let go after ${seconds(f.took)}, the limit is ${seconds(limit)}${if good { "" } else { ": WRONG" }}")
+                if !good { verdict = .Fail }
+            } else {
+                say.push("$name: not seen")
+                if verdict == .Pass { verdict = .Inconclusive }
+            }
+        }
+        if e.idle is .Some(f) && f.finger {
+            say.push("The pointer was let go for want of a finger, although one was on the trackpad.")
+            verdict = .Fail
+        }
+        if e.too_long > 0 {
+            say.push("The pointer was held ${seconds(e.too_long)} longer than allowed.")
+            verdict = .Fail
+        }
+        if !e.others.is_empty() { say.push("Other reasons: ${std.text.join(e.others, ", ")}") }
+        say.push("Only you can say: did the pointer move again each time while you still held the key?")
+        settle(facts, verdict, mut say)
+    }
+}

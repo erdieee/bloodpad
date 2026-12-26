@@ -1,0 +1,242 @@
+/// The guide with real threads and the real clock, on the pretend Mac of `run_tests.blood`, with a pretend second process.
+namespace bloodpad.check
+
+priv struct Stage {
+    /// When the second process was started, or 0; and when its hold begins after that.
+    start: u64 = 0,
+    told: u64 = 0,
+    signals: Vec<i32> = [],
+    signal_at: u64 = 0,
+    can_arm: bool = true,
+    /// The hold ends for its time limit this long after the start, and it was the last one.
+    limit_ms: u64 = 1_000_000,
+    arms: u64 = 0,
+    hangs: u64 = 0,
+    starts: u64 = 0,
+    ends: u64 = 0,
+    /// What the user types; then nobody is there.
+    typed: Vec<str> = [],
+    /// Ctrl-C comes this long after the start.
+    leave_ms: u64 = 1_000_000,
+}
+
+priv const HOLD_FROM_MS: u64 = 100
+
+priv layer Crew.Play(move s: Shared<Mutex<Stage>>): Crew needs { bloodpad.platform.Timer, std.sys.Process } {
+    fn start(job: Job) -> Second fails { std.sys.IoError } {
+        let now = bloodpad.platform.Timer.now_ns()
+        s.with_mutex { mut s => {
+            s.start = now
+            s.told = 0
+            s.starts += 1
+        } }
+        Second { child: .None, killer: .None, inbox: std.bytes.Bytes.new() }
+    }
+    fn lines(mut second: Second) -> Vec<str> {
+        let now = bloodpad.platform.Timer.now_ns()
+        s.with_mutex { mut s => {
+            let out: Vec<str> = []
+            if s.told == 0 { out.push(std.json.encode(Word.Ready)) }
+            if s.told <= 1 && now >= s.start + HOLD_FROM_MS * MS { out.push(std.json.encode(Word.Held(s.start + HOLD_FROM_MS * MS))) }
+            if s.told == 2 && now >= s.start + s.limit_ms * MS {
+                out.push(std.json.encode(Word.Free { at_ns: now, why: bloodpad.core.Lease.Reason.MaxHold.code() }))
+                out.push(std.json.encode(Word.Enough))
+            }
+            s.told += out.len()
+            out
+        } }
+    }
+    fn signal(mut second: Second, number: i32) -> bool {
+        let now = bloodpad.platform.Timer.now_ns()
+        s.with_mutex { mut s => {
+            s.signals.push(number)
+            s.signal_at = now
+        } }
+        true
+    }
+    fn arm(mut second: Second) -> bool {
+        s.with_mutex { mut s => {
+            s.arms += 1
+            s.can_arm
+        } }
+    }
+    fn hang(mut second: Second) -> bool {
+        s.with_mutex { mut s => s.hangs += 1 }
+        true
+    }
+    fn exit(mut second: Second) -> Option<std.sys.Exit> { s.with_mutex { mut s => if s.signals.is_empty() { .None } else { .Some(.Signal(s.signals[0].to_u8())) } } }
+    fn end(move second: Second) {
+        s.with_mutex { mut s => s.ends += 1 }
+        end_both(move second)
+    }
+}
+
+priv layer User.Play(move s: Shared<Mutex<Stage>>): User needs { bloodpad.platform.Timer } {
+    fn clicks() -> u64 { 7 }
+    fn wants_out() -> bool {
+        let now = bloodpad.platform.Timer.now_ns()
+        s.with_mutex { mut s => s.start != 0 && now >= s.start + s.leave_ms * MS }
+    }
+    fn listen(wait_ns: u64) -> Heard {
+        // `forget_typed` finds nothing.
+        if wait_ns == 0 { return .Nothing }
+        s.with_mutex { mut s => if s.typed.is_empty() { .Gone } else { .Line(s.typed.remove(0) ?? "") } }
+    }
+}
+
+/// Stands still during the hold and for 200 ms after the signal.
+priv layer bloodpad.platform.Cursor.Staged(move s: Shared<Mutex<Stage>>): bloodpad.platform.Cursor needs { bloodpad.platform.Timer } {
+    fn position() -> Option<(f64, f64)> {
+        let now = bloodpad.platform.Timer.now_ns()
+        let (from, to) = s.with_mutex { mut s => (s.start + HOLD_FROM_MS * MS, if s.signal_at == 0 { std.u64.MAX } else { s.signal_at + 200 * MS }) }
+        if now >= from && now < to { .Some((100.0, 100.0)) } else { .Some(((now / MS % 1000).to_f64(), 100.0)) }
+    }
+}
+
+priv layer bloodpad.platform.Passed.Play: bloodpad.platform.Passed needs { bloodpad.platform.Timer } {
+    fn open() -> bool { true }
+    fn wait(timeout_ns: u64) -> bool {
+        let _ = bloodpad.platform.Timer.sleep_us(5000)
+        true
+    }
+    fn count(group: bloodpad.platform.EventGroup) -> u64 { 0 }
+    fn downs() -> u64 { 0 }
+    fn gaps() -> u64 { 0 }
+    fn close() {}
+}
+
+/// Runs these steps. The verdict, the log, and how often the pointer was held by this process.
+priv fn guide(s: Shared<Mutex<Stage>>, items: Vec<Item>, name: str) -> (Option<Verdict>, str, u64) needs { bloodpad.platform.Timer, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    let script: Vec<Play> = [.Keys { at_ms: 50, flags: HOLD_FLAGS, code: HOLD_CODE }]
+    for i in 0..600u64 { script.push(.Fingers { at_ms: i * 8, places: [(0.2 + (i % 50).to_f64() * 0.01, 0.5)] }) }
+    let m = mac(move script)
+    defer Shared.release_mutex(move m)
+    std.sys.write_text("check.log", "")?
+    let verdict: Option<Verdict> = provide {
+        Crew.Play(s.share()), Memory.Play, User.Play(s.share()), bloodpad.core.Pointer.Play(m.share()), bloodpad.platform.Access.Play(m.share()),
+        bloodpad.platform.Blocker.Play, bloodpad.platform.Cursor.Staged(s.share()), bloodpad.platform.Gate.Play, bloodpad.platform.Haptics.Play(m.share()),
+        bloodpad.platform.Keyboard.Play(m.share()), bloodpad.platform.Machine.Play, bloodpad.platform.Passed.Play, bloodpad.platform.Trackpad.Play(m.share()),
+    } {
+        let screen = Screen { path: "check.log", start: bloodpad.platform.Machine.now_ns() }
+        try { .Some(run_items(items, [name.clone()], "Intro", screen)?) } catch {
+            bloodpad.platform.ControlError.NoAccess | bloodpad.platform.ControlError.Used => .None,
+            bloodpad.platform.ControlError.Failed(_) => .None,
+        }
+    }
+    (verdict, std.sys.Fs.read_text("check.log")?, m.with_mutex({ mut m => m.warps }))
+}
+
+test "faults kill: the second process gets one signal, and the time is measured from it" {
+    let s = Shared.new_mutex(Stage { typed: ["\n"] })
+    defer Shared.release_mutex(move s)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let (verdict, log, warps) = guide(s, fault_items(), "kill")?
+        assert verdict == .Some(.Pass) && log.contains("kill: PASS: the pointer moved again after 2") && log.contains("Result: PASS")
+        assert log.contains(">>> NOW: slide one finger") && log.contains(">>> STOP.") && warps == 0
+    }
+    let (signals, starts, ends, took) = s.with_mutex { mut s => (s.signals.clone(), s.starts, s.ends, s.signal_at - s.start) }
+    assert signals == [SIGKILL] && starts == 1 && ends == 1 && took >= (HOLD_FROM_MS + 1000) * MS
+}
+
+test "clicks: nothing is stopped without the timer that ends it" {
+    let s = Shared.new_mutex(Stage { typed: ["\n", "q\n"], can_arm: false })
+    defer Shared.release_mutex(move s)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let (verdict, log, _) = guide(s, click_items(), "10")?
+        assert verdict == .Some(.Inconclusive) && log.contains("the safety timer did not start")
+    }
+    let (arms, hangs, ends) = s.with_mutex { mut s => (s.arms, s.hangs, s.ends) }
+    assert arms == 1 && hangs == 0 && ends == 1
+}
+
+test "Ctrl-C ends the second process, and nobody there starts none" {
+    let s = Shared.new_mutex(Stage { typed: ["\n"], leave_ms: 300 })
+    defer Shared.release_mutex(move s)
+    let nobody = Shared.new_mutex(Stage {})
+    defer Shared.release_mutex(move nobody)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let (verdict, log, _) = guide(s, click_items(), "2")?
+        assert verdict == .Some(.Inconclusive) && log.contains("you stopped it") && log.contains("The test was ended here")
+        let (silent, _, _) = guide(nobody, click_items(), "2")?
+        assert silent == .Some(.Inconclusive)
+    }
+    let (starts, ends) = s.with_mutex { mut s => (s.starts, s.ends) }
+    assert starts == 1 && ends == 1
+    let starts = nobody.with_mutex { mut s => s.starts }
+    assert starts == 0
+}
+
+test "the same fault of the tool twice ends a step, without a third try" {
+    let s = Shared.new_mutex(Stage { typed: ["\n", "\n", "\n", "\n"], can_arm: false })
+    defer Shared.release_mutex(move s)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let (verdict, log, _) = guide(s, click_items(), "10")?
+        assert verdict == .Some(.Inconclusive) && log.contains("You can't change that: it is the tool's fault")
+        assert log.contains("(twice, so it is the tool's fault, not yours)") && log.contains("The counter saw 0 clicks")
+    }
+    let (starts, left) = s.with_mutex { mut s => (s.starts, s.typed.len()) }
+    // One Return for each of the two tries, and one for what comes next.
+    assert starts == 2 && left == 1
+}
+
+test "a time limit is said on the screen while the key is still down" {
+    let s = Shared.new_mutex(Stage { typed: ["\n"], limit_ms: 400, leave_ms: 800 })
+    defer Shared.release_mutex(move s)
+    provide { bloodpad.platform.Timer, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let (_, log, _) = guide(s, click_items(), "2")?
+        assert log.contains(">>> Time is up: let go of $HOLD_KEY") && log.contains(">>> No more holds")
+    }
+}
+
+/// Processes of its own, which do nothing: /bin/sleep.
+priv fn sleeper() -> Second needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sleep")
+    std.sys.arg(mut cmd, "30")
+    Second { child: .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?), killer: .None, inbox: std.bytes.Bytes.new() }
+}
+
+test "a stopped process is ended by the timer alone, and signals reach only the own child" {
+    provide { bloodpad.platform.Timer, std.sys.SystemProcess } { provide { Crew.Live } {
+        let s = sleeper()?
+        // Not before the timer runs.
+        assert !Crew.hang(mut s)
+        let pid = number_of(s.child)
+        let killer = start_killer(pid.to_u32(), 1)
+        if move killer is .Some(k) { put_child(mut s.killer, move k) }
+        assert Crew.hang(mut s) && Crew.exit(mut s) is .None
+        let exit: Option<std.sys.Exit> = .None
+        for _ in 0..40u64 {
+            if exit is .None {
+                let _ = bloodpad.platform.Timer.sleep_us(100_000)
+                exit = Crew.exit(mut s)
+            }
+        }
+        assert exit == .Some(.Signal(9)) && !Crew.signal(mut s, SIGTERM)
+        Crew.end(move s)
+        let t = sleeper()?
+        assert Crew.signal(mut t, SIGTERM)
+        for _ in 0..40u64 { if Crew.exit(mut t) is .None { let _ = bloodpad.platform.Timer.sleep_us(50_000) } }
+        assert Crew.exit(mut t) == .Some(.Signal(15))
+        Crew.end(move t)
+        // Without a process there is nothing to arm.
+        let none = Second { child: .None, killer: .None, inbox: std.bytes.Bytes.new() }
+        assert !Crew.arm(mut none) && !Crew.signal(mut none, SIGKILL)
+        Crew.end(move none)
+    } }
+}
+
+test "macOS says how much memory this process uses" {
+    provide { ProcessInfo, std.sys.SystemProcess } { provide { Memory.Live } {
+        let bytes = Memory.footprint()
+        assert bytes > 100_000 && bytes < 10_000_000_000
+    } }
+}
+
+test "the edges of the screen come from macOS" {
+    provide { DisplayList } { provide { Screens.Live } {
+        // The main screen begins at 0, 0. Without any screen everything is an edge.
+        assert Screens.is_edge(-90_000.0, -90_000.0)
+        let count: u32 = 0
+        if DisplayList.at(bloodpad.platform.ScreenPoint { x: 200.0, y: 200.0 }, 0, 0, mut count) == 0 && count > 0 { assert !Screens.is_edge(200.0, 200.0) }
+    } }
+}

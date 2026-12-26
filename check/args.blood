@@ -1,0 +1,112 @@
+/// Command line arguments.
+namespace bloodpad.check
+
+pub const USAGE: str = """
+    Usage: bloodpad-check COMMAND [--seconds N]
+           bloodpad-check faults [NAME...]
+           bloodpad-check clicks [STEP...]
+           bloodpad-check long [MINUTES]
+
+      keys          names every hold key you press, and checks that a held one stays held
+      zones         runs the default layout, with the pointer held; never performs an action
+      haptics       lets you feel five kinds of haptic tick, named A to E, so that you can say which are light, medium and strong
+      pressure      measures light presses, firm presses and a resting palm
+      rest          finds out whether a still finger keeps sending data
+      record FILE   saves what your fingers do, for tests
+      limits        the pointer has to come back by itself; add --full for the real limits of 10 s and 60 s
+      faults        breaks a second program that holds the pointer, in 11 ways, and measures from outside how soon the pointer is back
+      clicks        blocks clicks and scrolling while $HOLD_KEY is held, for 10 s at most in each of 10 steps, and asks what you saw
+      long          while you work: does the pointer come back after each release, does memory grow, does anything stall; 20 minutes unless you say otherwise (10 to 120)
+
+    Every command ends by itself: faults and clicks when nobody answers for 3 minutes, long after its MINUTES, the others after
+    30 s unless --seconds (5 to 180) says otherwise (keys, haptics and pressure: 60 s, limits --full: 100 s).
+    If anything goes wrong with the pointer: let go of the key, or press Ctrl+Opt+Cmd+Esc.
+    """
+
+@derive(Eq, std.Show)
+pub enum What { Keys, Zones, Haptics, Pressure, Rest, Record { path: str }, Limits { full: bool }, Faults { names: Vec<str> }, Clicks { names: Vec<str> }, Long { minutes: u64 } }
+
+@derive(Eq, std.Show)
+pub enum Request { Help, Run { what: What, seconds: u64 } }
+
+@derive(Eq, std.Show)
+pub struct BadArgs { pub message: str }
+
+pub const LEAST_SECONDS: u64 = 5
+pub const MOST_SECONDS: u64 = 180
+
+pub fn What.name(w: What) -> str {
+    match w {
+        .Keys => "keys",
+        .Zones => "zones",
+        .Haptics => "haptics",
+        .Pressure => "pressure",
+        .Rest => "rest",
+        .Record(_) => "record",
+        .Limits(_) => "limits",
+        .Faults(_) => "faults",
+        .Clicks(_) => "clicks",
+        .Long(_) => "long",
+    }
+}
+
+/// Takes all words; each has to be the name of an item.
+priv fn known_names(items: Vec<Item>, mut words: Vec<str>) -> Vec<str> fails { BadArgs } {
+    for w in words {
+        if !items.any({ i => i.name == w }) { fail BadArgs { message: "there is no $w; there are: ${std.text.join([i.name.clone() for i in items], ", ")}" } }
+    }
+    std.mem.replace(mut words, [])
+}
+
+pub fn parse_args(args: Vec<str>) -> Request fails { BadArgs } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" { return .Help }
+    let seconds: Option<u64> = .None
+    let full = false
+    let words: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--seconds" {
+            i += 1
+            let n = if i < args.len() { std.num.parse_u64(args[i]) ?? 0 } else { 0 }
+            if n < LEAST_SECONDS || n > MOST_SECONDS { fail BadArgs { message: "--seconds needs a number from $LEAST_SECONDS to $MOST_SECONDS" } }
+            seconds = .Some(n)
+        } else if args[i] == "--full" && args[0] == "limits" {
+            full = true
+        } else if args[i].starts_with("-") {
+            fail BadArgs { message: "${args[0]} has no option ${args[i]}" }
+        } else {
+            words.push(args[i].clone())
+        }
+        i += 1
+    }
+    let is_own_time = args[0] == "faults" || args[0] == "clicks" || args[0] == "long"
+    if is_own_time && seconds is .Some(_) { fail BadArgs { message: "${args[0]} has no option --seconds" } }
+    let what: What = match args[0] {
+        "keys" => .Keys,
+        "zones" => .Zones,
+        "haptics" => .Haptics,
+        "pressure" => .Pressure,
+        "rest" => .Rest,
+        "limits" => .Limits(full),
+        "record" => {
+            if words.is_empty() { fail BadArgs { message: "record needs the name of a new file" } }
+            .Record(words.remove(0) ?? "")
+        },
+        "faults" => .Faults(known_names(fault_items(), mut words)?),
+        "clicks" => .Clicks(known_names(click_items(), mut words)?),
+        "long" => {
+            let minutes = if words.is_empty() { USUAL_MINUTES } else { std.num.parse_u64(words.remove(0) ?? "") ?? 0 }
+            if minutes < LEAST_MINUTES || minutes > MOST_MINUTES { fail BadArgs { message: "long needs a number of minutes from $LEAST_MINUTES to $MOST_MINUTES" } }
+            .Long(minutes)
+        },
+        _ => fail BadArgs { message: "there is no command ${args[0]}" },
+    }
+    if !words.is_empty() { fail BadArgs { message: "${words[0]} is too much" } }
+    let usual: u64 = match what {
+        .Pressure | .Keys | .Haptics => 60,
+        .Limits(is_full) => if is_full { 100 } else { 30 },
+        .Long(minutes) => minutes * 60,
+        _ => 30,
+    }
+    .Run { what, seconds: seconds ?? usual }
+}

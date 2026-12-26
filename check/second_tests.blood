@@ -1,0 +1,163 @@
+/// The second process inside the test: its real session, pump, watchdog and faults, on the pretend Mac of `run_tests.blood`.
+namespace bloodpad.check
+
+/// Hands out what is printed, line by line, and stops listening after `most` lines.
+priv layer std.sys.Stdio.Lines(move lines: Shared<Mutex<Vec<str>>>, most: u64): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        let is_full = lines.with_mutex { mut l => {
+            l.push(text.trim().clone())
+            l.len() > most
+        } }
+        if is_full { fail std.sys.io(.Invalid, "<stdout>") }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {}
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+/// Runs a job while the hold key is down from 50 ms on and a finger slides. What it said, and how often the pointer was held.
+priv fn second(job: Job, most: u64) -> (Vec<Word>, u64) needs { bloodpad.platform.Timer, std.tasks.Tasks } {
+    second_with(job, most, [.Keys { at_ms: 50, flags: HOLD_FLAGS, code: HOLD_CODE }], 1_000_000)
+}
+
+/// The same with other keys, and with Esc.
+priv fn second_with(job: Job, most: u64, move script: Vec<Play>, esc_ms: u64) -> (Vec<Word>, u64) needs { bloodpad.platform.Timer, std.tasks.Tasks } {
+    provide { bloodpad.platform.Access.Some(false), bloodpad.platform.Blocker.Play } { second_on(job, most, move script, esc_ms) }
+}
+
+/// Everything the keys need, and for blocking what `may_block` says.
+priv layer bloodpad.platform.Access.Some(may_block: bool): bloodpad.platform.Access {
+    fn can_listen() -> bool { true }
+    fn can_post() -> bool { false }
+    fn can_block() -> bool { may_block }
+}
+
+/// The same with these taps.
+priv fn second_on(job: Job, most: u64, move script: Vec<Play>, esc_ms: u64) -> (Vec<Word>, u64) needs { bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Timer, std.tasks.Tasks } {
+    for i in 0..800u64 { script.push(.Fingers { at_ms: i * 8, places: [(0.2 + (i % 50).to_f64() * 0.01, 0.5)] }) }
+    let m = mac(move script)
+    m.with_mutex { mut m => m.esc_ms = esc_ms }
+    defer Shared.release_mutex(move m)
+    let lines = Shared.new_mutex<Vec<str>>([])
+    defer Shared.release_mutex(move lines)
+    provide {
+        bloodpad.core.Pointer.Play(m.share()), bloodpad.platform.Cursor.Play,
+        bloodpad.platform.Gate.Play, bloodpad.platform.Haptics.Play(m.share()), bloodpad.platform.Keyboard.Play(m.share()),
+        bloodpad.platform.Machine.Play, bloodpad.platform.Trackpad.Play(m.share()), std.sys.Stdio.Lines(lines.share(), most),
+    } {
+        let _ = try run_second(job)
+    }
+    let words: Vec<Word> = []
+    for line in lines.with_mutex({ mut l => l.clone() }) { if Word.parse(line) is .Some(w) { words.push(move w) } }
+    (words, m.with_mutex({ mut m => m.warps }))
+}
+
+/// Why the hold ended, and how long after the fault.
+priv fn ending(words: Vec<Word>) -> Option<(bloodpad.core.Lease.Reason, u64)> {
+    let fault: u64 = 0
+    for w in words {
+        if w is .Fault(at_ns) { fault = at_ns }
+        if w is .Free { at_ns, why } && fault != 0 { return .Some((bloodpad.core.Lease.Reason.at(why), at_ns.saturating_sub(fault) / MS)) }
+    }
+    .None
+}
+
+test "each fault inside the second process really ends the hold, for its own reason and in time" {
+    provide { bloodpad.platform.Timer, std.tasks.PoolTasks } {
+        for (break_it, why, most_ms) in [
+            (Break.Exit, bloodpad.core.Lease.Reason.Exit, 500u64), (.TouchStall, .TouchStall, 1200), (.PumpStall, .PumpStall, 1200), (.TapOff, .TapLost, 700),
+        ] {
+            let (words, warps) = second(Job { break_it, hold_ms: 8000, seconds: 3 }, 1000)
+            assert words.contains(.Ready) && warps > 0
+            let .Some((reason, after)) = ending(words) else { assert false }
+            // Which task of a program that ends is first is open.
+            assert reason == why || (break_it == .Exit && reason == .DeviceLost)
+            assert after <= most_ms
+        }
+    }
+}
+
+test "the panic shortcut ends a hold by the three other keys, with its own reason" {
+    provide { bloodpad.platform.Timer, std.tasks.PoolTasks } {
+        // Left Ctrl, left Option, then either Cmd.
+        for (flags, code) in [(0x1c_0129u64, 0x37u32), (0x1c_0131, 0x36)] {
+            let keys: Vec<Play> = [.Keys { at_ms: 40, flags: 0x04_0101, code: 0x3b }, .Keys { at_ms: 60, flags: 0x0c_0121, code: 0x3a }, .Keys { at_ms: 80, flags, code }]
+            let (words, warps) = second_with(Job { chord: true, hold_ms: 8000, seconds: 3 }, 1000, move keys, 1300)
+            let held: u64 = 0
+            let frees: Vec<(bloodpad.core.Lease.Reason, u64)> = []
+            for w in words {
+                if w is .Held(at_ns) { held = at_ns }
+                if w is .Free { at_ns, why } { frees.push((bloodpad.core.Lease.Reason.at(why), (at_ns - held) / MS)) }
+            }
+            assert warps > 0 && frees.len() == 1 && frees[0].0 == .Panic && frees[0].1 >= 1000
+        }
+        // The usual key alone holds nothing there.
+        let (_, warps) = second(Job { chord: true, hold_ms: 8000, seconds: 1 }, 1000)
+        assert warps == 0
+    }
+}
+
+test "the time limit of the second process works without a fault" {
+    provide { bloodpad.platform.Timer, std.tasks.PoolTasks } {
+        let (words, _) = second(Job { hold_ms: 1000, seconds: 2 }, 1000)
+        let held: u64 = 0
+        let took: u64 = 0
+        for w in words {
+            if w is .Held(at_ns) { held = at_ns }
+            if w is .Free { at_ns, why } {
+                took = (at_ns - held) / MS
+                assert bloodpad.core.Lease.Reason.at(why) == .MaxHold
+            }
+        }
+        assert took >= 900 && took <= 1500
+    }
+}
+
+/// Taps that work, and never get an event.
+priv layer bloodpad.platform.Blocker.Idle: bloodpad.platform.Blocker needs { bloodpad.platform.Timer } {
+    fn open() -> bool { true }
+    fn wait(timeout_ns: u64) -> bool {
+        let _ = bloodpad.platform.Timer.sleep_us(5000)
+        true
+    }
+    fn disarm() {}
+    fn report() -> bloodpad.platform.BlockReport { bloodpad.platform.BlockReport {} }
+    fn close() {}
+}
+
+test "when no hold fits in any more, the taps stay for a button that is still down, and nothing is held" {
+    // 4.2 s of a hold that may take 6 s. The key goes down again after that.
+    let keys: Vec<Play> = [
+        .Keys { at_ms: 50, flags: HOLD_FLAGS, code: HOLD_CODE }, .Keys { at_ms: 4250, flags: 0x100, code: HOLD_CODE },
+        .Keys { at_ms: 4600, flags: HOLD_FLAGS, code: HOLD_CODE },
+    ]
+    provide { bloodpad.platform.Timer, std.tasks.PoolTasks } {
+        let (words, _) = provide { bloodpad.platform.Access.Some(true), bloodpad.platform.Blocker.Idle } {
+            second_on(Job { blocks: true, hold_ms: MOST_BLOCK_HOLD_MS, seconds: 6 }, 1000, move keys, 1_000_000)
+        }
+        let freed: u64 = 0
+        let last: u64 = 0
+        let holds: u64 = 0
+        for w in words {
+            match w {
+                .Held(_) => holds += 1,
+                .Free { at_ns, .. } => freed = at_ns,
+                .Beat { at_ns, .. } => last = at_ns,
+                _ => {},
+            }
+        }
+        assert words.contains(.Enough) && holds == 1 && freed != 0 && last >= freed + 1000 * MS
+    }
+}
+
+test "without working taps nothing is held, and a second process that nobody reads ends" {
+    provide { bloodpad.platform.Timer, std.tasks.PoolTasks } {
+        let (words, warps) = second(Job { blocks: true, hold_ms: 3000, seconds: 3 }, 1000)
+        assert words.contains(.NoTap) && !words.contains(.Ready) && warps == 0
+        let before = bloodpad.platform.Timer.now_ns()
+        let (few, _) = second(Job { hold_ms: 8000, seconds: 30 }, 4)
+        assert few.len() < 8 && bloodpad.platform.Timer.now_ns() - before < 3_000_000_000
+    }
+}

@@ -1,0 +1,165 @@
+/// The first process's hands: the second process, which it alone starts, signals and ends, and the user at the terminal.
+namespace bloodpad.check
+
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+priv const SIGSTOP: i32 = 17
+
+/// Always ended with `Crew.end`.
+pub struct Second { priv child: Option<std.sys.IoChild>, priv killer: Option<std.sys.IoChild>, priv inbox: std.bytes.Bytes }
+
+pub shareable service Crew {
+    fn start(job: Job) -> Second fails { std.sys.IoError }
+    /// The complete lines that have come in. Never waits.
+    fn lines(mut s: Second) -> Vec<str>
+    /// False if it is gone already.
+    fn signal(mut s: Second, number: i32) -> bool
+    /// Starts a process of its own that ends the second one after KILL_SECONDS, whatever happens to this one. False if that
+    /// didn't work.
+    fn arm(mut s: Second) -> bool
+    /// Stops it in the middle of whatever it does. Only once `arm` has worked.
+    fn hang(mut s: Second) -> bool
+    fn exit(mut s: Second) -> Option<std.sys.Exit>
+    /// Kills it if it still runs, and only then the process that `arm` started. Both are gone when this returns.
+    fn end(move s: Second)
+}
+
+/// A stopped process that blocks clicks must not outlive this, counted from `arm`. With the second before it, nothing is
+/// blocked for more than 10 s.
+pub const KILL_SECONDS: u64 = 8
+
+/// Ends process $1 after $2 seconds. It runs in a process group of its own and ignores what a terminal sends. It leaves as
+/// soon as that process is gone, and never touches another one that got the same number: start time and command must still be
+/// the same. The count of turns bounds it if the clock is set back.
+priv const KILLER: str = r#"
+trap "" HUP INT QUIT TERM TSTP TTIN TTOU PIPE
+who=$(ps -o lstart= -o command= -p "$1")
+[ -n "$who" ] || exit 1
+echo armed
+turns=0
+while [ $SECONDS -lt "$2" ] && [ $turns -lt $(($2 * 5)) ]; do
+    now=$(ps -o lstart= -o command= -p "$1")
+    [ "$now" = "$who" ] || exit 0
+    sleep 0.2
+    turns=$((turns + 1))
+done
+[ "$(ps -o lstart= -o command= -p "$1")" = "$who" ] && kill -KILL "$1"
+"#
+
+priv fn start_killer(pid: u32, after_seconds: u64) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/bash")
+    for a in ["-c", KILLER, "killer", "$pid", "$after_seconds"] { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return .None }
+    let said = std.bytes.Bytes.new()
+    let got = child.read_stdout_within(mut said, 1_000_000_000) ?? 0
+    if got > 0 { return .Some(move child) }
+    child.abort()
+    .None
+}
+
+priv fn number_of(child: Option<std.sys.IoChild>) -> u64 { if child is .Some(c) { c.pid().to_u64() } else { 0 } }
+
+/// The number is only known while the process hasn't been waited for, so it can't belong to another one.
+priv fn send(child: Option<std.sys.IoChild>, number: i32) -> bool needs { std.sys.Process } {
+    let pid = number_of(child)
+    pid != 0 && (try std.sys.Process.kill(pid, number)).is_ok()
+}
+
+/// `slot` is empty here. Whatever is in it all the same is ended, so that no process is ever forgotten.
+priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut slot, .Some(move child))
+    if move old is .Some(o) { o.abort() }
+}
+
+pub layer Crew.Live: Crew needs { std.sys.Process } {
+    fn start(job: Job) -> Second fails { std.sys.IoError } {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in job.args() { std.sys.arg(mut cmd, a) }
+        // In a group of its own, so Ctrl-C reaches only the first process, which then ends it.
+        let options = std.sys.SpawnOptions { stdin: .Null, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+        Second { child: .Some(std.sys.spawn_io(cmd, options)?), killer: .None, inbox: std.bytes.Bytes.new() }
+    }
+    fn lines(mut s: Second) -> Vec<str> {
+        // Taken out and put back, because it can't be changed in there.
+        let child = std.mem.replace(mut s.child, .None)
+        if move child is .Some(c) {
+            while (c.read_stdout_within(mut s.inbox, 0) ?? 0) > 0 {}
+            put_child(mut s.child, move c)
+        }
+        take_lines(mut s.inbox)
+    }
+    fn signal(mut s: Second, number: i32) -> bool { send(s.child, number) }
+    fn arm(mut s: Second) -> bool {
+        let pid = number_of(s.child)
+        if pid == 0 || s.killer is .Some(_) { return false }
+        let killer = start_killer(pid.to_u32(), KILL_SECONDS)
+        if move killer is .Some(k) {
+            put_child(mut s.killer, move k)
+            return true
+        }
+        false
+    }
+    fn hang(mut s: Second) -> bool { s.killer is .Some(_) && send(s.child, SIGSTOP) }
+    fn exit(mut s: Second) -> Option<std.sys.Exit> {
+        let child = std.mem.replace(mut s.child, .None)
+        let out: Option<std.sys.Exit> = .None
+        if move child is .Some(c) {
+            out = c.try_wait() ?? .None
+            put_child(mut s.child, move c)
+        }
+        out
+    }
+    fn end(move s: Second) { end_both(move s) }
+}
+
+/// The one that may hang first, then the one that would end it.
+priv fn end_both(move s: Second) needs { std.sys.Process } {
+    let Second { child, killer, inbox: _ } = move s
+    if move child is .Some(c) { c.abort() }
+    if move killer is .Some(k) { k.abort() }
+}
+
+/// Takes the complete lines out of `inbox`.
+priv fn take_lines(mut inbox: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        let end = std.bytes.find_byte(inbox.view_of(), 0, inbox.len(), '\n')
+        if end >= inbox.len() { return out }
+        out.push(std.text.from_utf8_lossy(inbox.view_range(0, end)))
+        inbox.consume(end + 1)
+    }
+}
+
+pub enum Heard { Nothing, Line { text: str }, Gone }
+
+pub shareable service User {
+    /// How often a button was pressed since the Mac started, going by the hardware: blocked or not.
+    fn clicks() -> u64
+    /// Ctrl-C, or something else that asks this process to end.
+    fn wants_out() -> bool
+    /// What was typed, if there is something within this time.
+    fn listen(wait_ns: u64) -> Heard
+}
+
+/// kCGEventSourceStateHIDSystemState, and the downs of the left, the right and any other button (CGEventTypes.h).
+priv const HARDWARE: i32 = 1
+priv const BUTTON_DOWNS: [u32; 3] = [1, 3, 25]
+
+/// `signals` is the descriptor of an open `std.sys.SignalWatcher`. It is ready from the first signal on, and nobody takes
+/// that signal out, so the answer stays true.
+pub layer User.Live(signals: i32): User needs { bloodpad.platform.KeySystem, std.os.Libc } {
+    fn clicks() -> u64 {
+        let n: u64 = 0
+        for kind in BUTTON_DOWNS { n += bloodpad.platform.KeySystem.counter(HARDWARE, kind).to_u64() }
+        n
+    }
+    fn wants_out() -> bool { std.os.term_poll(signals, std.os.POLLIN, 0) > 0 }
+    fn listen(wait_ns: u64) -> Heard {
+        let typed = std.bytes.Bytes.new()
+        let n = std.sys.read_fd_within(0, "the terminal", mut typed, wait_ns, false) catch {
+            std.sys.IoError { kind, .. } => return if kind is .TimedOut { .Nothing } else { .Gone }
+        }
+        if n == 0 { .Gone } else { .Line(std.text.from_utf8_lossy(typed.view_of())) }
+    }
+}

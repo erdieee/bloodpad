@@ -1,0 +1,107 @@
+/// What all commands have in common: they get news from the touch task, say something, and judge at the end. Nothing here
+/// touches the Mac, so every judgement can be tested.
+namespace bloodpad.check
+
+/// What the touch task saw.
+pub enum News {
+    Keys { held: bloodpad.core.Mods, at_ns: u64 },
+    OtherKey { at_ns: u64 },
+    Revoked { why: bloodpad.core.Lease.Reason, at_ns: u64 },
+    /// An empty one when the last finger lifts.
+    Frame { at_ns: u64, contacts: Vec<bloodpad.platform.Contact> },
+    /// The session says this.
+    Said { what: Said },
+}
+
+@derive(Eq, std.Show)
+pub enum Said {
+    Opened { layer: str },
+    Closed { layer: str, reason: bloodpad.core.CloseReason },
+    Slid { zone: str, control: bloodpad.core.Control, steps: i64, step: f64 },
+    Tick,
+    Pressed { zone: str, action: bloodpad.core.Action },
+    StrokeStarted { zone: str },
+    StrokeEnded { points: u64, result: bloodpad.core.StrokeResult },
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Verdict { Pass, Fail, Inconclusive }
+
+pub fn Verdict.text(v: Verdict) -> str {
+    match v {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Inconclusive => "INCONCLUSIVE",
+    }
+}
+
+/// How the run itself went.
+@derive(Eq, std.Show)
+pub struct Facts {
+    /// The last release was confirmed.
+    pub released: bool = true,
+    /// Frames and news that got lost on the way.
+    pub dropped: u64 = 0,
+    pub lost: u64 = 0,
+    /// Key events whose side bits didn't fit the key.
+    pub odd_keys: u64 = 0,
+    /// What each source said about each key, in the order of `bloodpad.platform.HoldKey`.
+    pub keys: Vec<bloodpad.platform.KeyReport> = [],
+    pub freezes: u64 = 0,
+    /// Pointer calls that failed.
+    pub errors: u64 = 0,
+    /// Releases because a task of ours was too slow.
+    pub stalls: u64 = 0,
+    pub panics: u64 = 0,
+    /// The longest gap between two looks of the watchdog.
+    pub gap_ns: u64 = 0,
+    /// How long the command ran.
+    pub ran_ns: u64 = 0,
+    /// Why freezes ended, and how often; only what happened.
+    pub releases: Vec<(bloodpad.core.Lease.Reason, u64)> = [],
+}
+
+/// Something in the run itself went wrong. Then no judgement can be a PASS.
+priv fn Facts.problems(f: Facts) -> Vec<str> {
+    let out: Vec<str> = []
+    if !f.released { out.push("The last release of the pointer was not confirmed.") }
+    if f.errors > 0 { out.push("${f.errors} pointer calls failed.") }
+    if f.stalls > 0 { out.push("${f.stalls} times the pointer was let go because a part of Bloodpad was too slow.") }
+    out
+}
+
+/// One command. `say` takes lines for the user.
+pub trait Exam {
+    fn intro(e: Self, mut say: Vec<str>)
+    fn layout(e: Self) -> bloodpad.core.Layout { default_layout() }
+    /// Which haptic tick each zone of that layout gives. Empty for the usual ones.
+    fn ticks(e: Self) -> Vec<u32> { [] }
+    fn take(mut e: Self, news: News, mut say: Vec<str>)
+    /// Every 10 ms or so.
+    fn turn(mut e: Self, now: u64, mut say: Vec<str>) {}
+    /// The state that the overlay will show, whenever it changes.
+    fn seen(mut e: Self, p: bloodpad.session.Picture, layer: Option<bloodpad.core.Layer>, mut say: Vec<str>) {}
+    /// Whether `look` is wanted now.
+    fn wants_pointer(e: Self) -> bool { false }
+    /// Where the pointer is, right after `turn`, and whether that is at an edge of the screen.
+    fn look(mut e: Self, now: u64, x: f64, y: f64, at_edge: bool, mut say: Vec<str>) {}
+    /// Every PULSE_NS.
+    fn pulse(mut e: Self, p: Pulse, mut say: Vec<str>) {}
+    /// Nothing more is needed.
+    fn is_done(e: Self) -> bool { false }
+    fn judge(e: Self, facts: Facts, mut say: Vec<str>) -> Verdict
+}
+
+/// Says the general problems, and lowers a verdict that they don't allow.
+priv fn settle(facts: Facts, verdict: Verdict, mut say: Vec<str>) -> Verdict {
+    let problems = facts.problems()
+    let is_bad = !problems.is_empty()
+    for p in move problems { say.push(p) }
+    if facts.panics > 0 { say.push("The panic shortcut was used.") }
+    if is_bad { return .Fail }
+    if facts.lost + facts.dropped > 0 {
+        say.push("${facts.lost + facts.dropped} touches got lost on the way, so this doesn't show everything.")
+        if verdict == .Pass { return .Inconclusive }
+    }
+    verdict
+}
