@@ -148,6 +148,26 @@ pub fn keys_problem(text: str) -> Option<str> {
     }
 }
 
+/// Whether pressing `text` is Return, or what a terminal can take for it: ctrl+m, ctrl+j and ctrl+o, and ctrl with a letter that isn't Latin,
+/// which can be on the same key as one of those. Other modifiers don't change that.
+pub fn is_return(text: str) -> bool {
+    let .Ok((flags, key)) = try split_keys(text) else { return false }
+    key == "return" || key == "enter" || flags & CTRL != 0 && (key == "m" || key == "j" || key == "o" || !key.is_ascii())
+}
+
+/// Whether pressing `text` types a character, as "a", "shift+a", "plus" or "space" do.
+pub fn types_char(text: str) -> bool {
+    let .Ok((flags, key)) = try split_keys(text) else { return false }
+    flags & (CMD | CTRL | OPTION) == 0 && (key == "space" || named_char(key) is .Some(_) || only_char(key) is .Some(_))
+}
+
+/// Whether a shell can have a command of its own on `text`, which could also run the line: keys with ctrl or option, and Escape, which stands
+/// for option there.
+pub fn is_line_key(text: str) -> bool {
+    let .Ok((flags, key)) = try split_keys(text) else { return false }
+    flags & (CTRL | OPTION) != 0 || key == "escape" || key == "esc"
+}
+
 priv fn no_key(name: str) -> Trouble { Trouble.refused("there is no key called \"${quote(name)}\"") }
 
 /// The flags of the modifiers, and the name of the key after them.

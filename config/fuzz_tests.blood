@@ -11,6 +11,9 @@ priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
     d.state % std.num.max(sides, 1)
 }
 
+/// For other files, which don't see the method.
+priv fn rolled(mut d: Dice, sides: u64) -> u64 { d.roll(sides) }
+
 priv const NAMES: [str; 14] = ["media", "volume", "next", "safari", "new_note", "é", "日本", "👍🏽", "a.b", "é.é", "", " ", "\"q\"", "x\ny"]
 priv const PIECES: [str; 30] = [
     "é", "日本", "👍🏽", "\u{feff}", "\u{202e}", "\"", "'", "\"\"\"", "[", "]", "{", "}", "=", ".", ",", "#", "\n", "\r\n", "\\", "\\u", "-1", "nan", "1e999", "0.0",

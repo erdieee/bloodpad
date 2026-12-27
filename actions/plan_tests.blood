@@ -196,6 +196,20 @@ test "without scripts only plain folders and installed apps are opened" {
     }
 }
 
+test "open_file counts as harmless only for an installed app" {
+    for path in ["/Applications/A.app", "/Applications/Utilities/A.APP/", "~/Applications/A.app", "/System/Applications/A.app", "/System/Cryptexes/App/System/Applications/Safari.app"] {
+        assert !may_run(path)
+    }
+    for path in [
+        "", "/", "~/a.txt", "~/tool", "~/Downloads/", "~/a.workflow/", "/Applications/", "/Applications/a.txt", "/Applications/A.app/Contents/MacOS/A", "~/Downloads/A.app", "~/Downloads/A.app//",
+        "/Applications/../tmp/A.app", "/tmp/.app/", "/ApplicationsX/A.app", "/Users/you/Applications/A.app",
+    ] {
+        assert may_run(path)
+    }
+    // A document needs no scripts, but in a pad from somebody else it has to be confirmed.
+    for ending in SAFE_ENDINGS { assert may_run("~/a.$ending") && may_open(plain("/tmp/a.$ending")) }
+}
+
 test "open_app takes no path, with or without scripts" {
     for bad in ["/tmp/Evil.app", "Evil.app/", "../Evil", "~/Evil.app", "./x", "/bin/ls", "file:///tmp/Evil.app", "Macintosh HD:tmp:Evil.app"] {
         assert starts(.OpenApp(bad.clone()), false).starts_with("refused: open_app takes") && starts(.OpenApp(bad.clone()), true).starts_with("refused: open_app takes")

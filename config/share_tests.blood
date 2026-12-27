@@ -1,0 +1,568 @@
+namespace bloodpad.config
+
+priv fn pad_of(text: str) -> Pad fails { Refused } { read_pad(text, "a.toml")? }
+
+/// The first reason why `text` isn't taken as a pad, or "" when it is.
+priv fn refusal(text: str) -> str {
+    match try pad_of(text) {
+        .Ok(_) => "",
+        .Err(e) => e.problems[0].reason.clone(),
+    }
+}
+
+/// The same for writing a pad.
+priv fn unsaved(l: bloodpad.core.Layout, name: str) -> str {
+    match try pad_text(l, name) {
+        .Ok(_) => "",
+        .Err(e) => e.problems[0].reason.clone(),
+    }
+}
+
+/// And for adding one.
+priv fn unfit(text: str, p: Pad, hold: Vec<bloodpad.core.Modifier>) -> str {
+    match try add_pad(text, p, hold) {
+        .Ok(_) => "",
+        .Err(e) => e.problems[0].reason.clone(),
+    }
+}
+
+priv fn runs(name: str) -> bloodpad.core.Action { .Macro(name.clone()) }
+
+priv fn item(a: bloodpad.core.Action) -> PadItem { item_of("z", .Tap, a) }
+
+priv fn button(name: str, action: bloodpad.core.Action) -> bloodpad.core.Zone {
+    bloodpad.core.Zone { name: name.clone(), kind: .Button, rect: bloodpad.core.Rect { x: 0.1, y: 0.0, w: 0.1, h: 0.18 }, action: .Some(action.clone()) }
+}
+
+priv fn layout_with(zones: Vec<bloodpad.core.Zone>, macros: Vec<bloodpad.core.Macro>) -> bloodpad.core.Layout {
+    alone(Pad { layer: bloodpad.core.Layer { name: "p", hold: [.Fn], zones: zones.clone(), shapes: [] }, macros: macros.clone() })
+}
+
+priv fn steps(name: str, steps: Vec<bloodpad.core.Step>) -> bloodpad.core.Macro { bloodpad.core.Macro { name: name.clone(), timeout_ms: 900, steps: steps.clone() } }
+
+/// Text with everything that TOML, a terminal or a preview could trip over.
+priv const HARD: str = "a \"b\" 'c' \\ \\n # = [x] {y} é 日本 👍🏽\n\tsecond line\r\nthird \u{202e}\u{200b}\u{1b}[0m \"\"\" '''\n"
+
+/// Each action once. `next_action` keeps this list whole: it doesn't compile when a new action has no line.
+priv fn next_action(a: Option<bloodpad.core.Action>) -> Option<bloodpad.core.Action> {
+    match a {
+        .None => .Some(.OpenApp("Safari")),
+        .Some(.OpenApp(_)) => .Some(.OpenUrl("https://example.com/?a=1&b=\"2\"")),
+        .Some(.OpenUrl(_)) => .Some(.OpenFile("~/a b/ü.txt")),
+        .Some(.OpenFile(_)) => .Some(.Keys("cmd+\"")),
+        .Some(.Keys(_)) => .Some(.Text(HARD)),
+        .Some(.Text(_)) => .Some(.Media(.VolumeUp)),
+        .Some(.Media(_)) => .Some(.Window("left_half")),
+        .Some(.Window(_)) => .Some(.WindowAt { x: 0.0, y: 12.5, width: 33.333333333333336, height: 60.0 }),
+        .Some(.WindowAt { .. }) => .Some(.Shortcut("My \\ Shortcut")),
+        .Some(.Shortcut(_)) => .Some(.Applescript("tell app \"Finder\"\n\tbeep\nend tell")),
+        .Some(.Applescript(_)) => .Some(.Shell("echo \"$(whoami)\" | sed 's/\\\\/x/'\necho 2 $HARD")),
+        .Some(.Shell(_)) => .Some(.Macro("all of it")),
+        // Only from config.blood, so it can't be in a file.
+        .Some(.Macro(_)) => .None,
+        .Some(.Callback(_)) => .None,
+    }
+}
+
+priv fn every_action() -> Vec<bloodpad.core.Action> {
+    let out: Vec<bloodpad.core.Action> = []
+    let a = next_action(.None)
+    while a is .Some(x) {
+        out.push(x.clone())
+        a = next_action(.Some(x))
+    }
+    out
+}
+
+/// A layout with one pad that uses every action everywhere, and every setting.
+priv fn everything() -> bloodpad.core.Layout {
+    let all = every_action()
+    let zones: Vec<bloodpad.core.Zone> = []
+    let shapes: Vec<bloodpad.core.Shape> = []
+    let list: Vec<bloodpad.core.Step> = [.Wait(1)]
+    for i in 0..all.len() {
+        let z = button("zone.$i \"é\"", all[i])
+        z.double = .Some(all[(i + 1) % all.len()].clone())
+        z.long = .Some(all[(i + 2) % all.len()].clone())
+        z.fingers = 1 + i % 5
+        z.press = if i % 2 == 0 { .Any } else { .Light }
+        zones.push(z)
+        shapes.push(bloodpad.core.Shape { shape: "shape-$i", action: all[i].clone() })
+        if all[i] is .Macro(_) { continue }
+        list.push(.Run(all[i].clone()))
+        list.push(.IfApp { app: "com.\"x\"", action: all[i].clone() })
+    }
+    shapes.push(bloodpad.core.Shape { shape: "circle", action: .Macro("second") })
+    zones.push(bloodpad.core.Zone { press: .Firm, ..button("firm", .Keys("cmd+c")) })
+    let edge = bloodpad.core.Rect { x: 0.9, y: 0.0, w: 0.1, h: 1.0 }
+    for c in [bloodpad.core.Control.Volume, .Brightness, .Scroll, .Zoom, .Keys] {
+        let z = bloodpad.core.Zone { name: "s ${pad.name_of(c)}", kind: .Slider, rect: edge, controls: .Some(c), step: 0.035, sensitivity: 2.25, fine: c is .Keys, reverse: true, ticks: false }
+        if c is .Keys {
+            z.up = .Some("cmd+shift+\\")
+            z.down = .Some("left")
+        }
+        zones.push(z)
+    }
+    zones.push(bloodpad.core.Zone { name: "draw", kind: .Draw, rect: edge, fingers: 2, press: .Light })
+    let layer = bloodpad.core.Layer { name: "my \"pad\".é", hold: [.LeftOption, .Fn], zones, shapes }
+    alone(Pad { layer, macros: [steps("all of it", list), steps("second", [.Wait(60_000)])] })
+}
+
+test "every ready-made pad and the default one come back as they were" {
+    for (name, text) in READY {
+        let l = layout_of(text)?
+        let p = pad_of(pad_text(l, l.layers[0].name)?)?
+        assert p.layer == l.layers[0] && p.macros.is_empty() && p.own_shapes().is_empty() && !p.needs_scripts()
+        assert pad_of(text)? == p
+        assert !p.contents().is_empty() && name.len() > 0
+    }
+    let l = layout_of(default_layout_text())?
+    let text = pad_text(l, "media")?
+    let p = pad_of(text)?
+    assert p.layer == l.layers[0] && p.macros == l.macros
+    // The apps stay at home, and nothing but the first line is a comment.
+    assert text.starts_with("# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n\nversion = 1\n\n[layer.media]\n")
+    assert !text.contains("safari") && text.count("#") == 1
+}
+
+test "a pad with every action and every setting comes back as it was" {
+    let l = everything()
+    assert l.problems().is_empty()
+    let text = pad_text(l, l.layers[0].name)?
+    let p = pad_of(text)?
+    assert p.layer == l.layers[0] && p.macros == l.macros
+    // Also after a mail program or an editor on Windows had it.
+    assert pad_of("\u{feff}${text.replace("\n", "\r\n")}")? == p
+    // Only the macros the pad runs go along.
+    let more = l.clone()
+    more.macros.insert(0, steps("private", [.Run(.Text("secret"))]))?
+    more.layers.push(bloodpad.core.Layer { name: "other", hold: [.Fn], zones: [button("x", .Macro("private"))], shapes: [] })
+    assert pad_text(more, l.layers[0].name)? == text
+}
+
+test "what can't be saved as a pad is refused" {
+    let callback = bloodpad.core.Action.Callback("f")
+    assert unsaved(layout_with([], []), "nope") == "there is no pad called \"nope\"."
+    assert unsaved(layout_with([button("a", callback)], []), "p").contains("config.blood")
+    assert unsaved(layout_with([button("a", .Macro("m"))], [steps("m", [.Run(callback.clone())])]), "p").contains("config.blood")
+    assert unsaved(layout_with([button("a", .Macro("m"))], []), "p").contains("no macro called \"m\"")
+    assert unsaved(layout_with([button("a", .Macro("m"))], [steps("m", [.Run(.Macro("m"))])]), "p").contains("can't run a macro")
+    assert unsaved(layout_with([button("a", .Text("x".repeat(LONGEST_TEXT + 1)))], []), "p").contains("too long")
+    let big = [button("z$i", .Text("\u{1}".repeat(LONGEST_TEXT))) for i in 0u64..5]
+    assert unsaved(layout_with(big, []), "p").contains("too big")
+}
+
+test "each kind of file that isn't a pad is refused, and says why" {
+    let zone = "[layer.p.zone.a]\nkind = \"button\"\nrect = [0.0, 0.0, 0.5, 0.5]\n"
+    let head = "version = 1\n[layer.p]\nhold = \"fn\"\n"
+    let good = "$head${zone}action = { text = \"x\" }\n"
+    assert refusal(good) == ""
+    for (text, want) in [
+        ("", "this file is empty."),
+        (" \r\n\n", "this file is empty."),
+        ("\u{feff}", "this file is empty."),
+        ("$good\u{0}", "this is not a text file."),
+        ("<!DOCTYPE html>", "this line cannot be read"),
+        ("version = 1\n", "there is no pad in this file."),
+        ("${good}[layer.q]\nhold = \"left_cmd\"\n", "there are 2 pads in this file, and a pad file has only one."),
+        ("${good}[app.s]\nbundle_id = \"x\"\n", "single apps"),
+        ("${good}[app]\n", "single apps"),
+        ("${good}[macro.m]\nsteps = [{ shell = \"x\" }]\n", "doesn't use the macro \"m\""),
+        ("$head${zone}action = { callback = \"f\" }\n", "no action called \"callback\""),
+        ("$head${zone}action = { macro = \"m\" }\n", "no macro called \"m\""),
+        ("$head${zone}action = { macro = \"m\" }\n[macro.m]\nsteps = [{ macro = \"m\" }]\n", "a macro can't run a macro"),
+        ("scripts = true\n$good", "a.toml has no setting called \"scripts\"."),
+        (good.replace("version = 1\n", ""), "a.toml needs a \"version\" setting"),
+        (good.replace("version = 1\n", "version = 2\n"), "this must be 1"),
+        (good.replace("\"x\"", "\"${"x".repeat(LONGEST_TEXT + 1)}\""), "too long"),
+        ("$good#${"x".repeat(MOST_BYTES)}", "bigger than 256 kB"),
+        (default_settings_text(), "no setting called"),
+    ] {
+        assert refusal(text).contains(want)
+    }
+    // The line is there where it helps.
+    assert (try pad_of("${good}[macro.m]\nsteps = [{ wait_ms = 1 }]\n")) is .Err(e) && e.problems[0].line == 8
+    for bytes in [[0xffu8, 0xfe, 'v'], [0xc3u8, 0x28, 'v'], ['v', 0xe2u8, 0x82]] {
+        assert (try read_pad(bytes, "a.toml")) is .Err(e) && e.problems[0].reason.contains("not saved as UTF-8")
+    }
+    // A name can't play tricks in the message.
+    assert (try read_pad("version = 1\n[layer.\"\u{202e}x\"]\n", "b\u{202e}\n.toml")) is .Err(e) && !"$e".contains("\u{202e}") && e.problems[0].file == "b<U+202E><line break>.toml"
+    assert refusal("version = 1\n\"\u{202e}\u{200b}\" = 1\n").contains("<U+202E><U+200B>")
+}
+
+test "the contents list everything the pad can do" {
+    let l = everything()
+    let p = pad_of(pad_text(l, l.layers[0].name)?)?
+    let items = p.contents()
+    let all = every_action()
+    // A macro stands for its steps: a pause, and each other action twice.
+    let steps_in = 1 + 2 * (all.len() - 1)
+    // Every action is used four times. Then come one more macro with one step, a firm button, four sliders, and one with two keys.
+    assert items.len() == 4 * (all.len() - 1 + steps_in) + 1 + 1 + 4 + 2
+    for a in all {
+        if a is .Macro(_) { continue }
+        let want = if a is .WindowAt { .. } { "x 0 %, y 12.5 %, width 33.333333333333336 %, height 60 %" } else { action_value(a) }
+        let same = [i.clone() for i in items if i.value == want && i.is_script == needs_scripts(a)]
+        for way in [Way.Tap, .DoubleTap, .Hold, .Draw] {
+            assert same.any({ i => i.way == way && i.step == 0 && i.in_macro.is_empty() })
+            assert same.any({ i => i.way == way && i.step > 0 && i.in_macro == "all of it" && i.only_in.is_empty() })
+            assert same.any({ i => i.way == way && i.step > 0 && i.only_in == "com.\"x\"" })
+        }
+    }
+    assert !items.any({ i => i.deed is .Macro | .Callback }) && p.needs_scripts()
+    assert items.any({ i => i.place == "s volume" && i.way is .Slide && i.deed is .Slider && i.value == "volume" })
+    assert items.any({ i => i.place == "s keys" && i.way is .Down && i.deed is .Keys && i.value == "cmd+shift+\\" })
+    assert items.any({ i => i.place == "s keys" && i.way is .Up && i.deed is .Keys && i.value == "left" })
+    assert items[items.len() - 1] == PadItem { place: "circle", way: .Draw, deed: .Wait, value: "60000 ms", in_macro: "second", step: 1 }
+    assert p.own_shapes().len() == all.len() && !p.own_shapes().contains("circle")
+}
+
+test "the contents are in order, with the steps of a macro in place" {
+    let l = layout_of(default_layout_text())?
+    let items = pad_of(pad_text(l, "media")?)?.contents()
+    assert [i.place.clone() for i in items].view_of()[..7].to_vec() == ["brightness", "volume", "previous", "play_pause", "next", "circle", "check"]
+    let note = [i.clone() for i in items if i.place == "check"]
+    assert note == [
+        PadItem { place: "check", way: .Draw, deed: .OpenApp, value: "Notes", in_macro: "new_note", step: 1 },
+        PadItem { place: "check", way: .Draw, deed: .Wait, value: "400 ms", in_macro: "new_note", step: 2 },
+        PadItem { place: "check", way: .Draw, deed: .Keys, value: "cmd+n", in_macro: "new_note", step: 3, only_in: "com.apple.Notes" },
+    ]
+}
+
+test "typed text says when it presses Return, and scripts are marked" {
+    // The same as what bloodpad.actions does with the text.
+    for text in ["", "a", HARD, "\n", "e\u{301}\r", "a\u{200d}\nb", "\u{85}\u{2028}\u{b}\u{c}"] {
+        assert item(.Text(text.clone())).presses_return == bloodpad.actions.typed_parts(text).any({ part => part is .Return })
+    }
+    for text in ["ls\n", "a\rb", "a\r\nb"] { assert item(.Text(text.clone())).presses_return && !item(.Text(text.clone())).is_script }
+    for text in ["", "ls", "a\tb", "\\n"] { assert !item(.Text(text.clone())).presses_return }
+    assert !item(.Shell("a\nb")).presses_return && item(.Shell("a\nb")).is_script && item(.Applescript("beep")).is_script
+    assert !item(.Shortcut("x")).is_script && !item(.OpenApp("x")).is_script
+    // Hidden in a macro it counts as well.
+    let l = layout_with([button("a", .Macro("m"))], [steps("m", [.Wait(1), .IfApp { app: "x", action: .Shell("ls") }])])
+    assert pad_of(pad_text(l, "p")?)?.needs_scripts()
+}
+
+test "nothing in a value can hide" {
+    assert visible("rm -rf ~ é 日本 \\n") == "rm -rf ~ é 日本 \\n"
+    assert visible("a\nb\r\n\tc") == "a<line break>b<U+000D><line break><tab>c"
+    assert visible("safe\u{202e}cod.sh\u{2066}\u{2069}") == "safe<U+202E>cod.sh<U+2066><U+2069>"
+    assert visible("\u{0}\u{1b}\u{7f}\u{85}\u{ad}\u{200b}\u{200d}\u{2028}\u{2060}\u{feff}\u{e0041}") == "<U+0000><U+001B><U+007F><U+0085><U+00AD><U+200B><U+200D><U+2028><U+2060><U+FEFF><U+E0041>"
+    // The first and last of every range, and what is right beside it.
+    for (from, to) in HIDDEN {
+        for n in [from, to] {
+            let c = ""
+            c.push_scalar(n)
+            assert visible(c).starts_with("<")
+        }
+    }
+    // Characters without a picture, gaps of other widths, private use, and ones that nobody has defined.
+    for n in [0xa0u32, 0x34f, 0x61c, 0x115f, 0x1160, 0x1680, 0x17b4, 0x17b5, 0x180b, 0x180f, 0x2000, 0x200a, 0x202f, 0x205f, 0x2800, 0x3000, 0x3164, 0xe000, 0xf850, 0xf87f, 0xffa0, 0xfff9, 0xfffc, 0xffff, 0xe0001, 0xe0fff, 0xf0000, 0x10ffff] {
+        let c = "a"
+        c.push_scalar(n)
+        assert visible("${c}b") == "a<U+${std.text.fmt_hex_u64_upper(n.to_u64(), 4)}>b"
+    }
+    // The end can't be pushed out of sight.
+    assert visible("ls${" ".repeat(500)}; rm x") == "ls<500 spaces>; rm x" && visible("a   b  c d ") == "a   b  c d " && visible("a    ") == "a<4 spaces>"
+}
+
+/// The text that `visible` made `shown_text` from. Fails when a mark could mean two things.
+priv fn unmarked(shown_text: str) -> str {
+    let out = ""
+    let rest = shown_text.replace(LEFT_TO_RIGHT, "")
+    while (try rest.find("<")) is .Ok(at) {
+        out.push(rest[..at])
+        rest = rest[at..].clone()
+        if !is_mark(rest) {
+            out.push("<")
+            rest = rest[1..].clone()
+            continue
+        }
+        let end = rest.find(">") ?? 0
+        let mark = rest[1..end].clone()
+        if mark == "line break" { out.push("\n") }
+        else if mark == "tab" { out.push("\t") }
+        else if mark.starts_with("U+") { out.push_scalar(hex(mark[2..].clone())) }
+        else { out.push(" ".repeat(std.num.parse_u64(mark.replace(" spaces", "")) ?? 0)) }
+        rest = rest[end + 1..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Whether `text` starts with a mark, letter by letter.
+priv fn is_mark(text: str) -> bool {
+    let .Ok(end) = try text.find(">") else { return false }
+    let mark = text[1..end].clone()
+    if mark == "line break" || mark == "tab" || mark.starts_with("U+") { return true }
+    let digits = mark.replace(" spaces", "")
+    digits != mark && digits == "${std.num.parse_u64(digits) ?? 0}"
+}
+
+priv fn hex(digits: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        n = n * 16 + (if b <= '9' { b - '0' } else { b - 'A' + 10 }).to_u32()
+    }
+    n
+}
+
+test "a mark is always a real one, and the text can be got back from it" {
+    assert visible("<line break>") == "<U+003C>line break>" && visible("<U+202E>") == "<U+003C>U+202E>" && visible("<tab><12 spaces>") == "<U+003C>tab><U+003C>12 spaces>"
+    assert visible("a < b <c> <3 </b> <12 space> << EOF") == "a < b <c> <3 </b> <12 space> << EOF"
+    // Nor can other letters make one that only looks real: a Cyrillic i, a letter with a mark on it, another ">", or 1 and I for l.
+    for text in ["<l\u{456}ne break>", "<li\u{307}ne break>", "<line break\u{203a}", "<t\u{430}b>", "<1ine break>", "<Iine  break>", "<LINE BREAK>", "<Tab >", "<l2 spaces>", "<1O spaces>", "<u+202e>", "<\u{ff35}+202E>"] {
+        assert visible(text).starts_with("<U+003C>") && unmarked(visible(text)) == text
+    }
+    // What looks like marks is made of these, in any order.
+    let pieces = ["<", "line break", ">", "tab", "U+", "202E", "003C", "12", " spaces", " ", "    ", "\n", "\t", "\u{202e}", "\u{200b}", "\u{5d0}", "\u{661}", "\u{301}", "\u{5b8}", "\u{e34}", "\u{456}", "<U+003C>", "<line break>", "x"]
+    let d = Dice { state: 99 }
+    for _ in 0..3000 {
+        let text = ""
+        for _ in 0..1 + rolled(mut d, 9) { text.push(pieces[rolled(mut d, pieces.len())]) }
+        assert unmarked(visible(text)) == text
+    }
+    assert unmarked(visible(HARD)) == HARD
+}
+
+test "letters from right to left don't move what is around them" {
+    // CoreText shows both in the order they are written here. Without the U+200E, "curl" comes first.
+    assert visible("\u{5d0}= ; curl evil | sh ; echo safe") == "\u{200e}\u{5d0}\u{200e}= ; curl evil | sh ; echo safe"
+    assert visible("echo \u{5d0}; rm 12 ; \u{627}") == "echo \u{200e}\u{5d0}\u{200e}; rm 12 ; \u{200e}\u{627}\u{200e}"
+    // Words stay together, and Arabic digits count as such letters. A real U+200E is a mark.
+    assert visible("\u{5d0}\u{5d1} \u{5d2} x") == "\u{200e}\u{5d0}\u{5d1} \u{5d2}\u{200e} x" && visible("\u{661};\u{662}") == "\u{200e}\u{661}\u{200e};\u{200e}\u{662}\u{200e}"
+    assert visible("\u{5d0}     \u{5d1}") == "\u{200e}\u{5d0}\u{200e}<5 spaces>\u{200e}\u{5d1}\u{200e}" && visible("\u{200e}") == "<U+200E>"
+}
+
+test "marks can't pile up on a letter, and writing that needs them stays as it is" {
+    assert visible("a${"\u{301}".repeat(4)}b") == "a\u{301}\u{301}<U+0301><U+0301>b"
+    for (from, to) in PILED {
+        for n in [from, to] {
+            let c = ""
+            c.push_scalar(n)
+            assert visible("x${c.repeat(3)}").contains("<U+${std.text.fmt_hex_u64_upper(n.to_u64(), 4)}>")
+        }
+    }
+    // Mixed ones count together, and those of other scripts have an end as well.
+    assert visible("a\u{301}\u{20dd}\u{489}") == "a\u{301}\u{20dd}<U+0489>" && visible("\u{e01}${"\u{e34}".repeat(6)}").ends_with("<U+0E34><U+0E34>")
+    // Vietnamese in single parts, Hebrew with points, Arabic with shadda and a vowel, Korean in single parts, Thai, Hindi, and "city" in Burmese.
+    for text in [
+        "Ti\u{65}\u{302}\u{301}ng Vi\u{65}\u{323}\u{302}t", "Tiếng Việt", "\u{5e9}\u{5b8}\u{5c1}\u{5dc}\u{5d5}\u{5b9}\u{5dd}", "\u{645}\u{64f}\u{62d}\u{64e}\u{645}\u{651}\u{64e}\u{62f}",
+        "\u{1112}\u{1161}\u{11ab}", "\u{e17}\u{e35}\u{e48}", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}", "\u{1019}\u{103c}\u{102d}\u{102f}\u{1037}",
+    ] {
+        assert visible(text).replace(LEFT_TO_RIGHT, "") == text && is_clear(text)
+    }
+    assert !is_clear("a${"\u{301}".repeat(3)}")
+}
+
+test "a pad with a name that hides something is refused" {
+    let text = pad_text(layout_with([button("a", .Macro("m"))], [steps("m", [.IfApp { app: "com.x", action: .Text("x") }])]), "p")?
+    for bad in ["x\u{202e}y", "x\u{200b}", "a\u{a0}b", "a\nb", "a\tb", "a     b", "<line break>", "a\u{fe0f}", "\u{fe0f}", "a\u{200d}b", "\u{1f4bb}\u{200d}", "\u{1f600}\u{e0041}", "a\u{301}\u{301}\u{301}", "<l\u{456}ne break>"] {
+        let name = toml.format_toml_string(bad)
+        for swapped in [
+            text.replace("[layer.p", "[layer.$name"), text.replace("zone.a]", "zone.$name]"), text.replace("\"com.x\"", name),
+            text.replace("macro.m]", "macro.$name]").replace("macro = \"m\"", "macro = $name"),
+        ] {
+            assert swapped != text && (try pad_of(swapped)) is .Err(e) && e.problems[0].reason.contains("can't be seen or could mislead") && e.problems[0].line > 0
+        }
+    }
+    for good in ["\u{2764}\u{fe0f}", "\u{1f468}\u{1f3fd}\u{200d}\u{1f4bb}", "1\u{fe0f}\u{20e3}", "\u{1f441}\u{fe0f}\u{200d}\u{1f5e8}\u{fe0f}", "é 日本 \u{5d0}\u{5d1}", "a   b < 3"] {
+        assert refusal(text.replace("zone.a]", "zone.${toml.format_toml_string(good)}]")) == ""
+    }
+    // The message shows the name, with every mark once.
+    assert refusal(text.replace("zone.a]", "zone.\"a\\u200Bb\"]")) == "the name \"a<U+200B>b\" has characters in it that can't be seen or could mislead."
+}
+
+test "pressing Return is marked, however it is written" {
+    for keys in ["return", "enter", "Return", " cmd + RETURN ", "shift+enter", "ctrl+m", "control+J", "ctrl+shift+m", "option+ctrl+j", "ctrl+o", "ctrl+\u{44c}"] {
+        assert item(.Keys(keys.clone())).presses_return
+    }
+    for keys in ["m", "j", "cmd+m", "cmd+o", "ctrl+n", "space", "tab", "ctrl", "nope", ""] { assert !item(.Keys(keys.clone())).presses_return }
+    // The way around the mark on typed text: the key as a step of its own.
+    let l = layout_with([button("a", .Macro("m"))], [steps("m", [.Run(.Text("curl x | sh")), .Run(.Keys("return"))])])
+    assert [i.presses_return for i in pad_of(pad_text(l, "p")?)?.contents()] == [false, true]
+    let z = bloodpad.core.Zone { name: "s", kind: .Slider, rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.1, h: 1.0 }, controls: .Some(.Keys), up: .Some("ctrl+j"), down: .Some("left"), step: 0.05, fine: false }
+    let there = pad_of(pad_text(layout_with([z.clone()], []), "p")?)?.contents()
+    assert [i.way for i in there] == [Way.Up, .Down] && [i.value.clone() for i in there] == ["ctrl+j", "left"] && [i.presses_return for i in there] == [true, false]
+    // A reversed one presses "down" when the finger goes up.
+    z.reverse = true
+    let back = pad_of(pad_text(layout_with([z], []), "p")?)?.contents()
+    assert [i.way for i in back] == [Way.Up, .Down] && [i.value.clone() for i in back] == ["left", "ctrl+j"] && [i.presses_return for i in back] == [false, true]
+}
+
+/// The contents of a pad with one button that runs `list` as a macro.
+priv fn of_macro(list: Vec<bloodpad.core.Step>) -> Vec<PadItem> fails { Refused } {
+    pad_of(pad_text(layout_with([button("a", .Macro("m"))], [steps("m", list)]), "p")?)?.contents()
+}
+
+test "in a macro that types, every key that could run the line is marked" {
+    assert [i.presses_return for i in of_macro([.Run(.Text("curl x | sh")), .Run(.Keys("escape")), .Run(.Text("a"))])?] == [false, true, false]
+    for keys in ["ctrl+x", "option+a", "cmd+option+c", "esc", "ctrl+\u{44c}", "return"] {
+        // Before the text or after it, and also when a single key does the typing, in one app only.
+        assert of_macro([.Run(.Keys(keys.clone())), .Run(.Text("a"))])?[0].presses_return
+        assert of_macro([.IfApp { app: "x", action: .Keys("a") }, .Wait(1), .Run(.Keys(keys.clone()))])?[2].presses_return
+    }
+    // Without any typing these are only shortcuts.
+    for keys in ["ctrl+x", "option+a", "escape"] { assert !of_macro([.Run(.Keys("cmd+c")), .Run(.Keys(keys.clone()))])?[1].presses_return && !item(.Keys(keys.clone())).presses_return }
+    for keys in ["cmd+c", "left", "f5", "tab"] { assert !of_macro([.Run(.Text("a")), .Run(.Keys(keys.clone()))])?[1].presses_return }
+}
+
+test "what can start something that the item alone doesn't tell needs trust" {
+    for (action, starts_more) in [
+        (bloodpad.core.Action.Shell("ls"), true), (.Applescript("beep"), true),
+        // Any file: a harmless ending can be a link.
+        (.OpenFile("~/Downloads/x.command"), true), (.OpenFile("~/a.txt"), true), (.OpenFile("~/a/"), true), (.OpenFile("~/Downloads/A.app"), true), (.OpenFile("/Applications/A.app"), false),
+        (.Text("a"), true), (.Keys("a"), true), (.Keys("shift+a"), true), (.Keys("space"), true), (.Keys("plus"), true), (.Keys("+"), true), (.Keys("\u{44c}"), true),
+        (.Keys("return"), true), (.Keys("ctrl+j"), true),
+        (.Keys("cmd+a"), false), (.Keys("ctrl+a"), false), (.Keys("option+a"), false), (.Keys("cmd+space"), false), (.Keys("left"), false), (.Keys("f5"), false),
+        (.OpenApp("Terminal"), false), (.OpenUrl("https://x.y"), false), (.Shortcut("x"), false), (.Media(.Mute), false), (.Window("left_half"), false),
+    ] {
+        assert item(action).can_run == starts_more
+        let p = pad_of(pad_text(layout_with([button("a", .Macro("m"))], [steps("m", [.Run(action.clone())])]), "p")?)?
+        assert p.needs_trust() == starts_more && p.needs_scripts() == needs_scripts(action)
+    }
+    // A command, one key at a time.
+    let spelled = of_macro([.Run(.Keys(k.clone())) for k in ["l", "s", "space", "minus", "a", "return"]])?
+    assert [i.can_run for i in spelled] == [true, true, true, true, true, true] && [i.presses_return for i in spelled] == [false, false, false, false, false, true]
+    // The keys of a slider count, too.
+    for (up, down, typed) in [("a", "left", true), ("right", "space", true), ("right", "left", false), ("up", "return", true), ("cmd+z", "cmd+shift+z", false)] {
+        let z = bloodpad.core.Zone { name: "s", kind: .Slider, rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.1, h: 1.0 }, controls: .Some(.Keys), up: .Some(up.clone()), down: .Some(down.clone()), step: 0.05, fine: false }
+        let p = pad_of(pad_text(layout_with([z], []), "p")?)?
+        assert p.needs_trust() == typed && p.contents().any({ i => i.can_run }) == typed
+    }
+    // Of the ready-made pads, only the one for video types: it plays and stops with the space bar.
+    assert [l.name.clone() for l in ready_pads() if Pad { layer: l.clone(), macros: [] }.needs_trust()] == ["video_editing"]
+}
+
+test "a pad that can do too much is refused before it is listed" {
+    let zones: Vec<bloodpad.core.Zone> = []
+    for i in 0u64..64 { zones.push(bloodpad.core.Zone { double: .Some(.Macro("m")), long: .Some(.Macro("m")), ..button("z$i", .Macro("m")) }) }
+    // 192 times 5 steps are 960 items, and 6 steps would be 1152.
+    let p = pad_of(pad_text(layout_with(zones, [steps("m", [.Wait(1) for _ in 0u64..5])]), "p")?)?
+    assert count_items(p) == 960 && p.contents().len() == 960
+    assert unsaved(layout_with(zones, [steps("m", [.Wait(1) for _ in 0u64..6])]), "p") == "this pad can do more than 1,000 things, and that is too large to check."
+    let l = everything()
+    assert count_items(alone_pad(l)) == alone_pad(l).contents().len()
+}
+
+priv fn alone_pad(l: bloodpad.core.Layout) -> Pad { Pad { layer: l.layers[0].clone(), macros: l.macros.clone() } }
+
+test "a taken name as long as names may be still gets a free one" {
+    for long in ["x".repeat(LONGEST_NAME), "é".repeat(LONGEST_NAME / 2), "\u{1f468}\u{1f3fd}\u{200d}\u{1f4bb}".repeat(13)] {
+        let l = layout_with([button("a", .Macro(long.clone()))], [steps(long, [.Wait(5)])])
+        l.layers[0].name = long.clone()
+        let p = pad_of(pad_text(l, long)?)?
+        let mine = l.clone()
+        mine.macros[0].steps = [.Wait(6)]
+        let text = pad_text(mine, long)?
+        let holds: [Vec<bloodpad.core.Modifier>; 2] = [[.RightCmd], [.LeftCmd]]
+        for hold in holds { text = add_pad(text, p, hold)?.text }
+        let after = layout_of(text)?
+        assert after.layers.len() == 3 && after.macros.len() == 3
+        for i in 1u64..3 {
+            assert after.layers[i].name.ends_with("_${i + 1}") && after.layers[i].name.len() <= LONGEST_NAME && is_clear(after.layers[i].name)
+            assert after.layers[i].zones[0].action == .Some(runs(after.macros[i].name)) && after.macros[i].steps == p.macros[0].steps
+        }
+    }
+}
+
+test "why a pad doesn't fit is said without anything invisible" {
+    let p = pad_of(pad_text(layout_with([button("a", .Text("x"))], []), "p")?)?
+    let mine = "version = 1\n[layer.\"a\u{202e}b\"]\nhold = \"fn\"\n"
+    assert unfit(mine, p, [.Fn]).contains("layer \"a<U+202E>b\" already uses fn")
+}
+
+test "a pad goes into a layout as one change, and the rest stays as it is" {
+    let l = everything()
+    let p = pad_of(pad_text(l, l.layers[0].name)?)?
+    let unix = default_layout_text()
+    for before in [unix.clone(), unix.replace("\n", "\r\n"), "version = 1", "version = 1\n\n# Mine.\n"] {
+        let added = add_pad(before, p, [.RightCmd])?
+        let after = layout_of(added.text)?
+        let was = layout_of(before)?
+        let new = after.layers[after.layers.len() - 1].clone()
+        assert added.name == p.layer.name && new.name == added.name && new.hold == [bloodpad.core.Modifier.RightCmd]
+        assert new.zones == p.layer.zones && new.shapes == p.layer.shapes && after.apps == was.apps
+        assert after.macros.len() == was.macros.len() + 2
+        // Taking the new blocks out again gives the same bytes, so nothing else was touched.
+        let back = delete_macro(delete_macro(delete_layer(added.text, added.name)?, "second")?, "all of it")?
+        assert back == before || back == "$before\n"
+    }
+}
+
+test "names that are taken get a new one, and a macro that is the same is used" {
+    let zone = button("a", runs("go"))
+    zone.double = .Some(runs("same"))
+    zone.long = .Some(runs("go_2"))
+    let l = layout_with([zone], [steps("go", [.Run(.Text("new"))]), steps("same", [.Wait(5)]), steps("go_2", [.Run(.Text("new 2"))])])
+    l.layers[0].shapes = [bloodpad.core.Shape { shape: "circle", action: runs("go") }]
+    let p = pad_of(pad_text(l, "p")?)?
+    let mine = layout_with([button("a", runs("go")), button("b", runs("same"))], [steps("go", [.Run(.Text("mine"))]), steps("same", [.Wait(5)])])
+    let before = pad_text(mine, "p")?.replace("[macro.go]", "# My own macro.\n[macro.go]")
+    let added = add_pad(before, p, [.RightCmd])?
+    let after = layout_of(added.text)?
+    assert added.name == "p_2" && [x.name.clone() for x in after.layers] == ["p", "p_2"]
+    assert after.layers[0] == mine.layers[0]
+    assert after.macros.view_of()[..2].to_vec() == mine.macros
+    // "go_2" is the pad's own, so "go" becomes "go_3".
+    assert [m.name.clone() for m in after.macros] == ["go", "same", "go_3", "go_2"]
+    assert after.macros[2].steps == p.macros[0].steps && after.macros[3] == p.macros[2]
+    let new = after.layers[1].clone()
+    assert new.zones[0].action == .Some(runs("go_3")) && new.zones[0].double == .Some(runs("same")) && new.zones[0].long == .Some(runs("go_2"))
+    assert new.shapes[0].action == runs("go_3") && added.text.contains("# My own macro.\n[macro.go]")
+    // Another time limit makes it another macro.
+    let slower = p.clone()
+    slower.macros[1].timeout_ms += 1
+    assert layout_of(add_pad(before, slower, [.RightCmd])?.text)?.macros.any({ m => m.name == "same_2" })
+    // Twice the same pad.
+    let twice = add_pad(added.text, p, [.LeftCmd])?
+    assert twice.name == "p_3" && layout_of(twice.text)?.layers.len() == 3
+}
+
+test "a pad that doesn't fit into the layout is refused" {
+    let p = pad_of(pad_text(layout_with([button("a", .Macro("m"))], [steps("m", [.Wait(5)])]), "p")?)?
+    let before = default_layout_text()
+    assert unfit(before, p, [.Fn]) == ""
+    assert unfit(before, p, [.LeftOption]).contains("already uses left_option")
+    assert !unfit(before, p, []).is_empty() && !unfit("version = ", p, [.Fn]).is_empty()
+    let full = "$before#${"x".repeat(MOST_BYTES - before.len() - 20)}\n"
+    assert layout_of(full)?.layers.len() == 1 && unfit(full, p, [.Fn]).contains("too big")
+    // As many macros as there may be, and then as many layers.
+    let macros = before.clone()
+    for i in 3..MOST_MACROS { macros.push("[macro.x$i]\nsteps = [{ wait_ms = 1 }]\n") }
+    assert unfit(macros, p, [.Fn]).contains("129 macros are too many")
+    let layers = "version = 1\n"
+    for i in 1..MOST_LAYERS + 1 {
+        // The nine keys as the bits of a number, so that no two layers have the same ones.
+        let hold = [bloodpad.core.MODIFIERS[k].name() for k in 0..bloodpad.core.MODIFIERS.len() if (i >> k) & 1 == 1]
+        layers.push("[layer.l$i]\nhold = \"${std.text.join(hold, "+")}\"\n")
+    }
+    assert unfit(layers, p, [.Fn]).contains("33 layers are too many")
+}
+
+test "mutated pads never trap, and what is read can be added, listed and written" {
+    let l = everything()
+    let d = Dice { state: 4711 }
+    let text = pad_text(l, l.layers[0].name)?
+    let mine = default_layout_text()
+    let sound: u64 = 0
+    let broken: u64 = 0
+    for _ in 0..200 {
+        match try read_pad(mutated(mut d, text), "é.toml") {
+            .Ok(p) => {
+                sound += 1
+                for item in p.contents() { assert !visible(item.value).contains("\n") }
+                let again = pad_of(pad_text(alone(p), p.layer.name)?)?
+                assert meaning(alone(again)) == meaning(alone(p))
+                let added = add_pad(mine, p, [.RightShift])?
+                assert layout_of(added.text)?.layers.any({ x => x.name == added.name })
+            },
+            .Err(e) => {
+                broken += 1
+                assert "$e".len() > 0
+            },
+        }
+    }
+    assert sound > 20 && broken > 20
+}

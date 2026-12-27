@@ -491,12 +491,17 @@ pub fn add_layer(text: str, layer: bloodpad.core.Layer) -> str fails { Refused }
     let want = now(text)?
     fresh("layer", layer.name, layer_names(want))?
     want.layers.push(layer.clone())
+    agreed(insert(text, ["layer"], layer_block(layer))?, want)?
+}
+
+/// A whole layer the way layout.toml writes it.
+priv fn layer_block(layer: bloodpad.core.Layer) -> str {
     let keys: Vec<str> = ["layer", layer.name.clone()]
     let block: str = "[${dotted(keys)}]\nhold = \"${bloodpad.core.Mods.of(layer.hold.view_of()).text()}\"\n"
     for z in layer.zones { block.push("\n${zone_block(with(keys, ["zone", z.name.clone()]), as_change(z), plain_fields(z))}") }
     if layer.shapes.len() > 0 { block.push("\n[${dotted(with(keys, ["shapes"]))}]\n") }
     for s in layer.shapes { block.push("${dotted([s.shape.clone()])} = ${action_text(s.action)}\n") }
-    agreed(insert(text, ["layer"], block)?, want)?
+    block
 }
 
 /// Also where apps change the layer.
@@ -673,10 +678,7 @@ pub fn put_macro(text: str, m: bloodpad.core.Macro) -> str fails { Refused } {
     let .Some(at) = want.macros.find_index({ x => x.name == m.name }) else {
         fresh("macro", m.name, [])?
         want.macros.push(m.clone())
-        let block: str = "[${dotted(keys)}]\ntimeout_ms = ${m.timeout_ms}\nsteps = [\n"
-        for s in m.steps { block.push("    ${step_text(s)},\n") }
-        block.push("]\n")
-        return agreed(insert(text, ["macro"], block)?, want)?
+        return agreed(insert(text, ["macro"], macro_block(m))?, want)?
     }
     let old = want.macros[at].clone()
     want.macros[at] = m.clone()
@@ -698,6 +700,14 @@ pub fn put_macro(text: str, m: bloodpad.core.Macro) -> str fails { Refused } {
         after = drop_path(after, "$list[$n]")?
     }
     agreed(after, want)?
+}
+
+/// A whole macro the way layout.toml writes it.
+priv fn macro_block(m: bloodpad.core.Macro) -> str {
+    let block: str = "[${dotted(["macro", m.name.clone()])}]\ntimeout_ms = ${m.timeout_ms}\nsteps = [\n"
+    for s in m.steps { block.push("    ${step_text(s)},\n") }
+    block.push("]\n")
+    block
 }
 
 /// `a`, or if it runs the macro `name`, the same for `to`.

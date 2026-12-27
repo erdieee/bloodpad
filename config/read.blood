@@ -138,7 +138,14 @@ priv fn inside(mut r: Reader, t: Vec<toml.Entry>, key: str, body: (mut Reader, V
 priv fn each(mut r: Reader, t: Vec<toml.Entry>, key: str, body: (mut Reader, str, Vec<toml.Entry>) -> ()) {
     inside(mut r, t, key) { r, group =>
         for e in group {
-            inside(mut r, group, e.key) { r, sub => body(mut r, e.key, sub) }
+            // Not `inside`, which would look for the key again: slow with thousands of them.
+            if e.value is .Table(sub) {
+                enter(mut r, e.key)
+                body(mut r, e.key, sub)
+                leave(mut r)
+            } else {
+                wrong(mut r, e.key, "a group of settings", e.value)
+            }
         }
     }
 }
@@ -451,8 +458,8 @@ priv fn macros_of(mut r: Reader, t: Vec<toml.Entry>) -> Vec<bloodpad.core.Macro>
 pub fn read_layout(text: str, file: str) -> Reading fails { Refused } {
     let (doc, r) = parse(text, file)?
     let .Table(t) = doc else { fail Refused.one(file, "this is not a layout.") }
-    only(mut r, t, ["version", "layer", "app", "macro"], "layout.toml")
-    if look(t, "version") is .None { missing(mut r, "layout.toml", "version", "1") }
+    only(mut r, t, ["version", "layer", "app", "macro"], file)
+    if look(t, "version") is .None { missing(mut r, file, "version", "1") }
     let layers: Vec<bloodpad.core.Layer> = []
     let version = whole(mut r, t, "version") ?? bloodpad.core.LAYOUT_VERSION
     each(mut r, t, "layer") { r, name, t => layers.push(layer_of(mut r, name, t)) }
