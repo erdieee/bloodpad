@@ -6,11 +6,11 @@ fn a_state(root: str) -> Option<State> needs { std.sys.Clock, std.sys.Fs } {
     if move opened is .Ok(f) { .Some(State.open(move f)) } else { .None }
 }
 
-priv fn size_of(window: Win) -> (f32, f32) {
+priv fn size_of(window: Win, s: State) -> (f32, f32) {
     match window {
         .Settings => (SETTINGS_W, SETTINGS_H),
         .Viewer => (480.0, 560.0),
-        .Welcome => (WELCOME_W, WELCOME_H),
+        .Welcome => (WELCOME_W, s.welcome_h()),
         .Overlay => (OVERLAY_W, OVERLAY_H),
     }
 }
@@ -37,7 +37,7 @@ test "every window fits, can be hit, and can be read, dark and light" {
                 }
                 // About as wide as real letters of 13 points.
                 let text = if scene.window is .Welcome { ui.OutlineText { advance: 6.3 } } else { ui.OutlineText {} }
-                let (usual_width, usual) = size_of(scene.window)
+                let (usual_width, usual) = size_of(scene.window, s)
                 let width = if scene.window is .Settings { s.settings_width } else { usual_width }
                 let height = if scene.window is .Settings { s.settings_h } else { usual }
                 let w = ui.Scene.open<Msg>(4096, width, height)
@@ -163,6 +163,38 @@ test "the welcome window offers to reopen only while a permission is missing, an
             if missing && installed {
                 w.input_with(mut s, .Activate { id: button }, draw_welcome, on_msg)
                 assert s.reopens && s.ends_at != 0
+            }
+        }
+    }
+}
+
+test "the welcome window calls the second permission as this macOS does, and says how to add Bloodpad only where that is needed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = ui.key("root")
+        let list = root.child("permissions")
+        for (macos, name, by_hand) in [
+            ("26.4", "Accessibility", false), ("27.2.1", "Device Control and Data Access", false), ("27.3", "System & App Protection Override", true),
+        ] {
+            for (listen, control, installed) in [(false, false, true), (true, false, true), (false, false, false), (false, true, true), (true, true, true)] {
+                let .Some(s) = a_state(dir.path()) else {
+                    assert false
+                    return
+                }
+                s.control = bloodpad.platform.ControlPermission.of(macos)
+                s.can_listen = listen
+                s.can_control = control
+                s.can_reopen = installed
+                let w = ui.Scene.open<Msg>(1024, WELCOME_W, s.welcome_h())
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 6.3 }, draw_welcome)
+                assert w.a11y.speak(list.child("listen").child("words").child("name")).contains("Input Monitoring")
+                assert w.a11y.speak(list.child("control").child("words").child("name")).contains(name)
+                let steps = list.child("steps")
+                assert w.rect_of(steps) is .Some(_) == (by_hand && !control)
+                if by_hand && !control { assert w.a11y.speak(steps.child("words")).contains("click + under the list and choose Bloodpad") }
+                assert w.rect_of(root.child("end")) is .Some(r) && r.y + r.h <= s.welcome_h() - 20.0
             }
         }
     }

@@ -112,6 +112,7 @@ priv fn place_beside(mut r: ui.app.Runner<Win, Msg>, other: Win, w: f32, h: f32)
 fn State.start(mut s: State, w: Works, l: Link) needs { Desktop } {
     s.can_listen = Desktop.can_listen()
     s.can_control = Desktop.can_control()
+    s.control = bloodpad.platform.ControlPermission.of(Desktop.macos())
     s.can_reopen = Desktop.can_reopen()
     s.login = Desktop.login()
     if !s.welcomed || !s.can_listen { s.welcome_open = true }

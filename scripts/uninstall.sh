@@ -117,6 +117,23 @@ remove_from() {
     say "Removed: $app"
 }
 
+# What macOS $1 calls the permission to press keys and move windows.
+control_name() {
+    major=${1%%.*}
+    minor=${1#"$major"}
+    minor=${minor#.}
+    minor=${minor%%.*}
+    case "$major" in '' | *[!0-9]*) major=0 ;; esac
+    case "$minor" in '' | *[!0-9]*) minor=0 ;; esac
+    if [ "$major" -gt 27 ] || { [ "$major" -eq 27 ] && [ "$minor" -ge 3 ]; }; then
+        echo "System & App Protection Override"
+    elif [ "$major" -eq 27 ]; then
+        echo "Device Control and Data Access"
+    else
+        echo "Accessibility"
+    fi
+}
+
 main() {
     yes=''
     found=''
@@ -157,7 +174,7 @@ main() {
         say "If Bloodpad is there, select it and click the minus button."
     fi
     say "macOS keeps the permissions until you take them away. In System Settings > Privacy & Security, open Input Monitoring and"
-    say "Accessibility. If Bloodpad is there, select it and click the minus button."
+    say "$(control_name "$(sw_vers -productVersion)"). If Bloodpad is there, select it and click the minus button."
 }
 
 main "$@"

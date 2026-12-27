@@ -274,7 +274,11 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
         },
         .Calibrate => s.presses = .Some(Presses {}),
         .StopCalibrating => s.presses = .None,
-        .Ask(what) => s.errands.push(.Ask(what)),
+        .Ask(what) => {
+            s.errands.push(.Ask(what))
+            // macOS's own question may not lead to the list where the app has to be added.
+            if what is .Control && s.control.is_by_hand { s.errands.push(.OpenPrivacy(what)) }
+        },
         .OpenPrivacy(what) => s.errands.push(.OpenPrivacy(what)),
         .Reopen => if s.can_reopen { s.quit(true) },
         .Welcomed => s.close(.Welcome),

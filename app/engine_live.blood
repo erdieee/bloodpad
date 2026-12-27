@@ -51,7 +51,8 @@ priv fn run_once(w: Works) -> Health needs {
     let c = bloodpad.platform.Control.new(limits)
     let session = w.connect()
     let told = false
-    let result = try c.run(move session, bloodpad.platform.RunOptions { blocks_input: blocks }, { => told = mind(w, c, blocks) })
+    let control = bloodpad.platform.ControlPermission.of(bloodpad.platform.Access.macos()).name
+    let result = try c.run(move session, bloodpad.platform.RunOptions { blocks_input: blocks }, { => told = mind(w, c, blocks, control) })
     if has_panicked(c) {
         // Only once: the user may have turned Bloodpad on again since `mind` told it.
         if !told { w.panic() }
@@ -66,7 +67,8 @@ priv fn run_once(w: Works) -> Health needs {
 }
 
 /// The part of a run that belongs to the app: passes on new limits, and says when it is over. True if it told of a panic.
-priv fn mind(w: Works, c: bloodpad.platform.Control, blocks: bool) -> bool {
+/// `control` is what this macOS calls the permission for blocking.
+priv fn mind(w: Works, c: bloodpad.platform.Control, blocks: bool, control: str) -> bool {
     w.tell(.Health(.Running))
     let told = false
     while c.is_running() && !w.is_stopping() && !w.again.load(.SeqCst) && !has_panicked(c) {
@@ -75,7 +77,7 @@ priv fn mind(w: Works, c: bloodpad.platform.Control, blocks: bool) -> bool {
         if blocks && !told {
             let state = c.blocking()
             told = !(state is .Off | .On)
-            if told { w.tell(.NotBlocking(if state is .NoAccess { "Clicks can't be blocked without the Accessibility permission." } else { "macOS doesn't let Bloodpad block clicks right now." })) }
+            if told { w.tell(.NotBlocking(if state is .NoAccess { "Clicks can't be blocked without the $control permission." } else { "macOS doesn't let Bloodpad block clicks right now." })) }
         }
     }
     if !has_panicked(c) { return false }

@@ -516,6 +516,54 @@ test "Check for Updates… in the menu opens the release page once, and only aft
     }
 }
 
+test "Allow… asks macOS, and opens the list too only where Bloodpad has to be added by hand" {
+    provide { std.sys.Host } {
+        let old = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        let new = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+        let keys = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        for (macos, by_hand) in [("", false), ("26.4", false), ("27.2.1", false), ("27.3", true), ("28.0", true)] {
+            let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let .Some(folder) = a_folder(dir.path()) else {
+                assert false
+                return
+            }
+            let s = State.open(move folder)
+            let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+            defer w.close()
+            let l = Link.new()
+            defer Link.close(move l)
+            let mac = Shared.new_mutex(Pretend { listen: false, macos: macos.clone() })
+            defer Shared.release_mutex(move mac)
+            provide { DemoDesktop(mac.share()) } {
+                s.start(w, l)
+                assert s.control == bloodpad.platform.ControlPermission.of(macos)
+                let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+                let link = if by_hand { new.clone() } else { old.clone() }
+                assert take_asked(mac) == ([], [])
+                click_welcome(w, mut s, mut l, .Ask(.Listen))
+                assert take_asked(mac) == ([Permission.Listen], [])
+                click_welcome(w, mut s, mut l, .Ask(.Control))
+                assert take_asked(mac) == ([Permission.Control], if by_hand { [link.clone()] } else { [] })
+                click_welcome(w, mut s, mut l, .OpenPrivacy(.Control))
+                assert take_asked(mac) == ([], [link])
+                click_welcome(w, mut s, mut l, .OpenPrivacy(.Listen))
+                assert take_asked(mac) == ([], [keys.clone()])
+            }
+        }
+    }
+}
+
+priv fn click_welcome(w: Works, mut s: State, mut l: Link, move msg: Msg) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    send(mut s, move msg)
+    let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+}
+
+/// What macOS was asked for since the last call, and which pages were opened.
+priv fn take_asked(mac: Shared<Mutex<Pretend>>) -> (Vec<Permission>, Vec<str>) {
+    mac.with_mutex { mut m => (std.mem.replace(mut m.asked, []), std.mem.replace(mut m.links, [])) }
+}
+
 test "a touch draws the windows again only when one of them shows it" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bloodpad")?

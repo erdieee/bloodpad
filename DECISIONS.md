@@ -76,6 +76,13 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 - A running app doesn't notice that it got Input Monitoring. It has to be started again, so the welcome window has a Reopen button.
 - Without a Developer ID, macOS ties the permissions to the hash of one build. After an update they look on but don't count, so the install script
   removes the old entries with `tccutil reset`.
+- The permission that `AXIsProcessTrusted` checks has three names in System Settings: Accessibility up to macOS 26, Device Control and Data Access in 27.0 to
+  27.2, and System & App Protection Override from 27.3 on, where apps are added with +. This page calls it Accessibility. Sources:
+  [Apple Support 149699](https://support.apple.com/en-us/149699) and the strings of macOS 27.2.1. The names are in `platform/access.blood`, and in both scripts,
+  which are downloaded alone.
+- Bloodpad has not been tried on 27.3. Not verified: that the list has no switches there, that macOS's own question doesn't open that page there, that
+  `com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility` does, and that `tccutil` still calls it Accessibility. Apple calls the button "Bypass
+  System Protections", other reports "Override System Protections", so Bloodpad only says how the name ends.
 
 ## Known limits
 

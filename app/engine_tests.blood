@@ -14,6 +14,7 @@ priv struct Rig {
     is_ending: bool = false,
     /// How often the trackpad was started: once for each run.
     runs: u64 = 0,
+    macos: str = "",
 }
 
 priv const PANIC_FLAGS: u64 = 0x1c_0000
@@ -22,6 +23,7 @@ priv layer bloodpad.platform.Access.Rigged(move r: Shared<Mutex<Rig>>): bloodpad
     fn can_listen() -> bool { r.with_mutex { mut x => x.listen } }
     fn can_post() -> bool { false }
     fn can_block() -> bool { false }
+    fn macos() -> str { r.with_mutex { mut x => x.macos.clone() } }
 }
 
 priv layer bloodpad.platform.Machine.Rigged: bloodpad.platform.Machine needs { bloodpad.platform.Timer } {
@@ -111,7 +113,7 @@ priv layer bloodpad.core.Pointer.Rigged: bloodpad.core.Pointer {
 }
 
 @derive(Copy)
-priv enum Case { NormalEnd, Panic { fails: bool }, EarlyClick, OldWish, Permission, Failure, Halt(bool), Lesson, OffMeanwhile, FileAndPanic, Menu }
+priv enum Case { NormalEnd, Panic { fails: bool }, EarlyClick, OldWish, Permission, Failure, Halt(bool), Lesson, OffMeanwhile, FileAndPanic, Menu, NotBlocking }
 
 /// A whole app on a `Rig`, without windows.
 priv fn with_rig(case: Case) needs { bloodpad.platform.Timer, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
@@ -163,6 +165,7 @@ priv fn run_case(w: Works, mut s: State, r: Shared<Mutex<Rig>>, mac: Shared<Mute
             .OffMeanwhile => check_off_meanwhile(w, mut s, mut l, r),
             .FileAndPanic => check_file_and_panic(w, mut s, mut l, r),
             .Menu => check_menu(w, mut s, mut l, r),
+            .NotBlocking => check_not_blocking(w, mut s, mut l, r),
         }
     }
 }
@@ -298,6 +301,23 @@ priv fn check_permission(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Ri
     r.with_mutex { mut x => x.listen = true }
     assert starts(w, mut s, mut l)
     assert runs_of(r) == 1
+}
+
+test "clicks that can't be blocked are told with this macOS's name for the missing permission" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_rig(.NotBlocking) }
+}
+
+priv fn check_not_blocking(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert starts(w, mut s, mut l) && s.failures.is_empty()
+    for (macos, name) in [("26.4", "Accessibility"), ("27.2", "Device Control and Data Access"), ("27.3", "System & App Protection Override")] {
+        r.with_mutex { mut x => x.macos = macos.clone() }
+        s.settings.blocks_input = true
+        w.apply(l, s)
+        // Each run tells it once.
+        w.again.store(true, .SeqCst)
+        ring(w.engine_bell)
+        assert follow(w, mut s, mut l, 3000, { s => !s.failures.is_empty() && s.failures[0] == "Clicks can't be blocked without the $name permission." })
+    }
 }
 
 test "a failure is told and tried again" {

@@ -1,10 +1,13 @@
 /// `--demo`: the whole app on a pretend Mac. Fake fingers, fake permissions, a folder of its own; no action does anything.
+/// It always pretends to be macOS 27.2.1, whatever this Mac has.
 namespace bloodpad.app
 
 /// Counts what the actions wanted, and does none of it.
 priv struct Pretend {
     volume: f64 = 0.4, brightness: f64 = 0.7, calls: u64 = 0, level_keys: u64 = 0, can_press: bool = true, listen: bool = true, control: bool = false,
-    login: bool = false,
+    login: bool = false, macos: str = "27.2.1",
+    /// The permissions that macOS was to ask for, and the addresses in System Settings that were to be opened.
+    asked: Vec<Permission> = [], links: Vec<str> = [],
     /// The app that an action opened last is in front for the actions after it, as on a real Mac.
     front: str = "com.apple.finder",
     /// The strengths that were to be felt.
@@ -52,8 +55,14 @@ priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop {
     defer forget(move p)
     fn can_listen() -> bool { p.with_mutex { mut x => x.listen } }
     fn can_control() -> bool { p.with_mutex { mut x => x.control } }
-    fn ask(what: Permission) { p.with_mutex { mut x => if what is .Listen { x.listen = true } else { x.control = true } } }
-    fn open_privacy(what: Permission) {}
+    fn macos() -> str { p.with_mutex { mut x => x.macos.clone() } }
+    fn ask(what: Permission) {
+        p.with_mutex { mut x =>
+            x.asked.push(what)
+            if what is .Listen { x.listen = true } else { x.control = true }
+        }
+    }
+    fn open_privacy(what: Permission) { p.with_mutex { mut x => x.links.push(privacy_link(what, x.macos)) } }
     /// It would start the real app.
     fn can_reopen() -> bool { false }
     fn open_path(path: str) {}

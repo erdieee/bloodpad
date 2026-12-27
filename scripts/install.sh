@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs Bloodpad, or updates it. No sudo, and no files outside the Applications folder. If it replaces another build, or finds no
-# Bloodpad there, it also removes old entries of Bloodpad from Input Monitoring and Accessibility, so that macOS asks again.
+# Bloodpad there, it also removes old entries of Bloodpad from the lists of its two permissions, so that macOS asks again.
 #
 #   sh install.sh                    download the latest release, check it, install it
 #   sh install.sh --zip FILE.zip     the same without a download; SHA256SUMS.txt of the release must be next to the zip
@@ -122,6 +122,23 @@ forget() {
     done
 }
 
+# What macOS $1 calls the permission to press keys and move windows.
+control_name() {
+    major=${1%%.*}
+    minor=${1#"$major"}
+    minor=${minor#.}
+    minor=${minor%%.*}
+    case "$major" in '' | *[!0-9]*) major=0 ;; esac
+    case "$minor" in '' | *[!0-9]*) minor=0 ;; esac
+    if [ "$major" -gt 27 ] || { [ "$major" -eq 27 ] && [ "$minor" -ge 3 ]; }; then
+        echo "System & App Protection Override"
+    elif [ "$major" -eq 27 ]; then
+        echo "Device Control and Data Access"
+    else
+        echo "Accessibility"
+    fi
+}
+
 choose_folder() {
     if [ -n "${BLOODPAD_DIR:-}" ]; then
         dir=$BLOODPAD_DIR
@@ -232,14 +249,17 @@ main() {
         say "Bloodpad once, close the message, go to System Settings > Privacy & Security, scroll to Security and click Open Anyway."
     fi
     if [ -d "$stage/old/$APP" ]; then
+        control=$(control_name "$(sw_vers -productVersion)")
         if [ "$(identity "$stage/old/$APP")" = "$(identity "$app")" ]; then
             say "It is the same build as before, so the permissions stay."
         elif forget_permissions; then
-            say "Bloodpad needs Input Monitoring and Accessibility again, because macOS ties them to one version. The old entries are removed."
+            say "Bloodpad needs Input Monitoring and $control again, because macOS ties them to one version."
+            say "The old entries are removed."
             say "Allow both in the welcome window, then click Reopen Bloodpad there."
         else
-            say "Bloodpad needs Input Monitoring and Accessibility again. If it is on in those lists but doesn't work, remove it there with"
-            say "the minus button, add it again with the plus button, and click Reopen Bloodpad in its welcome window."
+            say "Bloodpad needs Input Monitoring and $control again."
+            say "If it is in those lists but doesn't work, remove it there with the minus button, add it again with the plus button,"
+            say "and click Reopen Bloodpad in its welcome window."
         fi
     elif [ -z "${BLOODPAD_DIR:-}" ]; then
         forget_permissions || true # of a Bloodpad that was deleted earlier

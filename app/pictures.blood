@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 81] = [
+priv const SCENES: [Scene; 86] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -73,6 +73,11 @@ priv const SCENES: [Scene; 81] = [
     Scene { name: "welcome-light", window: .Welcome, dark: false },
     Scene { name: "welcome-first", window: .Welcome, dark: true },
     Scene { name: "welcome-first-light", window: .Welcome, dark: false },
+    Scene { name: "welcome-27-2", window: .Welcome, dark: true },
+    Scene { name: "welcome-27-2-light", window: .Welcome, dark: false },
+    Scene { name: "welcome-27-3", window: .Welcome, dark: true },
+    Scene { name: "welcome-27-3-light", window: .Welcome, dark: false },
+    Scene { name: "welcome-27-3-next", window: .Welcome, dark: true },
     Scene { name: "overlay-volume", window: .Overlay, dark: true },
     Scene { name: "overlay-button", window: .Overlay, dark: true },
     Scene { name: "overlay-long", window: .Overlay, dark: true },
@@ -343,6 +348,13 @@ fn State.pose(mut s: State, name: str) {
         // As a new user sees it.
         "welcome-first" | "welcome-first-light" => {
             s.can_listen = false
+            s.can_control = false
+            s.can_reopen = true
+        },
+        // The control permission as newer versions of macOS show it.
+        "welcome-27-2" | "welcome-27-2-light" | "welcome-27-3" | "welcome-27-3-light" | "welcome-27-3-next" => {
+            s.control = bloodpad.platform.ControlPermission.of(if name.starts_with("welcome-27-2") { "27.2" } else { "27.3" })
+            s.can_listen = name == "welcome-27-3-next"
             s.can_control = false
             s.can_reopen = true
         },

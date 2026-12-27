@@ -5,6 +5,8 @@ pub const VIEWER_W: f32 = 480.0
 pub const VIEWER_H: f32 = 640.0
 pub const WELCOME_W: f32 = 620.0
 pub const WELCOME_H: f32 = 660.0
+/// What the steps for adding Bloodpad by hand need below the permission.
+priv const STEPS_H: f32 = 44.0
 /// The room between two windows, and how much lower the second one is when it has to overlap the first.
 priv const GAP: f32 = 16.0
 priv const STEP: f32 = 36.0
@@ -30,6 +32,9 @@ fn beside(other: ui.Rect, area: ui.Rect, w: f32, h: f32) -> ui.app.Point {
     ui.app.Point { x: std.num.max(std.num.min(x, right - w), left), y: std.num.min(std.num.max(top - h, area.y), area.y + area.h - h) }
 }
 
+/// It stays the same while the app runs, whatever is allowed.
+fn State.welcome_h(s: State) -> f32 { WELCOME_H + (if s.control.is_by_hand { STEPS_H } else { 0.0 }) }
+
 /// The overlay stays open, and hidden, once it was needed: opening a window is slow.
 pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     // Without a finger, a drawing or an open viewer, nothing here runs again and again.
@@ -53,7 +58,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     }
     if s.welcome_open {
         sh.window_with(.Welcome, "Welcome to Bloodpad", ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(WELCOME_W, WELCOME_H), min: .Some(ui.app.Size.new(WELCOME_W, WELCOME_H)) }, theme,
+            kind: .Standard { initial_size: ui.app.Size.new(WELCOME_W, s.welcome_h()), min: .Some(ui.app.Size.new(WELCOME_W, s.welcome_h())) }, theme,
         })
         sh.on_close(.Closed(.Welcome))
     }

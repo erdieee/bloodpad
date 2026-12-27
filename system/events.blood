@@ -71,7 +71,8 @@ pub shareable extern service AppKit {
     @objc("visibleFrame") fn free_frame(screen: Obj) -> Box4
 }
 
-pub const NEEDS_ACCESS: str = "Bloodpad needs permission first: System Settings, Privacy & Security, Accessibility"
+/// Without the permission's name: it depends on the version of macOS, and the welcome window behind that menu item shows it.
+pub const NEEDS_ACCESS: str = "Bloodpad needs permission first: choose Permissions… in its menu"
 
 priv fn check_posting() needs { Events } fails { bloodpad.actions.Trouble } {
     if !Events.can_post() { fail bloodpad.actions.Trouble.refused(NEEDS_ACCESS) }

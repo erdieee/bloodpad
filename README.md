@@ -76,10 +76,23 @@ Look for the drop in the menu bar. A welcome window asks for two permissions, an
 | Permission | What Bloodpad does with it | Without it |
 |---|---|---|
 | **Input Monitoring** | Notices when you hold the key | Nothing works |
-| **Accessibility** | Presses keys, types, scrolls, changes the brightness, moves windows | Volume and opening apps, files and websites still work |
+| **Control of the Mac**, whose name depends on your macOS, see below | Presses keys, types, scrolls, changes the brightness, moves windows | Volume and opening apps, files and websites still work |
 
-Click **Allow…** for each and turn Bloodpad on in the list that opens. If nothing changes, click **Reopen Bloodpad** in the welcome window. Closing the
-window doesn't quit Bloodpad; **Permissions…** in the menu brings it back.
+Apple has renamed the second one twice. The welcome window shows the name that your Mac uses:
+
+| macOS | Name in System Settings | How to allow it |
+|---|---|---|
+| 15 and 26 | **Accessibility** | Turn Bloodpad on in the list |
+| 27.0 to 27.2 | **Device Control and Data Access** | Turn Bloodpad on in the list |
+| 27.3 and later | **System & App Protection Override** | Add Bloodpad with **+**, see below |
+
+Click **Allow…** for each and turn Bloodpad on in the list that opens.
+
+On macOS 27.3 and later you add Bloodpad to the second list yourself. Click **+** under it and choose Bloodpad in your Applications folder. Then click the button that
+ends in "System Protections", not **Choose Apps**, confirm each point and enter your password. Bloodpad has not been tried on macOS 27.3 yet; these steps
+come from [Apple's support page](https://support.apple.com/en-us/149699) and from reports.
+
+If nothing changes, click **Reopen Bloodpad** in the welcome window. Closing the window doesn't quit Bloodpad; **Permissions…** in the menu brings it back.
 
 ## How to use it
 
@@ -260,13 +273,13 @@ commands and AppleScript are off until you turn on **Allow scripts**, and a layo
 ## Good to know
 
 - Bloodpad is new and has been tried on one Mac only: a MacBook with M5 and macOS 27.2.1. It is built for macOS 15 or later, but nobody has tried it on an
-  older version yet. It is made for the built-in trackpad of MacBooks. A Magic Trackpad and several displays are not tested.
+  older version or on 27.3 yet. It is made for the built-in trackpad of MacBooks. A Magic Trackpad and several displays are not tested.
 - Reading the trackpad takes private parts of macOS, which Apple doesn't document. An update of macOS may break Bloodpad.
 - While you hold the key, the pointer stands still, but clicks and two-finger scrolling can still reach the window under it. Blocking them is an
   experimental switch under **General**, **Advanced**, off by default.
 - Not everything has been tried by hand yet, for example learning a new shape, and the ready-made pads for the browser and for video editing. Those two pads follow the shortcuts that the apps document. If something doesn't work for you, please [open an issue](../../issues).
 - After an update, Bloodpad needs the two permissions again, because macOS ties them to one version. The install script removes the old entries. If you
-  updated by hand, and Bloodpad is on in the list but doesn't work, remove it there with the minus button and add it again with the plus button. Then
+  updated by hand, and Bloodpad is in the list but doesn't work, remove it there with the minus button and add it again with the plus button. Then
   click **Reopen Bloodpad** in the welcome window.
 - Volume needs an output that macOS can control. Many external displays only have their own buttons. Brightness is that of the built-in display.
 

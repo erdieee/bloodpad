@@ -6,21 +6,56 @@ pub shareable extern service AccessSystem {
     fn can_listen() -> bool = "CGPreflightListenEventAccess"
     fn can_post() -> bool = "CGPreflightPostEventAccess"
     fn can_block() -> bool = "AXIsProcessTrusted"
+    fn macos(mut out: [u8]) -> i32 = "bp_macos_version"
 }
 
 pub shareable service Access {
     /// Input Monitoring, which the hold keys need.
     fn can_listen() -> bool
-    /// Posting events, which macOS lists under Accessibility. The actions need it; the pointer doesn't.
+    /// Posting events, which macOS lists under `ControlPermission.name`. The actions need it; the pointer doesn't.
     fn can_post() -> bool
-    /// Accessibility, for blocking clicks and scrolling.
+    /// The same permission, for blocking clicks and scrolling.
     fn can_block() -> bool
+    /// The version of macOS, such as "27.2.1", or "" if it can't be read.
+    fn macos() -> str { "" }
 }
 
 pub layer Access.Live: Access needs { AccessSystem } {
     fn can_listen() -> bool { AccessSystem.can_listen() }
     fn can_post() -> bool { AccessSystem.can_post() }
     fn can_block() -> bool { AccessSystem.can_block() }
+    fn macos() -> str {
+        let room = [0u8; 32]
+        let size = AccessSystem.macos(mut room)
+        version_text(room, size)
+    }
+}
+
+/// The first `size` bytes. Below 0 macOS didn't answer.
+priv fn version_text(room: [u8], size: i32) -> str {
+    if size <= 0 || size.to_u64() > room.len() { "" } else { room[..size.to_u64()].to_str() ?? "" }
+}
+
+/// The permission to press keys and move windows, as System Settings shows it.
+@derive(Eq, std.Show)
+pub struct ControlPermission {
+    pub name: str
+    /// Its list has no switch: the user adds the app with + and confirms.
+    pub is_by_hand: bool
+}
+
+/// How this version of macOS shows it. The only place that knows the names; the sources are in DECISIONS.md.
+pub fn ControlPermission.of(macos: str) -> ControlPermission {
+    let (major, minor) = version_of(macos) ?? (0, 0)
+    if major > 27 || major == 27 && minor >= 3 { return ControlPermission { name: "System & App Protection Override", is_by_hand: true } }
+    ControlPermission { name: if major == 27 { "Device Control and Data Access" } else { "Accessibility" }, is_by_hand: false }
+}
+
+/// The first two numbers of a version. `None` if it isn't made of numbers and dots.
+priv fn version_of(text: str) -> Option<(u64, u64)> {
+    let numbers: Vec<u64> = []
+    for part in text.split(".") { numbers.push(std.num.parse_u64(part) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }) }
+    .Some((numbers[0], if numbers.len() > 1 { numbers[1] } else { 0 }))
 }
 
 /// Shows the system's dialog if the user hasn't decided yet. Returns whether access is already granted. A new

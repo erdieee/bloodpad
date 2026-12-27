@@ -138,7 +138,9 @@ pub fn run_command(what: What, most_ns: u64) -> Verdict needs {
     // Before any file is made.
     if !bloodpad.platform.Access.can_listen() { fail .NoAccess }
     if what is .Clicks(_) && !bloodpad.platform.Access.can_block() {
-        fail .Failed("this program has no Accessibility access, so it can't block clicks. Nothing was started, and nobody was asked. Turn on the app you run this from in System Settings > Privacy & Security > Accessibility, then quit that app, open it again and repeat the command")
+        let control = bloodpad.platform.ControlPermission.of(bloodpad.platform.Access.macos())
+        let how = if control.is_by_hand { "Add the app you run this from with + and the button that ends in “System Protections”, not “Choose Apps”, in" } else { "Turn on the app you run this from in" }
+        fail .Failed("this program has no ${control.name} access, so it can't block clicks. Nothing was started, and nobody was asked. $how System Settings > Privacy & Security > ${control.name}, then quit that app, open it again and repeat the command")
     }
     if what is .Record(path) {
         make_folder(path, build_folder()?)?

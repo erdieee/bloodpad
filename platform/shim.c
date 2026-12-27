@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -229,11 +230,18 @@ CFMachPortRef bp_count_start(uint64_t mask, CGEventTapCallBack answer, void *rol
     return start_tap(kCGAnnotatedSessionEventTap, kCGEventTapOptionListenOnly, true, mask, answer, role);
 }
 
-// Shows the system's dialog if Accessibility access is missing. Returns whether it is granted.
+// Shows the system's dialog if the permission behind AXIsProcessTrusted is missing. Returns whether it is granted.
 bool bp_ask_accessibility(void) {
     CFDictionaryRef ask = CFDictionaryCreate(NULL, (const void *[]){kAXTrustedCheckOptionPrompt}, (const void *[]){kCFBooleanTrue}, 1,
                                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     bool granted = AXIsProcessTrustedWithOptions(ask);
     CFRelease(ask);
     return granted;
+}
+
+// The version of macOS, such as 27.2.1. Returns its length, or -1.
+int32_t bp_macos_version(uint8_t *out, size_t size) {
+    size_t used = size;
+    if (sysctlbyname("kern.osproductversion", out, &used, NULL, 0) != 0 || used == 0) return -1;
+    return (int32_t)used - 1;  // without the 0 at the end
 }

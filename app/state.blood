@@ -317,6 +317,8 @@ pub struct State {
 
     pub can_listen: bool = true,
     pub can_control: bool = true,
+    /// What this macOS calls the second one, and how it is given.
+    pub control: bloodpad.platform.ControlPermission = bloodpad.platform.ControlPermission.of(""),
     /// Whether Bloodpad can start itself again: only the installed app, never the demo.
     pub can_reopen: bool = false,
     pub login: Login = .Unavailable,

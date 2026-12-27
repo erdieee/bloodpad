@@ -1,0 +1,32 @@
+/// What macOS calls the permission to press keys and move windows.
+namespace bloodpad.platform
+
+priv fn check_names(name: str, by_hand: bool, versions: [str]) {
+    for macos in versions { assert ControlPermission.of(macos) == ControlPermission { name: name.clone(), is_by_hand: by_hand } }
+}
+
+test "each version of macOS has its own name for the control permission" {
+    check_names("Accessibility", false, ["15.0", "15.7.1", "26", "26.0", "26.4.1", "26.10"])
+    check_names("Device Control and Data Access", false, ["27", "27.0", "27.0.1", "27.2", "27.2.1", "27.2.10"])
+    check_names("System & App Protection Override", true, ["27.3", "27.3.1", "27.10", "27.10.2", "28", "28.0", "30.1", "100.0"])
+}
+
+test "a version that can't be read means the oldest name" {
+    check_names("Accessibility", false, ["", " ", ".", "27.", ".27.3", "27..3", "27.3 beta", "-27.3", "macOS 27.3", "x", "27.x", "99999999999999999999.3"])
+}
+
+test "of what macOS wrote only its own part counts, and nothing if that failed" {
+    let room: [u8] = "27.3.1"
+    assert version_text(room, 6) == "27.3.1" && version_text(room, 4) == "27.3"
+    for bad in [0i32, -1, 7] { assert version_text(room, bad) == "" }
+}
+
+test "the version of this Mac can be read" {
+    provide { AccessSystem } { provide { Access.Live } {
+        let .Some((major, _)) = version_of(Access.macos()) else {
+            assert false
+            return
+        }
+        assert major >= 15
+    } }
+}

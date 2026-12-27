@@ -8,6 +8,8 @@ pub service Desktop {
     fn can_listen() -> bool
     /// Posting keys and moving windows.
     fn can_control() -> bool
+    /// The version of macOS, or "".
+    fn macos() -> str
     /// Shows macOS's own question. Only after a click on its button.
     fn ask(what: Permission)
     fn open_privacy(what: Permission)
@@ -37,16 +39,16 @@ pub layer Desktop.Live: Desktop needs {
     defer close_ticker(move ticker)
     fn can_listen() -> bool { bloodpad.platform.Access.can_listen() }
     fn can_control() -> bool { bloodpad.platform.Access.can_post() && bloodpad.platform.Access.can_block() }
+    fn macos() -> str { bloodpad.platform.Access.macos() }
     fn ask(what: Permission) {
         let _ = match what {
             .Listen => bloodpad.platform.AccessPrompt.request_listen(),
-            // Accessibility covers posting events, too: one question is enough.
+            // This one covers posting events, too: one question is enough.
             .Control => bloodpad.platform.AccessPrompt.request_block(),
         }
     }
     fn open_privacy(what: Permission) {
-        let pane = if what is .Listen { "Privacy_ListenEvent" } else { "Privacy_Accessibility" }
-        if Cocoa.url(Cocoa.ns_url(), ns("x-apple.systempreferences:com.apple.preference.security?$pane")) is .Some(url) {
+        if Cocoa.url(Cocoa.ns_url(), ns(privacy_link(what, bloodpad.platform.Access.macos()))) is .Some(url) {
             let _ = Cocoa.open_url(Cocoa.workspace(Cocoa.ns_workspace()), url)
         }
     }
@@ -82,6 +84,16 @@ pub layer Desktop.Live: Desktop needs {
         if bloodpad.platform.tick_for(strength) is .Some(id) { ticker.with_mutex { mut t => t.tick_as(id, std.sys.Clock.now()) } }
     }
     fn desk() -> bloodpad.actions.Desk { bloodpad.system.read_desk() }
+}
+
+/// The page of System Settings with the list for `what`. The one where apps are added by hand has another address.
+fn privacy_link(what: Permission, macos: str) -> str {
+    match what {
+        .Listen => "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+        .Control => if bloodpad.platform.ControlPermission.of(macos).is_by_hand {
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+        } else { "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" },
+    }
 }
 
 priv fn close_ticker(move ticker: Shared<Mutex<bloodpad.platform.Ticker>>) needs { bloodpad.platform.Haptics } {

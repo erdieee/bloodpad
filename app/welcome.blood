@@ -15,7 +15,10 @@ pub fn draw_welcome(s: State, mut v: ui.View<Msg>) {
         group(mut v, l, "permissions") { mut v =>
             permission(mut v, l, "listen", "Input Monitoring", "To notice when you hold the key. Bloodpad doesn't record what you type.", s.can_listen, true, .Listen)
             rule(mut v, l, "r")
-            permission(mut v, l, "control", "Accessibility", "To press keys, type, scroll, change the brightness and move windows. Without it, volume and opening apps, files and websites still work.", s.can_control, s.can_listen, .Control)
+            permission(mut v, l, "control", s.control.name, "To press keys, type, scroll, change the brightness and move windows. Without it, volume and opening apps, files and websites still work.", s.can_control, s.can_listen, .Control)
+            if s.control.is_by_hand && !s.can_control {
+                v.row("steps", ui.Box { pad: ui.Insets { left: 28.0, right: SOLID, bottom: 10.0 } }) { mut v => body(mut v, l, "words", BY_HAND) }
+            }
             if !s.can_listen || !s.can_control {
                 rule(mut v, l, "r2")
                 again(mut v, s, l)
@@ -42,15 +45,18 @@ pub fn draw_welcome(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// How to give the control permission where its list has no switch. Reports differ on the full name of the button.
+priv const BY_HAND: str = "In System Settings, click + under the list and choose Bloodpad. Then click the button that ends in “System Protections”, not “Choose Apps”, and confirm."
+
 /// macOS mostly tells only a newly started program about a new permission. An entry in its list may also belong to an older version.
 priv fn again(mut v: ui.View<Msg>, s: State, l: Look) {
     v.col("again", ui.Box { gap: 6.0, pad: ui.Insets { left: 28.0, top: 9.0, right: SOLID, bottom: 10.0 } }) { mut v =>
         if s.can_reopen {
             v.row("restart", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                body(mut v, l, "words", "Turned on both? Then reopen Bloodpad once.")
+                body(mut v, l, "words", "Allowed both? Then reopen Bloodpad once.")
                 press(mut v, l, "reopen", "Reopen Bloodpad", .Plain, .Reopen)
             }
-        } else { body(mut v, l, "words", "Turned on both? Then quit Bloodpad once and open it again.") }
+        } else { body(mut v, l, "words", "Allowed both? Then quit Bloodpad once and open it again.") }
         quiet(mut v, l, "old", "Still not allowed? Remove the old Bloodpad from the list in System Settings with –, then add it again with +.")
     }
 }
