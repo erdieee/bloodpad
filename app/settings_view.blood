@@ -27,7 +27,7 @@ pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
         v.col("main", ui.Box { h: .Fill, pad: beside }) { mut v =>
             v.row("top", ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 24.0, right: 22.0 } }) { mut v =>
                 match s.page {
-                    .Layers => if s.ready.is_empty() { layers_top(mut v, s, l) } else { ready_top(mut v, s, l) },
+                    .Layers => if s.parcel is .Some(p) { parcel_top(mut v, s, l, p) } else if s.ready.is_empty() { layers_top(mut v, s, l) } else { ready_top(mut v, s, l) },
                     .Shapes => shapes_top(mut v, s, l),
                     .Apps => apps_top(mut v, s, l),
                     .Macros => macros_top(mut v, s, l),
@@ -36,17 +36,19 @@ pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
                 }
             }
             rule(mut v, l, "line")
-            v.scroll("page", ui.Box { h: .Fill }) { mut v =>
-                v.row("middle", ui.Box { justify: .Center }) { mut v =>
-                    v.col("content", ui.Box { max_w: PAGE_W, gap: 14.0, pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 24.0 } }) { mut v =>
-                        if s.page is .Layers | .Shapes | .Apps | .Macros && s.is_locked() { locked(mut v, l) }
-                        match s.page {
-                            .Layers => if s.ready.is_empty() { layers_page(mut v, s, l) } else { ready_page(mut v, s, l) },
-                            .Shapes => shapes_page(mut v, s, l),
-                            .Apps => apps_page(mut v, s, l),
-                            .Macros => macros_page(mut v, s, l),
-                            .General => if s.advanced { advanced_page(mut v, s, l) } else { general_page(mut v, s, l) },
-                            .Problems => problems_page(mut v, s, l),
+            if s.page is .Layers && s.parcel is .Some(p) { parcel_page(mut v, s, l, p) } else {
+                v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+                    v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                        v.col("content", ui.Box { max_w: PAGE_W, gap: 14.0, pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+                            if s.page is .Layers | .Shapes | .Apps | .Macros && s.is_locked() { locked(mut v, l) }
+                            match s.page {
+                                .Layers => if s.ready.is_empty() { layers_page(mut v, s, l) } else { ready_page(mut v, s, l) },
+                                .Shapes => shapes_page(mut v, s, l),
+                                .Apps => apps_page(mut v, s, l),
+                                .Macros => macros_page(mut v, s, l),
+                                .General => if s.advanced { advanced_page(mut v, s, l) } else { general_page(mut v, s, l) },
+                                .Problems => problems_page(mut v, s, l),
+                            }
                         }
                     }
                 }
@@ -92,6 +94,9 @@ priv fn side_line(mut v: ui.View<Msg>, l: Look, name: str, g: Glyph, is_on: bool
     }
 }
 
+/// How much of a change the button for undo names: a pad can have a very long name.
+priv const UNDO_W: f32 = 220.0
+
 /// The last message, and undo.
 priv fn footer(mut v: ui.View<Msg>, s: State, l: Look) {
     let undo = s.undo_name()
@@ -100,7 +105,7 @@ priv fn footer(mut v: ui.View<Msg>, s: State, l: Look) {
     v.row("foot", ui.Box { min_h: 42.0, gap: 12.0, align: .Center, pad: ui.Insets { left: 24.0, top: 6.0, right: 14.0, bottom: 6.0 } }) { mut v =>
         if s.message.is_empty() { tag(mut v, l, "saved", "Saved") } else { v.text_box("message", s.message, .Fill, .Hug, v.style(ink(12.0, ui.FACE_MEDIUM, l.text))) }
         if s.message.is_empty() { v.space() }
-        if undo is .Some(what) { press(mut v, l, "undo", "Undo: $what", .Quiet, .Undo) }
+        if undo is .Some(what) { press(mut v, l, "undo", "Undo: ${start_of(what, UNDO_W)}", .Quiet, .Undo) }
     }
 }
 

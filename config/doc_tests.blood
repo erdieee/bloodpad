@@ -120,3 +120,13 @@ test "the examples for config.blood in the documentation work" {
         }
     }
 }
+
+test "the example of a pad file in the documentation can be added" {
+    provide { std.sys.Host } {
+        let docs = std.sys.Fs.read_text("docs/config.md")?
+        let pads = blocks(part_of(docs, "\n## A pad as a file\n", "\n## "), "toml")
+        assert pads.len() == 1
+        let p = read_pad(pads[0], "docs/config.md")?
+        assert p.layer.name == "reading" && p.macros.len() == 1 && add_pad(default_layout_text(), p, [.RightCtrl])?.name == "reading"
+    }
+}

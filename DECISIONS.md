@@ -29,6 +29,9 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 | Blocking clicks and scrolling is off by default, and called experimental | An error there would be felt in every app, and one case is still open (see [Known limits](#known-limits)) |
 | The Dock icon is only there while a window is open | Bloodpad works in the background, but an open window has to be easy to find again. A switch keeps the icon there |
 | No Developer ID and no notarization | There is no paid developer account. The README says what that means |
+| A pad file is a small `layout.toml` with one pad | Everybody can read it before using it, and Bloodpad needs no second format |
+| A pad from a file that types, presses Return, opens files or runs scripts needs one more confirmation | A list of dangerous keys always has a gap: in a terminal, even the up arrow and Return run a command |
+| Bloodpad pauses while a file dialog is open | The dialog stops the main loop, and no pad should open in that time |
 
 ## How macOS behaves
 

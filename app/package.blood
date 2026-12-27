@@ -22,8 +22,8 @@ Package {
             "objc_allocateClassPair", "objc_getClass", "objc_registerClassPair", "class_addMethod", "sel_registerName",
             "objc_setAssociatedObject", "objc_getAssociatedObject", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
             // classes
-            "NSAlert", "NSAppleEventManager", "NSApplication", "NSBundle", "NSData", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSNotificationCenter",
-            "NSStatusBar", "NSString", "NSURL", "NSWorkspace", "SMAppService",
+            "NSAlert", "NSAppleEventManager", "NSApplication", "NSArray", "NSBundle", "NSData", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSNotificationCenter",
+            "NSOpenPanel", "NSSavePanel", "NSStatusBar", "NSString", "NSURL", "NSWorkspace", "SMAppService", "UTType",
             // methods
             "alloc", "init", "retain", "release", "stringWithUTF8String:", "UTF8String", "count", "objectAtIndex:",
             "sharedApplication", "setApplicationIconImage:", "windows", "isMiniaturized", "deminiaturize:", "sharedAppleEventManager",
@@ -37,7 +37,9 @@ Package {
             "runningApplications", "activationPolicy", "bundleIdentifier", "localizedName", "bundleURL", "path", "openURL:",
             "selectFile:inFileViewerRootedAtPath:", "URLWithString:", "fileURLWithPath:", "mainBundle", "bundlePath",
             "objectForInfoDictionaryKey:", "mainAppService", "status", "registerAndReturnError:", "unregisterAndReturnError:",
+            "savePanel", "openPanel", "setNameFieldStringValue:", "setAllowedContentTypes:", "typeWithFilenameExtension:", "arrayWithObject:",
+            "setPreventsApplicationTerminationWhenModal:", "cancel:", "URL", "keyWindow", "makeKeyAndOrderFront:", "activateIgnoringOtherApps:",
         ]
-        macos: Link { frameworks: ["AppKit", "ServiceManagement"] }
+        macos: Link { frameworks: ["AppKit", "ServiceManagement", "UniformTypeIdentifiers"] }
     }
 }

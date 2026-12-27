@@ -1,0 +1,120 @@
+/// The page of a pad that is saved as a file, or comes from one. It is shown instead of the zones.
+namespace bloodpad.app
+
+priv fn parcel_top(mut v: ui.View<Msg>, s: State, l: Look, p: Parcel) {
+    icon_press(mut v, l, "back", .Back, "Back to the zones", .HideParcel)
+    title(mut v, l, "title", if p.file.is_empty() { "What is in this file" } else { "Check this pad first" })
+    v.space()
+    if p.file.is_empty() { return }
+    tag(mut v, l, "words", "Opens with")
+    opener(mut v, s, l, "choice", .Hold, if s.next_hold() is .Some(keys) { hold_text(keys) } else { "Choose a key…" }, .None, .Key, 240.0)
+}
+
+/// Even with the longest messages there is room for some lines.
+priv const LEAST_ROOM: f32 = 4.0 * PRINT_H
+
+/// How high the part for the lines is, at least. Only whole lines that fit into it are drawn, so none is ever cut.
+fn Parcel.room(p: Parcel, s: State, window: f32) -> f32 {
+    let rest: f32 = if p.file.is_empty() { 192.0 } else if p.pad.needs_trust() { 292.0 } else { 224.0 }
+    // The line at the bottom, see `footer`. A long message breaks.
+    let foot: f32 = if s.message.is_empty() && s.undo_name() is .None { 0.0 } else {
+        std.num.max(44.0, 14.0 + 16.0 * broken(s.message, if s.undo_name() is .None { 540.0 } else { 230.0 }, false).len().to_f32())
+    }
+    std.num.max(window - rest - foot, LEAST_ROOM)
+}
+
+priv fn parcel_page(mut v: ui.View<Msg>, s: State, l: Look, p: Parcel) {
+    let is_new = !p.file.is_empty()
+    let room = p.room(s, v.vp().h)
+    // An open list has these keys for itself.
+    if s.list is .None {
+        for (key, by) in [
+            (ui.KeyIn.Down, PRINT_H), (.Up, -PRINT_H), (.PageDown, room - PRINT_H), (.PageUp, PRINT_H - room), (.Home, -p.height()), (.End, p.height()),
+        ] { v.key(key, ui.Mods {}, .MoveParcel { by, room }) }
+        v.key(.Escape, ui.Mods {}, .HideParcel)
+    }
+    v.row("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.col("content", ui.Box { max_w: PAGE_W, h: .Fill, gap: 12.0, pad: ui.Insets { left: 24.0, top: 14.0, right: 24.0, bottom: 14.0 } }) { mut v =>
+            v.col("head", ui.Box { gap: 3.0 }) { mut v =>
+                // A long name is among the lines, in full.
+                fitted(mut v, "name", start_of(p.name, NAME_W), 15.0, ui.FACE_SEMIBOLD, l.text)
+                if is_new { fitted(mut v, "file", start_of("From the file ${p.file}", PRINT_W), 12.0, ui.FACE_REGULAR, l.muted) }
+                quiet(mut v, l, "words", if is_new { "Only add pads from people you trust. Typed text and keys can control any app, even Terminal." } else { "Everybody who gets this file can read all of this, also the texts and the names of files." })
+            }
+            parcel_lines(mut v, l, p, room)
+            if is_new && p.pad.needs_trust() {
+                group(mut v, l, "trust") { mut v =>
+                    line(mut v, l, "switch", .Script, TRUSTED, if !p.pad.needs_scripts() { NO_SCRIPTS } else if s.settings.scripts { SCRIPTS_ON } else { SCRIPTS_OFF }, SOLID) { mut v => toggle(mut v, l, "switch", TRUSTED, p.is_trusted, .TrustParcel(!p.is_trusted)) }
+                }
+            }
+            v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                v.space()
+                press(mut v, l, "cancel", "Cancel", .Quiet, .HideParcel)
+                if is_new { press(mut v, l, "add", "Add pad", if p.pad.needs_trust() && !p.is_trusted { .Plain } else { .Main }, .AddParcel) } else { press(mut v, l, "save", "Save…", .Main, .SaveParcel) }
+            }
+        }
+    }
+}
+
+priv const TRUSTED: str = "I have read what this pad types, opens and runs, and I trust it"
+priv const SCRIPTS_OFF: str = "Scripts are not allowed on this Mac now, and adding the pad doesn't change that."
+priv const SCRIPTS_ON: str = "Scripts are allowed on this Mac now, so the ones in this pad work at once."
+priv const NO_SCRIPTS: str = "It has no scripts, but what it types or opens could start something too."
+
+/// Only the lines that can be seen are drawn: a hostile file can have very many.
+priv fn parcel_lines(mut v: ui.View<Msg>, l: Look, p: Parcel, room: f32) {
+    let st = v.style(ui.Style { bg: .Some(l.surface), radius: 10.0, border_w: 1.0, border: .Some(l.line), clip_children: true })
+    v.stack("lines", ui.Box { style: st, h: .Fill, min_h: LEAST_ROOM }) { mut v =>
+        // The window may have become higher since.
+        let way = std.num.min(p.way, std.num.max(p.height() - room, 0.0))
+        let first = (std.num.max(way - PRINT_PAD, 0.0) / PRINT_H).ceil().to_u64()
+        let end = std.num.min(p.lines.len(), ((room + way - PRINT_PAD) / PRINT_H).floor().to_u64())
+        v.col("rows", ui.Box { h: .Fill, pad: ui.Insets { left: 14.0, top: PRINT_PAD + first.to_f32() * PRINT_H - way, right: 18.0 } }) { mut v =>
+            for i in first..end { parcel_line(mut v, l, i, p.lines[i], i > 0 && !(p.lines[i - 1].print is .Head)) }
+        }
+        if p.height() <= room { return }
+        // How far one is, and that there is more.
+        let bar = std.num.max(room * room / p.height(), 24.0)
+        let top = way / std.num.max(p.height() - room, 1.0) * (room - bar - 8.0)
+        v.row("bar", ui.Box { pad: ui.Insets { top: 4.0 + std.num.min(top, room - bar - 8.0), right: 4.0 } }) { mut v =>
+            v.decorative()
+            v.space()
+            v.rect("thumb", ui.Box { w: .Fixed(5.0), h: .Fixed(bar), style: v.style(ui.Style { corners: .Capsule, bg: .Some(l.lift(l.surface, 0.25)) }) })
+        }
+    }
+    v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.MoveParcel { by: dy, room }) } else { .Pass } }
+    v.describe(0u8, "What the pad does")
+}
+
+/// A line that is never cut. Letters of other scripts can be wider than `letter_room` thinks, and then it gets smaller.
+priv fn fitted(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let wide = v.measure_text(text, ui.Font.sized(size, face))
+    v.text(key, text, v.style(ink(if wide > PRINT_W { size * PRINT_W / wide } else { size }, face, color)))
+}
+
+priv fn parcel_line(mut v: ui.View<Msg>, l: Look, i: u64, x: Line, has_rule: bool) {
+    v.stack_ix(i, ui.Box { h: .Fixed(PRINT_H) }) { mut v =>
+        if x.starts is .Some(n) {
+            if has_rule { rule(mut v, l, "rule") }
+            // For the tests: each thing has one.
+            v.spacer("thing-$n", .Fixed(1.0), .Fixed(1.0))
+        }
+        // Signs piled up on a letter stay in their own line.
+        v.row("words", ui.Box { h: .Fill, align: .Center, gap: 10.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            if !(x.print is .Head | .Gap) {
+                if x.sign is .Some(g) { glyph(mut v, "sign", g, 15.0, if x.is_alarm { l.alarm } else { l.muted }) } else { v.spacer("sign", .Fixed(15.0), .Fixed(1.0)) }
+            }
+            let (size, face, color): (f32, u8, ui.Color) = match x.print {
+                .Head => (13.0, ui.FACE_SEMIBOLD, if x.is_alarm { l.alarm } else { l.muted }),
+                .Place => (13.0, ui.FACE_MEDIUM, l.text),
+                .Code => (12.0, ui.FACE_MONO, l.text),
+                .Words | .Gap => (12.0, ui.FACE_REGULAR, if x.is_alarm { l.alarm } else { l.muted }),
+            }
+            if !x.text.is_empty() { fitted(mut v, "text", x.text, size, face, color) }
+            if x.tail.is_empty() { return }
+            v.space()
+            // Scripts have a colour of their own.
+            v.text("tail", x.tail, v.style(ink(12.0, ui.FACE_REGULAR, if x.is_alarm { l.alarm } else { l.muted })))
+        }
+    }
+}

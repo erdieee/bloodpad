@@ -291,7 +291,7 @@ priv fn State.look_around(mut s: State, now: u64) -> bool needs { Desktop } {
     changed
 }
 
-priv fn State.run_errands(mut s: State, w: Works, l: Link) -> bool needs { Desktop } {
+priv fn State.run_errands(mut s: State, w: Works, l: Link) -> bool needs { Desktop, std.sys.Fs } {
     if s.errands.is_empty() { return false }
     for e in std.mem.replace(mut s.errands, []) {
         match e {
@@ -309,6 +309,8 @@ priv fn State.run_errands(mut s: State, w: Works, l: Link) -> bool needs { Deskt
             .Feel(strength) => Desktop.feel(strength),
             .Apply => w.apply(l, s),
             .FindApps => w.find_apps(),
+            .SavePad { name, text } => s.save_to_file(w, l, name, text),
+            .OpenPad => s.open_from_file(w, l),
         }
     }
     true

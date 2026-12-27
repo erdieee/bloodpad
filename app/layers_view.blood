@@ -32,6 +32,8 @@ priv fn layers_page(mut v: ui.View<Msg>, s: State, l: Look) {
         heading(mut v, l, "pad-title", "This pad")
         group(mut v, l, "pad-facts") { mut v =>
             line(mut v, l, "name", .Name, "Name", "", VALUE) { mut v => edit(mut v, s, l, "field", "Name of the pad", .LayerName, pretty(layer.name), 220.0) }
+            rule(mut v, l, "r0")
+            line(mut v, l, "file", .Folder, "Save as a file", "To give this pad to others, or to keep it.", SOLID) { mut v => press(mut v, l, "save", "Save as a file…", .Plain, .ShowSaving) }
             if s.shown().layers.len() > 1 {
                 rule(mut v, l, "r1")
                 line(mut v, l, "end", .Trash, "Delete this pad", "", SOLID) { mut v => risky(mut v, l, "delete", "Delete", "Delete ${pretty(layer.name)}", .DeleteLayer) }

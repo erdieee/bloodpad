@@ -56,6 +56,10 @@ pub extern service Cocoa {
     @objc_class("NSMenu") fn ns_menu() -> Class
     @objc_class("NSMenuItem") fn ns_menu_item() -> Class
     @objc_class("NSNotificationCenter") fn ns_center() -> Class
+    @objc_class("NSArray") fn ns_array() -> Class
+    @objc_class("NSOpenPanel") fn ns_open_panel() -> Class
+    @objc_class("NSSavePanel") fn ns_save_panel() -> Class
+    @objc_class("UTType") fn ut_type() -> Class
     @objc_class("NSStatusBar") fn ns_status_bar() -> Class
     @objc_class("NSString") fn ns_string() -> Class
     @objc_class("NSURL") fn ns_url() -> Class
@@ -115,6 +119,19 @@ pub extern service Cocoa {
     @objc("setMessageText:") fn set_message(alert: Obj, text: Obj)
     @objc("setInformativeText:") fn set_details(alert: Obj, text: Obj)
     @objc("runModal") fn run_modal(alert: Obj) -> i64
+
+    @objc("savePanel") fn save_panel(class: Class) -> Obj
+    @objc("openPanel") fn open_panel(class: Class) -> Obj
+    @objc("setNameFieldStringValue:") fn set_file_name(panel: Obj, name: Obj)
+    @objc("setAllowedContentTypes:") fn set_types(panel: Obj, types: Obj)
+    @objc("typeWithFilenameExtension:") fn file_type(class: Class, ending: Obj) -> Option<Obj>
+    @objc("arrayWithObject:") fn array(class: Class, one: Obj) -> Obj
+    @objc("setPreventsApplicationTerminationWhenModal:") fn set_keeps_app(panel: Obj, on: bool)
+    @objc("cancel:") fn cancel(panel: Obj, sender: Option<Obj>)
+    @objc("URL") fn picked(panel: Obj) -> Option<Obj>
+    @objc("keyWindow") fn key_window(app: Obj) -> Option<Obj>
+    @objc("makeKeyAndOrderFront:") fn to_front(window: Obj, sender: Option<Obj>)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, ignoring: bool)
 
     @objc("sharedWorkspace") fn workspace(class: Class) -> Obj
     @objc("notificationCenter") fn workspace_center(workspace: Obj) -> Obj
@@ -196,6 +213,8 @@ priv fn text_of(o: Option<Obj>) -> str needs { Cocoa } { if o is .Some(x) { Coco
 /// Sets bit `tag` in the app object, and wakes the event loop, in case the action did not come from an event.
 priv fn note(app: Obj, tag: i64) needs { Cocoa } {
     if tag < 1 || tag > 63 { return }
+    // The main loop, which ends the app, only goes on without the panel.
+    if tag == QUIT || tag == TERMINATE { cancel_panel(app) }
     let key = Cocoa.selector(c"bpPending")
     Cocoa.set_number(app, key, Cocoa.number(app, key) | (1u64 << tag.to_u64()), 0)
     let wake = Cocoa.event(Cocoa.ns_event(), WAKE_EVENT, Spot {}, 0, 0.0, 0, 0, 0, 0, 0)
@@ -294,6 +313,34 @@ pub fn alert(title: str, details: str) needs { Cocoa, std.mem.Arena } {
     Cocoa.set_message(a, ns(title))
     Cocoa.set_details(a, ns(details))
     let _ = Cocoa.run_modal(a)
+}
+
+/// What a panel's `runModal` gives back for its main button: NSModalResponseOK.
+priv const MODAL_OK: i64 = 1
+
+/// Shows an open or save panel for `.toml` files, and waits for its buttons. The path that was picked, or `None`. The keyboard goes to the panel, and
+/// then back to the window that had it.
+pub fn run_panel(panel: Obj) -> Option<str> needs { Cocoa, std.mem.Arena } {
+    let app = Cocoa.shared_app(Cocoa.ns_application())
+    if Cocoa.file_type(Cocoa.ut_type(), ns("toml")) is .Some(kind) { Cocoa.set_types(panel, Cocoa.array(Cocoa.ns_array(), kind)) }
+    // Else macOS would refuse to quit or log out while it is open.
+    Cocoa.set_keeps_app(panel, false)
+    let before = Cocoa.key_window(app)
+    Cocoa.activate(app, true)
+    let key = Cocoa.selector(c"bpPanel")
+    Cocoa.set_number(app, key, panel.raw, 0)
+    let answer = Cocoa.run_modal(panel)
+    Cocoa.set_number(app, key, 0, 0)
+    if before is .Some(window) { Cocoa.to_front(window, .None) }
+    if answer != MODAL_OK { return .None }
+    let path = text_of(Cocoa.path(Cocoa.picked(panel)?))
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// As its Cancel button does.
+priv fn cancel_panel(app: Obj) needs { Cocoa } {
+    let raw = Cocoa.number(app, Cocoa.selector(c"bpPanel"))
+    if raw != 0 { Cocoa.cancel(Obj { raw }, .None) }
 }
 
 /// From the app bundle; a bare program has none.

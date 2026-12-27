@@ -1,0 +1,513 @@
+/// A pad on its way into a file of its own, or out of one: what its page says about it, and what the buttons there do.
+namespace bloodpad.app
+
+/// The pad whose page is shown instead of the zones. Everything in it was made ready to be read once, when the page opened.
+@derive(Eq)
+pub struct Parcel {
+    pub pad: bloodpad.config.Pad,
+    pub name: str,
+    /// The file it came from, or "" for a pad that is still to be saved.
+    pub file: str = "",
+    /// What will be in the new file, or "" when it came from one.
+    priv text: str = "",
+    pub lines: Vec<Line>,
+    /// The user says that they have read what it types, opens and runs.
+    pub is_trusted: bool = false,
+    /// How far the lines are scrolled, in points.
+    pub way: f32 = 0.0,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Print { Gap, Head, Place, Words, Code }
+
+/// One line of the page, short enough to fit. `starts` is on the first line of each thing that the pad does, and counts them.
+@derive(Eq, std.Show)
+pub struct Line { pub text: str, pub print: Print, pub tail: str = "", pub sign: Option<Glyph> = .None, pub is_alarm: bool = false, pub starts: Option<u64> = .None }
+
+/// How high a line is, and how wide one may get. That fits the narrowest window.
+priv const PRINT_H: f32 = 21.0
+priv const PRINT_W: f32 = 500.0
+/// How much of its name is above the lines, in larger letters.
+priv const NAME_W: f32 = 400.0
+/// The room above the first line and below the last one.
+priv const PRINT_PAD: f32 = 8.0
+
+pub const LOCKED: str = "The layout comes from config.blood. Change it there, or choose another source under General, Advanced."
+priv const TRUST_FIRST: str = "Read what this pad types, opens and runs. Then turn on the switch above."
+priv const COULD_START: str = "This could start a command in Terminal."
+
+/// The heads of the page, the things to look at first at the top.
+priv const HEADS: [str; 4] = ["What it types, opens and runs", "Keys", "Websites, apps and Shortcuts", "Everything else"]
+
+/// Under which of `HEADS` a thing stands.
+priv fn head_of(i: bloodpad.config.PadItem) -> u64 {
+    if i.can_run { return 0 }
+    match i.deed {
+        .Applescript | .Shell | .Macro | .Callback => 0,
+        .Text | .Keys => 1,
+        .OpenUrl | .OpenFile | .OpenApp | .Shortcut => 2,
+        .Media | .Window | .Slider | .Wait => 3,
+    }
+}
+
+/// What is done, for the words before `PadItem.value`, and its picture.
+priv fn deed_words(i: bloodpad.config.PadItem) -> (str, Glyph) {
+    match i.deed {
+        .Shell => ("Runs this shell command", .Script),
+        .Applescript => ("Runs this AppleScript", .Script),
+        .OpenFile => ("Opens this file:", .Folder),
+        .Text => ("Types:", .Name),
+        .Keys => ("Presses", .Keys),
+        .OpenUrl => ("Opens the website", .Source),
+        .OpenApp => ("Opens the app", .Apps),
+        .Shortcut => ("Runs the Shortcut", .Macros),
+        .Media => ("Media key:", .Volume),
+        .Window => ("Window:", .Place),
+        .Slider => ("Changes:", .Slider),
+        .Wait => ("Waits", .Clock),
+        .Macro => ("Runs the macro", .Macros),
+        .Callback => ("Runs the function", .Script),
+    }
+}
+
+/// What the finger does and where, and which step of which macro this is.
+priv fn place_words(p: bloodpad.config.Pad, i: bloodpad.config.PadItem) -> str {
+    let zone = p.layer.zones.find_index({ z => z.name == i.place })
+    let (fingers, is_firm, is_flat): (u64, bool, bool) = if zone is .Some(at) && !(i.way is .Draw) {
+        (p.layer.zones[at].fingers, p.layer.zones[at].press is .Firm, is_wide(p.layer.zones[at].rect))
+    } else { drawing(p) }
+    let does: str = match i.way {
+        .Tap => if is_firm { "Firm press on" } else { "Tap on" },
+        .DoubleTap => "Double tap on",
+        .Hold => "Press and hold",
+        .Slide => "Slide on",
+        .Up => if is_flat { "Slide right on" } else { "Slide up on" },
+        .Down => if is_flat { "Slide left on" } else { "Slide down on" },
+        .Draw => "Draw",
+    }
+    let out = "$does ${bloodpad.config.visible(label(i.place))}"
+    if fingers != 1 { out.push(" with $fingers fingers") }
+    if is_firm && !(i.way is .Tap) { out.push(if fingers != 1 { " and a firm press" } else { " with a firm press" }) }
+    if i.step > 0 { out.push(", step ${i.step} of ${bloodpad.config.visible(pretty(i.in_macro))}") }
+    if !i.only_in.is_empty() { out.push(", only in ${bloodpad.config.visible(i.only_in)}") }
+    out
+}
+
+/// With how many fingers shapes are drawn, and whether with a firm press, if that is the same everywhere on the pad.
+priv fn drawing(p: bloodpad.config.Pad) -> (u64, bool, bool) {
+    let all = [(z.fingers, z.press is .Firm, false) for z in p.layer.zones if z.kind is .Draw]
+    if all.is_empty() || all.any({ x => x != all[0] }) { (1, false, false) } else { all[0] }
+}
+
+/// At least as wide as the letter is on the screen, in points: with 12 points in `Code`, else with 13.
+priv fn letter_room(c: u32, is_code: bool) -> f32 {
+    // The mark that `visible` puts around letters from right to left.
+    if c == 0x200e { return 0.0 }
+    // Whole phrases in one letter, and cuneiform, get a line each.
+    if c >= 0xfdf0 && c <= 0xfdff || c >= 0x12000 && c <= 0x1254f { return PRINT_W }
+    // Everyday scripts, signs and emoji are about as wide as high. Of the others some are much wider, and so are the long dashes.
+    if c >= 0x530 { return if USUAL.any({ r => c >= r.0 && c <= r.1 }) && c != 0x2e3a && c != 0x2e3b { 17.0 } else { 40.0 } }
+    if is_code { return 7.5 }
+    if c > 0x7e || (c >= 'A' && c <= 'Z') || c == 'm' || c == 'w' || c == '%' || c == '@' || c == '&' { return 13.2 }
+    if c == ' ' || c == 'i' || c == 'j' || c == 'l' || c == 't' || c == 'f' || c == 'r' || c == '.' || c == ',' || c == ':' || c == '\'' { 5.2 } else { 8.6 }
+}
+
+/// Armenian, Hebrew and Arabic; more Latin and Greek; signs; Chinese, Japanese and Korean; emoji; rare Chinese.
+priv const USUAL: [(u32, u32); 8] = [
+    (0x530, 0x6ff), (0x1e00, 0x1fff), (0x2010, 0x9fff), (0xac00, 0xd7ff), (0xf900, 0xfaff), (0xff00, 0xffef), (0x1f000, 0x1faff), (0x20000, 0x3ffff),
+]
+
+priv fn text_width(text: str, is_code: bool) -> f32 {
+    let out: f32 = 0.0
+    for c in text.chars() { out += letter_room(c, is_code) }
+    out
+}
+
+/// What `visible` writes for the end of a line. The next one begins below it, so that a script looks like one.
+priv const LINE_END: str = "<line break>"
+
+/// All of `text` in pieces that fit into `room`. Nothing is left out: put together they are `text` again.
+fn broken(text: str, room: f32, is_code: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let width: f32 = 0.0
+    let after_space: u64 = 0
+    for c in text.chars() {
+        let more = letter_room(c, is_code)
+        if width + more > room && !now.is_empty() {
+            // Between two words, unless much of the line would stay empty.
+            let cut = if after_space * 2 > now.len() { after_space } else { now.len() }
+            let rest = now[cut..].clone()
+            out.push(now[..cut].clone())
+            width = text_width(rest, is_code)
+            now = rest
+            after_space = 0
+        }
+        now.push_char(c)
+        width += more
+        if c == ' ' { after_space = now.len() }
+        if c == '>' && now.ends_with(LINE_END) {
+            out.push(std.mem.replace(mut now, ""))
+            width = 0.0
+            after_space = 0
+        }
+    }
+    if !now.is_empty() || out.is_empty() { out.push(now) }
+    out
+}
+
+/// The next line of a text would start from the right if its first letter is one that is written so, and mix up what comes after it.
+priv fn from_left(text: str) -> str {
+    for c in text.chars() { if c >= 0x590 { return "\u{200e}$text" } }
+    text.clone()
+}
+
+/// The first line of a text, with dots if there is more.
+priv fn start_of(text: str, room: f32) -> str {
+    let parts = broken(text, room, false)
+    if parts.len() == 1 { from_left(text) } else { "${from_left(parts[0])}…" }
+}
+
+/// Only of these letters it is sure how wide they are at most.
+priv fn is_plain(text: str) -> bool {
+    for c in text.chars() { if c > 0x7e { return false } }
+    true
+}
+
+/// Names that `parcel_page` has to shorten, or may have to.
+priv fn add_long_names(mut out: Vec<Line>, name: str, file: str) {
+    for (what, text, room) in [("The name of the pad", name.clone(), NAME_W), ("The name of the file", file.clone(), PRINT_W - 110.0)] {
+        if text.is_empty() || is_plain(text) && broken(text, room, false).len() == 1 { continue }
+        add_head(mut out, what, "", false)
+        add_words(mut out, text, .Words)
+    }
+}
+
+priv fn add_words(mut out: Vec<Line>, text: str, print: Print, is_alarm: bool = false) {
+    for part in broken(text, PRINT_W, print is .Code) { out.push(Line { text: from_left(part), print, is_alarm }) }
+}
+
+priv fn add_head(mut out: Vec<Line>, text: str, tail: str, is_alarm: bool) {
+    if !out.is_empty() { out.push(Line { text: "", print: .Gap }) }
+    out.push(Line { text: text.clone(), print: .Head, tail: tail.clone(), is_alarm })
+}
+
+/// One thing that the pad does: where, what, and all of its text.
+priv fn add_thing(mut out: Vec<Line>, p: bloodpad.config.Pad, i: bloodpad.config.PadItem, number: u64) {
+    let is_alarm = i.is_script
+    let (deed, sign) = deed_words(i)
+    // A place of one's own is four numbers with spaces, and no name.
+    let is_name = i.deed is .Slider | .Media || i.deed is .Window && !i.value.contains(" ")
+    let value = bloodpad.config.visible(if is_name { pretty(i.value) } else { i.value })
+    let place = broken(place_words(p, i), PRINT_W, false)
+    // Short things stand beside the place, if it is sure that both fit. Scripts and typed text always get lines of their own.
+    let whole = "$deed $value"
+    let is_short = !(i.deed is .Text | .Shell | .Applescript) && is_plain(value) && text_width(whole, false) <= PRINT_W
+    let is_one = place.len() == 1 && is_plain(place[0])
+    let fits = is_short && is_one && text_width(place[0], false) + text_width(whole, false) + 20.0 <= PRINT_W
+    let has_tail = is_one && text_width(place[0], false) + text_width(deed, false) + 20.0 <= PRINT_W
+    for k in 0..place.len() {
+        let first = k == 0
+        out.push(Line {
+            text: from_left(place[k]), print: .Place, tail: if fits { whole.clone() } else if has_tail { deed.clone() } else { "" },
+            sign: if first { .Some(sign) } else { .None }, is_alarm, starts: if first { .Some(number) } else { .None },
+        })
+    }
+    if is_short && !fits && !has_tail { add_words(mut out, whole, .Words) } else if !fits {
+        if !has_tail { add_words(mut out, deed, .Words) }
+        add_words(mut out, value, .Code)
+    }
+    if i.presses_return { add_words(mut out, COULD_START, .Words, true) }
+}
+
+/// Things that stay together on the page: one, or all steps of a macro. `from` and `end` are places in `Pad.contents`.
+@derive(Copy)
+priv struct Bunch { from: u64, end: u64, head: u64, has_script: bool }
+
+/// A macro goes where its riskiest step belongs, and stays in order.
+priv fn bunches(items: Vec<bloodpad.config.PadItem>) -> Vec<Bunch> {
+    let out: Vec<Bunch> = []
+    for k in 0..items.len() {
+        let (head, has_script) = (head_of(items[k]), items[k].is_script)
+        if items[k].step > 1 && !out.is_empty() {
+            let last = out.len() - 1
+            out[last].end = k + 1
+            out[last].head = std.num.min(out[last].head, head)
+            out[last].has_script = out[last].has_script || has_script
+        } else {
+            out.push(Bunch { from: k, end: k + 1, head, has_script })
+        }
+    }
+    out
+}
+
+/// Everything that `p` does, what one has to look at first at the top: scripts, then the rest of that head. Else it is in the order of the pad.
+priv fn thing_lines(mut out: Vec<Line>, p: bloodpad.config.Pad) {
+    let items = p.contents()
+    let all = bunches(items)
+    let number: u64 = 0
+    for h in 0..HEADS.len() {
+        let count: u64 = 0
+        for b in all { if b.head == h { count += b.end - b.from } }
+        if count == 0 { continue }
+        add_head(mut out, HEADS[h], "$count", h == 0)
+        for has_script in [true, false] {
+            for b in all {
+                if b.head != h || b.has_script != has_script { continue }
+                for k in b.from..b.end {
+                    add_thing(mut out, p, items[k], number)
+                    number += 1
+                }
+            }
+        }
+    }
+    if items.is_empty() { add_words(mut out, "This pad does nothing yet.", .Words) }
+}
+
+/// The page before a pad is saved: first what will be missing in the file.
+fn State.parcel_to_save(s: State, p: bloodpad.config.Pad, text: str) -> Parcel {
+    let lines: Vec<Line> = []
+    let name = bloodpad.config.visible(pretty(p.layer.name))
+    add_long_names(mut lines, name, "")
+    let shapes = p.own_shapes()
+    let has_apps = s.layout.apps.any({ a => a.layers.any({ c => c.name == p.layer.name }) })
+    if has_apps || !shapes.is_empty() { add_head(mut lines, "Not in the file", "", false) }
+    for name in shapes { add_words(mut lines, "The drawing of ${bloodpad.config.visible(pretty(name))} isn't in the file. Others have to record it under Shapes.", .Words) }
+    if has_apps { add_words(mut lines, "Changes for single apps aren't in the file.", .Words) }
+    thing_lines(mut lines, p)
+    Parcel { name, pad: p.clone(), text: text.clone(), lines }
+}
+
+/// The page before a pad from a file is added.
+fn State.parcel_to_add(s: State, p: bloodpad.config.Pad, file: str) -> Parcel {
+    let lines: Vec<Line> = []
+    let name = bloodpad.config.visible(pretty(p.layer.name))
+    let from = bloodpad.config.visible(file)
+    add_long_names(mut lines, name, from)
+    thing_lines(mut lines, p)
+    let shapes = [n.clone() for n in p.own_shapes() if !s.learned.any({ x => x.name == n })]
+    if !shapes.is_empty() { add_head(mut lines, "Not in the file", "", false) }
+    for name in shapes { add_words(mut lines, "The drawing of ${bloodpad.config.visible(pretty(name))} isn't in the file. You can record it under Shapes.", .Words) }
+    Parcel { name, pad: p.clone(), file: from, lines }
+}
+
+/// The height of all lines, with the room around them.
+fn Parcel.height(p: Parcel) -> f32 { p.lines.len().to_f32() * PRINT_H + 2.0 * PRINT_PAD }
+
+/// Scrolls by some points, where `room` is how much of the lines one sees.
+fn State.move_parcel(mut s: State, by: f32, room: f32) {
+    if !by.is_finite() || !room.is_finite() { return }
+    let taken = std.mem.replace(mut s.parcel, .None)
+    if move taken is .Some(p) {
+        p.way = std.num.clamp(p.way + by, 0.0, std.num.max(p.height() - room, 0.0))
+        s.parcel = .Some(move p)
+    }
+}
+
+fn State.trust_parcel(mut s: State, on: bool) {
+    let taken = std.mem.replace(mut s.parcel, .None)
+    if move taken is .Some(p) {
+        p.is_trusted = on
+        s.parcel = .Some(move p)
+    }
+}
+
+/// Says in the words of the windows why a file isn't taken, or a pad not saved.
+priv fn pad_problem(e: bloodpad.config.Refused) -> str {
+    let reason = sentence(first_problem(e)).replace("layer ", "pad ")
+    if !e.problems.is_empty() && e.problems[0].line > 0 { "$reason (line ${e.problems[0].line})" } else { reason }
+}
+
+/// Shows what would be in the file of the pad `name`.
+fn State.show_saving(mut s: State, name: str) needs { std.sys.Fs } {
+    if s.is_locked() {
+        s.message = LOCKED
+        return
+    }
+    s.read_layout()
+    let made = try {
+        let text = bloodpad.config.pad_text(s.layout, name)?
+        // Read again, so the page shows just what somebody else will get.
+        (bloodpad.config.read_pad(text, "pad")?, text)
+    }
+    match made {
+        .Err(e) => s.message = pad_problem(e),
+        .Ok((p, text)) => s.parcel = .Some(s.parcel_to_save(p, text)),
+    }
+}
+
+/// Asks for a place for the file, if the pad still is as the page says.
+fn State.save_parcel(mut s: State) needs { std.sys.Fs } {
+    let .Some(p) = s.parcel else { return }
+    if !p.file.is_empty() { return }
+    let (name, text) = (p.pad.layer.name.clone(), p.text.clone())
+    s.show_saving(name)
+    if !s.message.is_empty() { return }
+    if s.parcel is .Some(now) && now.text == text { s.errands.push(.SavePad { name, text }) } else {
+        s.message = "The pad was changed meanwhile. Look through it once more, then save it."
+    }
+}
+
+fn State.ask_for_pad(mut s: State) { if s.is_locked() { s.message = LOCKED } else { s.errands.push(.OpenPad) } }
+
+/// Shows what is in a file, before anything of it is used.
+fn State.show_opened(mut s: State, bytes: [u8], file: str) {
+    match try bloodpad.config.read_pad(bytes, file) {
+        .Err(e) => s.message = pad_problem(e),
+        .Ok(p) => {
+            s.parcel = .Some(s.parcel_to_add(p, file))
+            s.ready = []
+            s.ready_hold = .None
+            s.message = ""
+        },
+    }
+}
+
+/// Adds the pad of the page beside the others, as one change. Scripts stay as they are, on or off.
+fn State.add_parcel(mut s: State) needs { std.sys.Fs } {
+    let .Some(p) = s.parcel else { return }
+    if p.file.is_empty() { return }
+    if p.pad.needs_trust() && !p.is_trusted {
+        s.message = TRUST_FIRST
+        return
+    }
+    let .Some(hold) = s.next_hold() else {
+        s.message = "Choose the key to hold first."
+        return
+    }
+    // Somebody else may have changed the file since the page opened, and taken that key.
+    s.read_layout()
+    if !(s.next_hold() is .Some(now) && is_same_hold(now, hold)) {
+        s.message = "${hold_text(hold)} opens another pad now. Look at the key above, then add the pad."
+        return
+    }
+    let pad = p.pad.clone()
+    match try bloodpad.config.add_pad(s.layout_text, pad, hold) {
+        .Err(e) => s.message = pad_problem(e),
+        .Ok(added) => {
+            if !s.put_layout("add pad ${bloodpad.config.visible(pretty(added.name))}", .None, .Ok(added.text.clone())) { return }
+            s.layer = s.layout.layers.find_index({ l => l.name == added.name }) ?? 0
+            s.zone = .Some(0)
+            s.keep_choices()
+            s.parcel = .None
+            s.message = "Added. Hold ${hold_text(hold)} to open it."
+        },
+    }
+}
+
+/// `bloodpad-NAME.toml`, with nothing in the name that a folder or a web page could trip over.
+fn pad_file_name(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in name.chars() {
+        if n == 40 { break }
+        n += 1
+        let is_plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_plain { out.push_char(c) } else if !out.ends_with("-") { out.push("-") }
+    }
+    let plain: str = out.trim_matches("-")
+    "bloodpad-${if plain.is_empty() { "pad" } else { plain }}.toml"
+}
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The main loop stands still while a panel of macOS is open. Nothing about the pointer depends on it, but until the user is back no key opens a pad,
+/// and one that is open closes. `defer`, so that Bloodpad goes on whatever comes back.
+@inline
+priv fn while_paused(w: Works, l: Link, s: State, panel: () -> Option<str>) -> Option<str> {
+    w.pause(l)
+    defer w.go_on(l, s)
+    panel()
+}
+
+/// Whether `path` lies in `folder`, also when there are links on the way. Most Macs take "A" and "a" in a path for the same.
+fn is_inside(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    if path.starts_with("$folder/") { return true }
+    match try { (std.sys.Fs.resolve(path)?, std.sys.Fs.resolve(folder)?) } {
+        .Ok((a, b)) => a.lower().starts_with("${b.lower()}/"),
+        // What can't be found can't be written either, and that message is better.
+        .Err(_) => false,
+    }
+}
+
+/// The errand after Save…
+fn State.save_to_file(mut s: State, w: Works, l: Link, name: str, text: str) needs { Desktop, std.sys.Fs } {
+    let picked = while_paused(w, l, s) { => Desktop.ask_save(pad_file_name(name)) }
+    let .Some(path) = picked else { return }
+    if is_inside(path, s.folder.path) {
+        s.message = "Bloodpad keeps its own files in this folder. Choose another one."
+        return
+    }
+    match Desktop.write_file(path, text) {
+        .Err(why) => s.message = "The file could not be saved: $why.",
+        .Ok(_) => {
+            s.parcel = .None
+            s.message = "Saved as ${bloodpad.config.visible(file_name(path))}."
+            Desktop.show_file(path)
+        },
+    }
+}
+
+/// The errand after From a file…
+fn State.open_from_file(mut s: State, w: Works, l: Link) needs { Desktop } {
+    let picked = while_paused(w, l, s) { => Desktop.ask_open() }
+    let .Some(path) = picked else { return }
+    // One byte more than a pad may have, so that a file that is too big shows.
+    match Desktop.read_file(path, bloodpad.config.MOST_BYTES + 1) {
+        .Err(why) => s.message = "The file can't be read: $why.",
+        .Ok(bytes) => s.show_opened(bytes, file_name(path)),
+    }
+}
+
+priv const NOT_NORMAL: str = "this is not a normal file"
+
+/// Whether a normal file is at `path`, also at the end of a link. A device can refuse to be opened, so this is asked first.
+priv fn is_normal(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .File }
+
+/// The first `most` bytes of a file. Never waits for a pipe or a device.
+fn read_part(path: str, most: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    let is_file = true
+    let done = try {
+        is_file = is_normal(path)?
+        if is_file {
+            let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+            defer { let _ = try std.sys.Fs.close(move fd) }
+            is_file = std.sys.Fs.stat_fd(fd)?.kind is .File
+            while is_file && bytes.len() < most && std.sys.Fs.read_some(fd, mut bytes)? > 0 {}
+        }
+    }
+    if done is .Err(std.sys.IoError { kind, .. }) { return .Err(kind.message()) }
+    if !is_file { return .Err(NOT_NORMAL) }
+    let out = std.bytes.Bytes.into_vec(move bytes)
+    out.truncate(most)
+    .Ok(out)
+}
+
+/// Writes a file and reads it again. It touches no other file, not even a temporary one beside it: macOS may only allow the one that was picked.
+fn write_checked(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let old = try is_normal(path)
+    if old is .Ok(false) { return .Err(NOT_NORMAL) }
+    let is_open = false
+    let done = try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        is_open = true
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    }
+    let why = ""
+    if done is .Err(std.sys.IoError { kind, .. }) { why = kind.message() } else {
+        match read_part(path, text.len() + 1) {
+            .Err(problem) => why = problem.clone(),
+            .Ok(bytes) => if bytes != std.bytes.of_str(text) { why = "something else is in it now" },
+        }
+    }
+    if why.is_empty() { return .Ok(()) }
+    // Until it is open, nothing has changed.
+    if is_open { why.push(". The new file is incomplete, so don't use it") }
+    if is_open && old is .Ok(_) { why.push(". The file that was there before is lost") }
+    .Err(why)
+}

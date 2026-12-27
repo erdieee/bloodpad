@@ -27,6 +27,7 @@
 - **Do several things with one tap**, one after the other, with [macros](#macros-several-steps-with-one-tap)
 - **Give each app its own controls**
 - **Start with a ready-made pad** for music, windows, the browser or video editing
+- **Swap pads with others**: save one as a small file, or add one from a file after you have seen all that it does
 
 It lives in the menu bar, and you change everything in its settings window.
 
@@ -161,6 +162,13 @@ where it was. The list shows a small picture of each place. **Own place…** tak
   </picture>
 </p>
 
+### Swap pads with others
+
+- **To give a pad away**, choose **Add pad**, then **Save this pad as a file…**. The same button is on its page, under **More**. Bloodpad first shows all that will be in the file, and then asks where to put it.
+- **To use a pad from somebody else**, choose **Add pad**, then **From a file…**. Bloodpad first shows all that the pad can do. If it types, opens files or runs scripts, you confirm that you have read that. Nothing is added before you click **Add pad**, and one undo takes it away again.
+
+The file has the zones, the shapes and the macros of that one pad. Your settings, your changes for single apps and the drawings of your own shapes stay with you.
+
 ### Macros: several steps with one tap
 
 A macro is a list of steps that Bloodpad does for you, one after the other. You start it with one tap or one shape. Two show what that means:
@@ -268,7 +276,8 @@ Bloodpad holds the pointer still only while you hold the key. It lets go:
 ## Only use layouts you trust
 
 A layout can press keys and type text, and that can control any app, even Terminal. So look through a layout from somebody else before you use it. Shell
-commands and AppleScript are off until you turn on **Allow scripts**, and a layout can't turn that on by itself.
+commands and AppleScript are off until you turn on **Allow scripts**, and a layout can't turn that on by itself. The same goes for a pad from a file. Bloodpad
+shows you all of it first, but it can't know what is good for you.
 
 ## Good to know
 

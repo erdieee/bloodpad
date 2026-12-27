@@ -56,6 +56,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.move_in_list(msg)
             return
         },
+        .MoveParcel { by, room } => {
+            s.move_parcel(by, room)
+            return
+        },
         .Near { field, on } => {
             s.nears += 1
             // The buttons beside a number are only there while it has the keyboard, and one of them may be where the keyboard goes now.
@@ -91,7 +95,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
 /// Everything but typing. `open` is the list that was open.
 fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs } {
     match msg {
-        .Typed { .. } | .Pause(_) | .Enter | .Recorded(_) | .Focused { .. } | .Near { .. } | .Far(_) | .CloseList | .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) | .TakeMarked => {},
+        .Typed { .. } | .Pause(_) | .Enter | .Recorded(_) | .Focused { .. } | .Near { .. } | .Far(_) | .CloseList | .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) | .TakeMarked | .MoveParcel { .. } => {},
         .Record(field) => s.recording = .Some(field.clone()),
         .Go(page) => {
             let _ = s.go(page)
@@ -188,6 +192,12 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
         .HideReady => s.ready = [],
         .PickHold(at) => if s.free_holds().get_view(at) is .Some(keys) { s.ready_hold = .Some(keys.to_owned()) },
         .AddReady(at) => s.add_ready(at),
+        .ShowSaving => if s.this_layer() is .Some(l) { s.show_saving(l.name.clone()) },
+        .SaveParcel => s.save_parcel(),
+        .ChoosePad => s.ask_for_pad(),
+        .AddParcel => s.add_parcel(),
+        .HideParcel => s.parcel = .None,
+        .TrustParcel(on) => s.trust_parcel(on),
         .AddShape(at) => if (try s.free_shapes().get(at)) is .Ok(name) { s.use_shape(name) },
         .DeleteShape(name) => if s.this_layer() is .Some(l) {
             let spot = bloodpad.config.Spot { layer: l.name.clone() }
@@ -300,6 +310,7 @@ fn State.go(mut s: State, page: Page) -> str needs { std.sys.Fs } {
     s.lesson = .None
     s.presses = .None
     s.ready = []
+    s.parcel = .None
     s.more = false
     s.advanced = false
     s.page = page
@@ -313,6 +324,7 @@ fn State.close(mut s: State, window: Win) needs { std.sys.Fs } {
             s.lesson = .None
             s.presses = .None
             s.ready = []
+            s.parcel = .None
             s.recording = .None
             s.list = .None
         },

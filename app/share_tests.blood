@@ -1,0 +1,728 @@
+/// Saving a pad as a file and adding one from a file: the pages, the buttons, the files, and the panels, which never really open here.
+namespace bloodpad.app
+
+/// `with_state` with the rest that an errand needs, and proof that `body` ran.
+priv fn with_works(body: (mut State, Works, mut Link) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        let w = Works.new(s, std.path.join(s.folder.path, "cache"), s.folder.path, bloodpad.config.Surroundings.read())
+        let l = Link.new()
+        body(mut s, w, mut l)
+        Link.close(move l)
+        w.close()
+        ran = true
+    }
+    assert ran
+}
+
+/// `with_state`, and proof that `body` ran.
+priv fn on_state(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+priv const HEAD: str = "version = 1\n[layer.small]\nhold = \"right_option\"\n"
+
+priv fn button_text(name: str, action: str) -> str { "[layer.small.zone.$name]\nkind = \"button\"\nrect = [0.0, 0.0, 0.5, 0.5]\naction = $action\n" }
+
+priv fn small_pad() -> str { "$HEAD${button_text("a", "{ media = \"mute\" }")}" }
+
+/// The text of a file, or "" when it isn't there.
+priv fn text_at(path: str) -> str needs { std.sys.Fs } {
+    if read_part(path, 1_000_000) is .Ok(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } { assert (try std.sys.write_text(path, text)).is_ok() }
+
+/// All lines of the page, as they are drawn.
+priv fn page_text(s: State) -> str { if s.parcel is .Some(p) { std.text.join([if x.tail.is_empty() { x.text.clone() } else { "${x.text} | ${x.tail}" } for x in p.lines], "\n").replace("\u{200e}", "") } else { "" } }
+
+/// `Access.speak` writes a question mark for each byte that isn't ASCII.
+priv fn as_spoken(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let n: u32 = c
+        if n < 0x80 { out.push_char(c) } else { out.push(if n < 0x800 { "??" } else if n < 0x10000 { "???" } else { "????" }) }
+    }
+    out
+}
+
+priv fn things(s: State) -> u64 {
+    let n: u64 = 0
+    if s.parcel is .Some(p) { for x in p.lines { if x.starts is .Some(_) { n += 1 } } }
+    n
+}
+
+priv fn pick_hold(mut s: State, key: bloodpad.core.Modifier) needs { std.sys.Fs } {
+    send(mut s, .PickHold(s.free_holds().find_index({ f => f == [key] }) ?? 999))
+}
+
+/// One turn of the main loop, which does the errands.
+priv fn turn(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+    assert s.errands.is_empty()
+}
+
+/// The page, which doesn't scroll as a whole.
+priv fn page() -> ui.Id { ui.key("root").child("main").child("middle").child("content") }
+
+priv fn way(s: State) -> f32 { if s.parcel is .Some(p) { p.way } else { -1.0 } }
+
+test "a pad is saved as a file: first the page, then the panel, then the Finder" {
+    provide { std.sys.Host } {
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        provide { DemoDesktop(mac.share()) } {
+            with_works { mut s, w, mut l =>
+                let start = s.layout_text.clone()
+                let name = s.layout.layers[0].name.clone()
+                let to = "${s.folder.path}-out.toml"
+                send(mut s, .ShowSaving)
+                assert s.message == "" && s.parcel is .Some(p) && p.file == "" && p.name == pretty(name)
+                assert s.errands.is_empty() && things(s) > 5
+                send(mut s, .SaveParcel)
+                assert s.errands.len() == 1
+                mac.with_mutex { mut m => m.picks = .Some(to.clone()) }
+                turn(w, mut s, mut l)
+                assert s.message.starts_with("Saved as ") && s.message.ends_with("-out.toml.") && s.parcel is .None && s.layout_text == start
+                let text = text_at(to)
+                assert (try bloodpad.config.pad_text(s.layout, name)) is .Ok(want) && text == want
+                assert mac.with_mutex({ mut m => m.panels.clone() }) == ["bloodpad-$name.toml"]
+                assert mac.with_mutex({ mut m => m.revealed.clone() }) == [to.clone()]
+                // The same file, opened again.
+                send(mut s, .ChoosePad)
+                turn(w, mut s, mut l)
+                assert s.parcel is .Some(p) && p.file.ends_with("-out.toml") && p.name == pretty(name)
+                assert (try std.sys.Fs.remove(to)).is_ok()
+            }
+        }
+    }
+}
+
+test "Cancel and errors while saving write nothing and lose nothing" {
+    provide { std.sys.Host } {
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        provide { DemoDesktop(mac.share()) } {
+            with_works { mut s, w, mut l =>
+                let start = s.layout_text.clone()
+                send(mut s, .ShowSaving)
+                let page = page_text(s)
+                send(mut s, .SaveParcel)
+                turn(w, mut s, mut l)
+                assert s.message == "" && page_text(s) == page
+                mac.with_mutex { mut m =>
+                    m.picks = .Some("/nowhere/x.toml")
+                    m.write_fails = "the disk is full"
+                }
+                send(mut s, .SaveParcel)
+                turn(w, mut s, mut l)
+                assert s.message == "The file could not be saved: the disk is full." && page_text(s) == page
+                // A real refusal from macOS.
+                mac.with_mutex { mut m => m.write_fails = "" }
+                send(mut s, .SaveParcel)
+                turn(w, mut s, mut l)
+                assert s.message.starts_with("The file could not be saved: ") && page_text(s) == page
+                // Bloodpad's own layout is never written over.
+                let own = std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)
+                mac.with_mutex { mut m => m.picks = .Some(own.clone()) }
+                send(mut s, .SaveParcel)
+                turn(w, mut s, mut l)
+                assert s.message.contains("own files") && text_at(own) == start
+                assert mac.with_mutex({ mut m => m.revealed.len() }) == 0
+                send(mut s, .HideParcel)
+                assert s.parcel is .None && s.layout_text == start
+            }
+        }
+    }
+}
+
+test "the page before saving tells what won't be in the file, and a pad that changed is shown again" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let name = s.layout.layers[0].name.clone()
+            // The example has a change for Safari.
+            send(mut s, .ShowSaving)
+            assert page_text(s).contains("Changes for single apps aren't in the file.")
+            let text = "$HEAD${button_text("a", "{ media = \"mute\" }")}[layer.small.zone.d]\nkind = \"draw\"\nrect = [0.5, 0.0, 0.5, 1.0]\n[layer.small.shapes]\nmy_sign = { open_url = \"https://example.com\" }\n"
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), text)
+            send(mut s, .SaveParcel)
+            assert s.message.contains("no pad called \"$name\"") && s.errands.is_empty()
+            send(mut s, .Go(.Layers))
+            send(mut s, .ShowSaving)
+            assert page_text(s).replace("\n", "").contains("The drawing of My sign isn't in the file. Others have to record it under Shapes.") && !page_text(s).contains("single apps")
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), text.replace("mute", "next"))
+            send(mut s, .SaveParcel)
+            assert s.message.contains("changed meanwhile") && s.errands.is_empty() && page_text(s).contains("Media key: Next")
+            send(mut s, .SaveParcel)
+            assert s.message == "" && s.errands.len() == 1
+        }
+    }
+}
+
+test "a pad from a file: nothing happens before Add pad, and one undo takes all of it away" {
+    provide { std.sys.Host } {
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        provide { DemoDesktop(mac.share()) } {
+            with_works { mut s, w, mut l =>
+                let start = s.layout_text.clone()
+                let count = s.layout.layers.len()
+                let from = std.path.join(s.folder.path, "their.toml")
+                put(from, HOSTILE_PAD)
+                // Cancel in the panel.
+                send(mut s, .ChoosePad)
+                turn(w, mut s, mut l)
+                assert s.parcel is .None && s.message == ""
+                mac.with_mutex { mut m => m.picks = .Some(from.clone()) }
+                send(mut s, .ChoosePad)
+                turn(w, mut s, mut l)
+                assert s.parcel is .Some(p) && p.name == "Music" && p.file == "their.toml" && !p.is_trusted
+                assert s.layout_text == start && text_at(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)) == start
+                // Cancel on the page.
+                send(mut s, .HideParcel)
+                assert s.parcel is .None && s.layout_text == start && s.message == ""
+                send(mut s, .ChoosePad)
+                turn(w, mut s, mut l)
+                // Scripts need the switch, and stay forbidden.
+                send(mut s, .AddParcel)
+                assert s.message == TRUST_FIRST && s.layout_text == start && s.parcel is .Some(_)
+                send(mut s, .TrustParcel(true))
+                send(mut s, .TrustParcel(false))
+                send(mut s, .AddParcel)
+                assert s.message == TRUST_FIRST && s.layout_text == start
+                send(mut s, .TrustParcel(true))
+                let hold = s.next_hold() ?? []
+                send(mut s, .AddParcel)
+                assert s.message == "Added. Hold ${hold_text(hold)} to open it." && s.parcel is .None
+                assert on_disk(s).layers.len() == count + 1 && !s.settings.scripts && !settings_on_disk(s).scripts
+                assert s.this_layer() is .Some(new) && new.name == "music" && new.hold == hold && s.layout.macros.any({ m => m.name == "song" })
+                assert mac.with_mutex({ mut m => m.calls }) == 0
+                send(mut s, .Undo)
+                assert s.layout_text == start && on_disk(s).layers.len() == count
+            }
+        }
+    }
+}
+
+test "the key can be chosen, and a layout that changed meanwhile keeps its changes" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let path = std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)
+            s.show_opened(std.bytes.of_str(small_pad()), "small.toml")
+            pick_hold(mut s, .Fn)
+            assert s.parcel is .Some(_) && s.next_hold() == .Some([.Fn])
+            // Somebody else takes the key.
+            put(path, "${s.layout_text}\n[layer.other]\nhold = \"fn\"\n")
+            send(mut s, .AddParcel)
+            assert s.message.contains("opens another pad now") && s.parcel is .Some(_) && !on_disk(s).layers.any({ x => x.name == "small" })
+            // Another change is no reason to stop.
+            put(path, "${s.layout_text}\n[layer.third]\nhold = \"right_cmd+fn\"\n")
+            let hold = s.next_hold() ?? []
+            send(mut s, .AddParcel)
+            let now = on_disk(s)
+            assert s.message.starts_with("Added.") && now.layers.any({ x => x.name == "other" }) && now.layers.any({ x => x.name == "third" })
+            assert now.layers.any({ x => x.name == "small" && x.hold == hold })
+            // Twice the same pad gets another name.
+            s.show_opened(std.bytes.of_str(small_pad()), "small.toml")
+            send(mut s, .AddParcel)
+            assert s.this_layer() is .Some(x) && x.name == "small_2"
+        }
+    }
+}
+
+test "without a free easy key the user chooses one first" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let text = s.layout_text.clone()
+            for (i, k) in [(0u64, "right_option"), (1, "right_cmd"), (2, "left_option"), (3, "fn")] {
+                if !s.layout.layers.any({ x => bloodpad.app.hold_text(x.hold) == bloodpad.app.hold_text([EASY_HOLDS[i]]) }) { text.push("\n[layer.x$i]\nhold = \"$k\"\n") }
+            }
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), text)
+            s.read_layout()
+            s.show_opened(std.bytes.of_str(small_pad()), "small.toml")
+            send(mut s, .AddParcel)
+            assert s.message == "Choose the key to hold first." && s.layout_text == text
+            pick_hold(mut s, .RightCtrl)
+            send(mut s, .AddParcel)
+            assert s.message.starts_with("Added.") && s.this_layer() is .Some(x) && x.hold == [.RightCtrl]
+        }
+    }
+}
+
+test "files that are no pad are refused in plain words" {
+    provide { std.sys.Host } {
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        provide { DemoDesktop(mac.share()) } {
+            with_works { mut s, w, mut l =>
+                let path = std.path.join(s.folder.path, "x.toml")
+                let many: str = HEAD.clone()
+                many.push(button_text("a", "{ macro = \"m\" }"))
+                let steps = std.text.join(["{ wait_ms = 1 }" for _ in 0..64u64], ", ")
+                for i in 0..16u64 { many.push(button_text("b$i", "{ macro = \"m\" }")) }
+                many.push("[macro.m]\ntimeout_ms = 60000\nsteps = [$steps]\n")
+                for (text, why) in [
+                    ("", "empty"), ("version = ", ""), ("hello", ""), ("version = 1\n", "no pad in this file"), (many, "more than 1,000 things"),
+                    ("#".repeat(bloodpad.config.MOST_BYTES + 1), "bigger"), ("$HEAD\u{0}", ""), ("$HEAD[layer.b]\nhold = \"fn\"\n", "2 pads"),
+                ] {
+                    put(path, text)
+                    mac.with_mutex { mut m => m.picks = .Some(path.clone()) }
+                    s.message = ""
+                    s.errands = [.OpenPad]
+                    turn(w, mut s, mut l)
+                    assert s.parcel is .None && !s.message.is_empty() && s.message.contains(why)
+                }
+                for (path, why) in [("${s.folder.path}/not-there.toml", "The file can't be read: "), (s.folder.path.clone(), NOT_NORMAL), ("/dev/zero", NOT_NORMAL), ("/dev/tty", NOT_NORMAL), ("/dev/null", NOT_NORMAL)] {
+                    mac.with_mutex { mut m => m.picks = .Some(path.clone()) }
+                    s.errands = [.OpenPad]
+                    turn(w, mut s, mut l)
+                    assert s.parcel is .None && s.message.contains(why)
+                }
+                // No more than was asked for is read.
+                assert read_part("${s.folder.path}/x.toml", 5) is .Ok(b) && b.len() == 5
+            }
+        }
+    }
+}
+
+test "both are off while config.blood makes the layout" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            s.show_opened(std.bytes.of_str(small_pad()), "small.toml")
+            let opened = s.parcel.clone()
+            send(mut s, .SetSource(.Blood))
+            let start = s.layout_text.clone()
+            for m in [Msg.ShowSaving, .ChoosePad] {
+                s.parcel = .None
+                send(mut s, m.clone())
+                assert s.message == LOCKED && s.parcel is .None && !s.errands.any({ e => e is .OpenPad | .SavePad { .. } })
+            }
+            // Changed while the page was open.
+            s.parcel = opened
+            send(mut s, .AddParcel)
+            assert s.message == LOCKED && s.layout_text == start
+            send(mut s, .SetSource(.Toml))
+        }
+    }
+}
+
+test "all that a pad does is drawn, in full, with nothing hidden" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            for text in [KIND_PAD.clone(), HOSTILE_PAD.clone()] {
+                let .Ok(pad) = try bloodpad.config.read_pad(text, "x") else {
+                    assert false
+                    return
+                }
+                let items = pad.contents()
+                s.show_opened(std.bytes.of_str(text), "x\u{202e}lmot.toml")
+                assert things(s) == items.len() && s.parcel is .Some(p) && p.file == "x<U+202E>lmot.toml"
+                let d = Desk.new(mut s, 460.0)
+                let count = if s.parcel is .Some(p) { p.lines.len() } else { 0 }
+                let drawn: Vec<str> = ["" for _ in 0..count]
+                let seen: Vec<bool> = [false for _ in 0..items.len()]
+                // Through all of it with the wheel, to the end.
+                for _ in 0..200u64 {
+                    let box = d.w.rect_of(page().child("lines")) ?? ui.Rect.zero()
+                    for i in 0..count {
+                        let row = page().child("lines").child("rows").index(i)
+                        let .Some(r) = d.w.rect_of(row) else { continue }
+                        // Only what is not cut off counts.
+                        if r.y < box.y || r.y + r.h > box.y + box.h { continue }
+                        drawn[i] = d.w.a11y.speak(row.child("words").child("text"))
+                        for n in 0..items.len() { if d.w.rect_of(row.child("thing-$n")) is .Some(_) { seen[n] = true } }
+                    }
+                    d.does(mut s, .Wheel { x: box.x + 50.0, y: box.y + 50.0, dy: 40.0 })
+                }
+                assert !seen.any({ x => !x })
+                let wrong = ""
+                if s.parcel is .Some(p) { for i in 0..count { if !drawn[i].contains(as_spoken(p.lines[i].text)) { wrong = "$wrong$i: \"${drawn[i]}\" for \"${p.lines[i].text}\"\n" } } }
+                assert wrong == ""
+                // Every text of the file is there, whatever line breaks the page put into it.
+                let all = page_text(s).replace("\n", "")
+                for i in items { if !(i.deed is .Media | .Window | .Slider) { assert all.contains(bloodpad.config.visible(i.value).replace("\u{200e}", "")) } }
+            }
+            let all = page_text(s)
+            assert all.contains("<70 spaces>; curl") && all.contains("<U+202E>yllufmrah") && all.contains("playing<U+200B>")
+            // Scripts are first.
+            let at = all.find(HEADS[0]) ?? 9999
+            assert at == 0 && (all.find("install.sh") ?? 9999) < (all.find("Tap on Words") ?? 0)
+            assert all.split(COULD_START).len() >= 3 && all.replace("\n", "").contains("step 3 of Song, only in com.apple.Music")
+        }
+    }
+}
+
+test "scripts are first, a macro stays in one piece, and the rest keeps the order of the pad" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let steps = "[macro.m]\nsteps = [{ open_app = \"Notes\" }, { wait_ms = 5 }, { text = \"hello\" }, { keys = \"cmd+s\" }]\n"
+            let text = "$HEAD${button_text("a", "{ media = \"mute\" }")}${button_text("b", "{ keys = \"x\" }")}${button_text("c", "{ macro = \"m\" }")}${button_text("d", "{ shell = \"date\" }")}${button_text("e", "{ keys = \"cmd+t\" }")}$steps"
+            s.show_opened(std.bytes.of_str(text), "x.toml")
+            assert s.message == ""
+            let last: u64 = 0
+            let all = page_text(s)
+            for part in [
+                "${HEADS[0]} | 6", "Tap on D | Runs this shell command", "Tap on B | Presses x", "step 1 of M | Opens the app Notes", "step 2 of M | Waits 5 ms", "step 3 of M | Types:\nhello",
+                "step 4 of M | Presses cmd+s", "Keys | 1", "Tap on E | Presses cmd+t", "Everything else | 1", "Tap on A | Media key: Mute",
+            ] {
+                let at = all.find(part) ?? 0
+                assert at > last || part.starts_with(HEADS[0])
+                last = at
+            }
+            // Only the script is red.
+            if s.parcel is .Some(p) { assert [x.text.clone() for x in p.lines if x.starts is .Some(_) && x.is_alarm].len() == 1 }
+        }
+    }
+}
+
+test "pads that type, open files or run scripts need the switch, and others don't" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            for (action, needs) in [
+                ("{ text = \"hi\" }", true), ("{ keys = \"a\" }", true), ("{ open_file = \"~/a.txt\" }", true), ("{ applescript = \"beep\" }", true), ("{ keys = \"cmd+t\" }", false),
+                ("{ window = \"left_half\" }", false), ("{ open_app = \"Notes\" }", false),
+            ] {
+                let start = s.layout_text.clone()
+                s.show_opened(std.bytes.of_str("$HEAD${button_text("a", action)}"), "x.toml")
+                send(mut s, .AddParcel)
+                assert (s.message == TRUST_FIRST) == needs && (s.layout_text == start) == needs
+                send(mut s, .HideParcel)
+            }
+        }
+    }
+}
+
+test "the part for the lines is never smaller than what is drawn in it, and long names are told in full" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let long = "w".repeat(180)
+            let texts = [KIND_PAD.clone(), HOSTILE_PAD.clone(), small_pad().replace("layer.small", "layer.$long")]
+            for h in [460.0f32, 680.0, 1200.0] {
+                for i in 0..texts.len() * 2 {
+                    for message in ["", "Short.", "The pad was changed meanwhile. Look through it once more, then save it."] {
+                        s.show_opened(std.bytes.of_str(texts[i % texts.len()]), if i < texts.len() { "x.toml" } else { "$long.toml" })
+                        assert s.parcel is .Some(_)
+                        s.message = message.clone()
+                        let d = Desk.new(mut s, h)
+                        s.message = message.clone()
+                        d.draw(s)
+                        let box = d.w.rect_of(page().child("lines")) ?? ui.Rect.zero()
+                        let room = if s.parcel is .Some(p) { p.room(s, h) } else { 0.0 }
+                        assert box.h >= room && box.h - room < 60.0
+                        assert box.y + box.h < h && (i % texts.len() != 2 || page_text(s).replace("\n", "").contains(pretty(long)))
+                        let add = d.w.rect_of(page().child("buttons").child("add")) ?? ui.Rect.zero()
+                        assert add.h > 20.0 && add.y + add.h <= h
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "fingers and a firm press are told" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            s.show_opened(std.bytes.of_str(KIND_PAD), "kind.toml")
+            let all = page_text(s)
+            assert all.contains("Slide on Volume with 2 fingers | Changes: Volume") && all.contains("Firm press on Back | Presses cmd+left")
+            assert all.contains("Press and hold News | Window: Left half") && all.contains("The drawing of Star isn't in the file.")
+        }
+    }
+}
+
+test "the largest pad is as quick to draw as a small one, and keys go through it" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let text: str = HEAD.clone()
+            let steps = std.text.join(["{ text = \"${"W".repeat(400)}\" }" for _ in 0..60u64], ", ")
+            for i in 0..16u64 { text.push(button_text("b$i", "{ macro = \"m\" }")) }
+            text.push("[macro.m]\ntimeout_ms = 60000\nsteps = [$steps]\n")
+            s.show_opened(std.bytes.of_str(text), "big.toml")
+            assert s.message == "" && things(s) == 960
+            let small = Desk.new(mut s)
+            assert small.w.node_count() < 400
+            small.key(mut s, .End)
+            assert way(s) > 50_000.0
+            let end = way(s)
+            small.key(mut s, .Down)
+            assert way(s) == end
+            small.key(mut s, .PageUp)
+            assert way(s) < end - 100.0
+            small.key(mut s, .Home)
+            assert way(s) == 0.0
+            send(mut s, .MoveParcel { by: 0.0 / 0.0, room: 100.0 })
+            assert way(s) == 0.0
+            small.key(mut s, .Escape)
+            assert s.parcel is .None
+        }
+    }
+}
+
+test "the buttons of both pages work with the pointer" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            s.more = true
+            let d = Desk.new(mut s, TALL)
+            send(mut s, .ShowSaving)
+            d.draw(s)
+            d.click_on(mut s, page().child("buttons").child("save"))
+            assert s.errands.len() == 1
+            d.click_on(mut s, page().child("buttons").child("cancel"))
+            assert s.parcel is .None
+            s.errands = []
+            s.show_opened(std.bytes.of_str(HOSTILE_PAD), "x.toml")
+            d.draw(s)
+            let add = page().child("buttons").child("add")
+            d.click_on(mut s, add)
+            assert s.message == TRUST_FIRST
+            // The list of keys lies above the page, and Escape closes only the list.
+            d.click_on(mut s, top().child("choice").child("action"))
+            assert s.list is .Some(_)
+            d.key(mut s, .Escape)
+            assert s.list is .None && s.parcel is .Some(_)
+            send(mut s, .TrustParcel(true))
+            d.draw(s)
+            d.click_on(mut s, add)
+            assert s.message.starts_with("Added.")
+        }
+    }
+}
+
+test "while a panel is open no pad opens, one that is open closes, and Bloodpad goes on after it, whatever comes back" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let mac = Shared.new_mutex(Pretend { panel_ms: 700 })
+        defer Shared.release_mutex(move mac)
+        let calls = Shared.new_mutex(Calls {})
+        defer Shared.release_mutex(move calls)
+        let idle = false
+        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
+            check_panels(w, mut s, mac, dir.path())
+        }
+        assert mac.with_mutex({ mut m => m.panels.len() }) == 4
+    }
+}
+
+priv fn check_panels(w: Works, mut s: State, mac: Shared<Mutex<Pretend>>, folder: str) needs {
+    Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let l = Link.new()
+    defer Link.close(move l)
+    s.welcomed = true
+    w.run() { =>
+        s.start(w, l)
+        for (picks, errand) in [
+            (Option<str>.None, Errand.OpenPad), (.Some("/nowhere/x.toml"), .OpenPad), (.Some(std.path.join(folder, "ok.toml")), .SavePad { name: "a", text: "x" }),
+        ] {
+            // A key is held, and its pad is open.
+            assert follow(w, mut s, mut l, 9000, { s => s.live.layer is .Some(_) && s.overlay.card is .Some(.Map) })
+            let opened = s.live.opened
+            mac.with_mutex { mut m => m.picks = picks.clone() }
+            s.errands.push(errand.clone())
+            turn(w, mut s, mut l)
+            let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+            assert s.live.layer is .None && s.live.opened == opened && s.is_on
+            // The next press opens it again.
+            assert follow(w, mut s, mut l, 9000, { s => s.live.opened > opened && s.live.layer is .Some(_) })
+        }
+        // Off, or a panic that the main thread knows of, stays.
+        s.is_on = false
+        w.apply(l, s)
+        s.errands.push(.OpenPad)
+        turn(w, mut s, mut l)
+        let opened = s.live.opened
+        assert !follow(w, mut s, mut l, 5500, { s => s.live.opened != opened }) && s.live.layer is .None
+        // The shortcut for emergencies, while a panel is open: the engine's task hears of it, the main loop only later.
+        s.is_on = true
+        w.resume()
+        w.apply(l, s)
+        w.pause(l)
+        w.panic()
+        w.go_on(l, s)
+        assert w.halted.load(.SeqCst) && !w.is_wanted_again()
+        turn(w, mut s, mut l)
+        assert !s.is_on && s.health is .Panic && w.halted.load(.SeqCst) && !w.is_wanted_again()
+    }
+}
+
+test "after many new starts of the engine and much news during a panel, the last ones count" {
+    provide { std.sys.Host } {
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        provide { DemoDesktop(mac.share()) } {
+            with_works { mut s, w, mut l =>
+                s.welcomed = true
+                let p = Player { session: w.connect() }
+                s.start(w, l)
+                turn(w, mut s, mut l)
+                w.pause(l)
+                w.tell(.Health(.Running))
+                for i in 0..200u64 {
+                    w.tell(.Done(bloodpad.actions.Outcome { action: "media mute", how: .Ok, reason: "" }))
+                    if i % 20 == 0 {
+                        let old = std.mem.replace(mut p, Player { session: w.connect() })
+                        let Player { session, down: _ } = move old
+                        session.close()
+                    }
+                }
+                w.tell(.Health(.Failed("no trackpad")))
+                // Nothing opens while it is paused, also not in the newest session.
+                hold(mut p, true)
+                hold(mut p, false)
+                w.go_on(l, s)
+                turn(w, mut s, mut l)
+                assert s.is_on && s.health == .Failed("no trackpad") && s.outcomes.len() == MOST_OUTCOMES && s.live.layer is .None && s.live.opened == 0
+                hold(mut p, true)
+                turn(w, mut s, mut l)
+                assert s.live.layer is .Some(_) && s.live.opened == 1
+                let Player { session, down: _ } = move p
+                session.close()
+            }
+        }
+    }
+}
+
+test "Bloodpad's own folder is found behind links, and other folders can be used" {
+    provide { std.sys.Host } {
+        let mac = Shared.new_mutex(Pretend {})
+        defer Shared.release_mutex(move mac)
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        provide { DemoDesktop(mac.share()) } {
+            with_works { mut s, w, mut l =>
+                let own = std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)
+                let start = text_at(own)
+                assert (try std.sys.Fs.symlink(s.folder.path, "$root/folder")).is_ok() && (try std.sys.Fs.symlink(own, "$root/file.toml")).is_ok()
+                assert is_inside(own, s.folder.path) && is_inside(own.upper(), s.folder.path) && !is_inside("$root/new.toml", s.folder.path)
+                for path in ["$root/folder/layout.toml", "$root/folder/new.toml", "$root/file.toml"] {
+                    mac.with_mutex { mut m => m.picks = .Some(path.clone()) }
+                    s.errands = [.SavePad { name: "a", text: "x" }]
+                    turn(w, mut s, mut l)
+                    assert s.message.contains("own files") && text_at(own) == start && text_at("$root/folder/new.toml") == ""
+                }
+                mac.with_mutex { mut m => m.picks = .Some("$root/new.toml") }
+                s.errands = [.SavePad { name: "a", text: "x" }]
+                turn(w, mut s, mut l)
+                assert s.message == "Saved as new.toml." && text_at("$root/new.toml") == "x"
+            }
+        }
+    }
+}
+
+/// A disk that is full after some bytes.
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..3])?
+        fail std.sys.io_of(28, "disk")
+    }
+    ..
+}
+
+test "a file that could only be written in part is told, and so is the old one that is gone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.toml")
+        let first = ""
+        let second = ""
+        provide { FullDisk } {
+            if write_checked(path, "version = 1") is .Err(why) { first = why.clone() }
+            if write_checked(path, "version = 1") is .Err(why) { second = why.clone() }
+        }
+        assert first.ends_with(". The new file is incomplete, so don't use it") && second == "$first. The file that was there before is lost"
+        assert text_at(path) == "ver"
+        // Nothing was touched here.
+        assert write_checked("/nowhere/a.toml", "x") is .Err(why) && !why.contains("incomplete") && !why.contains("lost")
+        for other in ["/dev/tty", "/dev/null", dir.path().clone()] { assert write_checked(other, "x") == .Err(NOT_NORMAL) }
+        assert write_checked(path, "version = 1") == .Ok(()) && text_at(path) == "version = 1"
+    }
+}
+
+test "only plain letters that surely fit stand beside each other, and all wide ones are there" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            s.show_opened(std.bytes.of_str(WIDE_PAD), "\u{2e3b}.toml")
+            assert s.message == ""
+            let wide = "\u{2e3b}"
+            let all = page_text(s).replace("\n", "")
+            assert all.contains("${wide.repeat(15)}db") && all.contains("${wide.repeat(11)}Terminal") && all.contains(wide.repeat(20))
+            assert all.contains("The name of the file$wide.toml")
+            if s.parcel is .Some(p) {
+                for x in p.lines {
+                    if !x.tail.is_empty() { assert is_plain(x.text) && is_plain(x.tail) && text_width(x.text, false) + text_width(x.tail, false) + 20.0 <= PRINT_W }
+                }
+            }
+        }
+    }
+}
+
+test "a very long name in the button for undo leaves room for the lines" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            s.show_opened(std.bytes.of_str(small_pad().replace("layer.small", "layer.${"w".repeat(180)}")), "x.toml")
+            send(mut s, .AddParcel)
+            assert s.undo_name() is .Some(what) && what.len() > 180
+            for message in ["", "The pad was changed meanwhile. Look through it once more, then save it."] {
+                s.show_opened(std.bytes.of_str(HOSTILE_PAD), "x.toml")
+                let d = Desk.new(mut s, 460.0)
+                s.message = message.clone()
+                d.draw(s)
+                let box = d.w.rect_of(page().child("lines")) ?? ui.Rect.zero()
+                let room = if s.parcel is .Some(p) { p.room(s, 460.0) } else { 0.0 }
+                assert room >= LEAST_ROOM && box.h >= room && box.y + box.h < 460.0
+                let undo = d.w.rect_of(ui.key("root").child("main").child("foot").child("undo")) ?? ui.Rect.zero()
+                assert undo.w > 40.0 && undo.w < 330.0 && undo.y + undo.h <= 460.0
+            }
+        }
+    }
+}
+
+test "the menu for pads also saves the one that is open, apart from what adds one" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let all = s.entries(.AddPad)
+            assert [e.label.clone() for e in all] == ["Ready-made pads…", "Empty pad", "From a file…", "The pad you see now", "Save this pad as a file…"]
+            assert all[3].is_head && all[4].does is .ShowSaving
+            send(mut s, all[4].does.clone())
+            assert s.parcel is .Some(p) && p.file == "" && p.pad.layer.name == s.layout.layers[0].name
+            let had = std.mem.replace(mut s.layout.layers, [])
+            assert s.entries(.AddPad).len() == 3
+            s.layout.layers = move had
+        }
+    }
+}
+
+test "the name of the file is plain, whatever the pad is called" {
+    for (name, want) in [
+        ("media", "bloodpad-media.toml"), ("my_pad 2", "bloodpad-my-pad-2.toml"), ("../../x", "bloodpad-x.toml"), ("", "bloodpad-pad.toml"), ("日本", "bloodpad-pad.toml"),
+        ("a:b\n\u{202e}c", "bloodpad-a-b-c.toml"), (".hidden", "bloodpad-hidden.toml"),
+    ] { assert pad_file_name(name) == want }
+    assert pad_file_name("x".repeat(200)).len() < 60
+}
+
+test "a long text is broken into lines that fit, and nothing is left out" {
+    for text in ["", "a", "one two three four five six seven eight nine ten", "x".repeat(700), "a <line break>b<line break>", " a", "日本語 ".repeat(40), "\u{fdfd}\u{fdfd}"] {
+        for is_code in [true, false] {
+            for room in [60.0f32, 200.0, 500.0] {
+                let parts = broken(text, room, is_code)
+                assert std.text.join(parts, "") == text && parts.len() > 0
+                for p in parts { assert text_width(p, is_code) <= room || p.contains("\u{fdfd}") || p == "日" || p.ends_with(LINE_END) }
+            }
+        }
+    }
+    assert broken("a<line break>b", 500.0, true) == ["a<line break>", "b"]
+}

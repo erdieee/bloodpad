@@ -125,6 +125,17 @@ pub enum Msg {
     /// A place in `State.free_holds`.
     PickHold { at: u64 },
     AddReady { at: u64 },
+    /// The page with everything that the file of this pad will have, and then the file.
+    ShowSaving,
+    SaveParcel,
+    /// Chooses a file with a pad, and then the page with everything that is in it.
+    ChoosePad,
+    AddParcel,
+    HideParcel,
+    /// The user has read what the pad types, opens and runs, or not.
+    TrustParcel { on: bool },
+    /// Scrolls the lines of that page. `room` is how much of them one sees.
+    MoveParcel { by: f32, room: f32 },
     AddShape { at: u64 },
     DeleteShape { name: str },
     Learn,
@@ -187,6 +198,9 @@ pub enum Errand {
     Apply,
     /// Read again which apps this Mac has.
     FindApps,
+    /// macOS asks where the file goes, or which one it is.
+    SavePad { name: str, text: str },
+    OpenPad,
 }
 
 @derive(Eq)
@@ -312,6 +326,8 @@ pub struct State {
     pub ready: Vec<bloodpad.core.Layer> = [],
     /// The keys that were chosen for the next one.
     pub ready_hold: Option<Vec<bloodpad.core.Modifier>> = .None,
+    /// The pad that is about to be saved as a file, or that came from one.
+    pub parcel: Option<Parcel> = .None,
     pub lesson: Option<Lesson> = .None,
     pub presses: Option<Presses> = .None,
 

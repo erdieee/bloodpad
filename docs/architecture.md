@@ -97,6 +97,8 @@ Actions may also start programs of macOS, such as `open`. They are stopped when 
 ## Tasks in the app
 
 - The main thread belongs to the windows. An open menu blocks it, so nothing about pointer safety runs there.
+- The panels that save or open a file block it too, maybe for minutes. Until the panel is gone, Bloodpad is paused: an open pad closes, and no key opens
+  one (`while_paused` in `app/share.blood`). Quitting closes the panel first.
 - The pump, the touch task and the watchdog get a thread each. The app refuses to hold the pointer if they don't. While they wait, other tasks run in their place, and
   they go on at once afterwards, so a Mac with few cores is enough (`platform/waits.blood`).
 - Actions run on workers, and each kind of slider on a task of its own, so a stuck action holds up only its own kind.
@@ -109,6 +111,7 @@ Actions may also start programs of macOS, such as `open`. They are stopped when 
 - Built with Blood's `ui` package, which draws with Metal. The menu bar item, the menu and start at login are our own bindings to AppKit, in Blood.
 - The overlay takes no clicks. While a menu is open it doesn't update, but the pointer is still held and freed.
 - Every list floats above its page, and there is one component for all of them (`app/list.blood`).
+- A pad from a file is shown in full before anything of it is used. Its text goes through `visible` once, when the file is read (`app/share.blood`).
 - The app chooser reads the names and icons of the apps on this Mac when a list of apps opens, on a task of its own. It keeps them in memory only.
 - The Dock icon is there while a window is open, and always with `dock = true`.
 - `ui` doesn't notice when macOS changes between light and dark, so Bloodpad looks that up itself.

@@ -1,5 +1,5 @@
 /// Everything that runs beside the windows: files, engine, actions. Each has tasks of its own, and none of them ever
-/// waits for a window. In the other direction there are only bounded channels and short locks.
+/// waits for a window. In the other direction there are only channels that nobody waits for, and short locks.
 namespace bloodpad.app
 
 /// What the tasks tell the main thread.
@@ -30,8 +30,9 @@ pub struct Works {
     pub front_app: Shared<Mutex<str>>,
     /// What a function of config.blood wants done goes here, as what a zone wants done.
     pub orders: std.sync.Channel<bloodpad.session.Order>,
-    /// The other end of each new session.
+    /// The other end of each new session. When it is full, the oldest goes.
     pub remotes: std.sync.Channel<bloodpad.session.Remote>,
+    /// Grows as far as it has to: a panel or a menu can hold up the main thread for long, and then the last word about the engine or a file counts.
     pub news: std.sync.Channel<News>,
     /// How the last button was pressed: a place in `TAP_KINDS`. The session's picture doesn't have it.
     priv last_tap: Shared<Atomic<u64>>,
@@ -59,7 +60,6 @@ pub struct Works {
 }
 
 priv const TAP_KINDS: [bloodpad.core.TapKind; 3] = [.Single, .Double, .Long]
-priv const MOST_NEWS: u64 = 64
 priv const SECOND: u64 = 1_000_000_000
 /// How long quitting may take. Then the process ends as it is; macOS frees the pointer by itself.
 pub const MOST_QUIT_NS: u64 = 4_500_000_000
@@ -72,7 +72,7 @@ pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.S
         front_app: Shared.new_mutex(""),
         orders: bloodpad.session.order_queue(),
         remotes: std.sync.Channel.new<bloodpad.session.Remote>(4),
-        news: std.sync.Channel.new<News>(MOST_NEWS),
+        news: std.sync.Channel.new<News>(0),
         last_tap: Shared.new(Atomic.new<u64>(0)),
         wanted: Mutex.new(Wanted { layout: s.in_force.clone(), settings: s.settings.clone(), learned: s.learned.clone() }),
         main_bell: std.sync.Channel.new<u8>(1),
@@ -117,7 +117,7 @@ priv fn ring(bell: std.sync.Channel<u8>) { let _ = bell.try_send(1) }
 
 pub fn Works.is_stopping(w: Works) -> bool { w.stopping.load(.SeqCst) }
 
-/// Tells the main thread. News that nobody took for a long time gets lost.
+/// Tells the main thread. Not for the touch task.
 pub fn Works.tell(w: Works, move news: News) {
     let _ = w.news.try_send(move news)
     ring(w.main_bell)
@@ -333,6 +333,18 @@ pub fn Works.apply(w: Works, l: Link, s: State) {
     ring(w.engine_bell)
 }
 
+/// Closes what a hold key opened, and lets none open anything, until `Works.go_on`. A session that starts meanwhile is off as well. What runs already
+/// goes on.
+pub fn Works.pause(w: Works, l: Link) { w.set_on(l, false) }
+
+/// Ends `Works.pause`. After Off or the panic shortcut Bloodpad stays off.
+pub fn Works.go_on(w: Works, l: Link, s: State) { w.set_on(l, s.is_on) }
+
+priv fn Works.set_on(w: Works, l: Link, on: bool) {
+    w.wanted.with { mut x => x.is_on = on }
+    if l.remote is .Some(r) { r.set_on(on) }
+}
+
 /// Another app is in front.
 pub fn Works.set_front(w: Works, l: Link, id: str) {
     w.wanted.with { mut x => x.front_app = id.clone() }
@@ -345,16 +357,31 @@ pub fn Works.last_tap_kind(w: Works) -> bloodpad.core.TapKind { TAP_KINDS[std.nu
 
 fn Works.new_sink(w: Works) -> AppSink { AppSink { orders: w.orders.sink(), bell: w.main_bell.sink(), last_tap: w.last_tap.share() } }
 
+/// Only the last session counts. While a panel is open nobody takes them, and the engine may start again many times.
+priv fn Works.hand_over(w: Works, move remote: bloodpad.session.Remote) {
+    loop (r: bloodpad.session.Remote = move remote) {
+        match w.remotes.try_send(move r) {
+            .Ok(_) => break,
+            .Err(.Full(back)) => {
+                let oldest = w.remotes.try_recv()
+                if move oldest is .Ok(old) { bloodpad.session.Remote.close(move old) }
+                continue(move back)
+            },
+            .Err(.Closed(back)) => {
+                bloodpad.session.Remote.close(move back)
+                break
+            },
+        }
+    }
+}
+
 /// A session for the engine, and its other end on the way to the main thread.
 pub fn Works.connect(w: Works) -> bloodpad.session.Session<AppSink> {
     let (session, remote) = bloodpad.session.connect(w.setup(), w.new_sink())
     let (is_on, front) = w.wanted.with { mut x => (x.is_on, x.front_app.clone()) }
     remote.set_on(is_on)
     remote.front_app(front)
-    match w.remotes.try_send(move remote) {
-        .Ok(_) => {},
-        .Err(.Full(r)) | .Err(.Closed(r)) => bloodpad.session.Remote.close(move r),
-    }
+    w.hand_over(move remote)
     ring(w.main_bell)
     session
 }

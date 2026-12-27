@@ -86,10 +86,18 @@ pub fn State.entries(s: State, of: ListKind, typed: str = "") -> Vec<Entry> {
             let names = [hold_text(k) for k in free]
             lines(names.view_of(), if s.next_hold() is .Some(now) { free.find_index({ k => is_same_hold(k, now) }) } else { .None }, |i| .PickHold(i))
         },
-        .AddPad => [
-            Entry { label: "Ready-made pads…", sign: .Some(.Apps), does: .ShowReady },
-            Entry { label: "Empty pad", sign: .Some(.Plus), does: .AddLayer },
-        ],
+        .AddPad => {
+            let out: Vec<Entry> = [
+                Entry { label: "Ready-made pads…", sign: .Some(.Apps), does: .ShowReady },
+                Entry { label: "Empty pad", sign: .Some(.Plus), does: .AddLayer },
+                Entry { label: "From a file…", sign: .Some(.Folder), does: .ChoosePad },
+            ]
+            if s.this_layer() is .Some(_) {
+                out.push(Entry { label: "The pad you see now", is_head: true, does: .CloseList })
+                out.push(Entry { label: "Save this pad as a file…", sign: .Some(.Folder), does: .ShowSaving })
+            }
+            out
+        },
         .Zone => {
             let .Some(layer) = s.this_layer() else { return [] }
             let out: Vec<Entry> = []

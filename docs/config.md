@@ -20,6 +20,7 @@ that worked. The settings window leaves your comments alone. Each file can be 25
 - [layout.toml](#layouttoml)
 - [settings.toml](#settingstoml)
 - [config.blood](#configblood)
+- [A pad as a file](#a-pad-as-a-file)
 
 ## layout.toml
 
@@ -394,3 +395,36 @@ A layer has the name of its keys here, and a slider the name of what it controls
 Your code runs in a program of its own, without access to your files or the network. It has 2 seconds to start and 250 milliseconds for each answer;
 after that Bloodpad stops it. That protection comes from the compiler and not from macOS, and the memory it uses has no limit. So be as careful with a
 `config.blood` from somebody else as with any other program.
+
+## A pad as a file
+
+**Add pad**, **Save this pad as a file…** writes one pad into a file of its own, to give to other people, and **Add pad**, **From a file…** reads one. It is a small `layout.toml`:
+
+```toml
+version = 1
+
+[layer.reading]
+hold = "right_option"
+
+[layer.reading.zone.back]
+kind = "button"
+rect = [0.0, 0.0, 0.3, 1.0]
+action = { macro = "go_back" }
+
+[macro.go_back]
+steps = [
+    { keys = "cmd+left" },
+    { wait_ms = 200 },
+]
+```
+
+- It has exactly one layer, and only the macros that this layer runs. A file with `[app.…]`, a second layer, or a macro that nobody uses is refused.
+- `hold` is only what the pad had before. You choose a free key when you add it.
+- If a name is taken, the new pad or macro gets another one, such as `reading_2`. Nothing of yours is replaced.
+- The drawings of recorded shapes aren't in the file. Record them under **Shapes**, with the same name.
+- A file can have up to 256 kB, and a pad in it can do up to 1,000 things.
+- Characters that can't be seen are written out in the preview, for example `<line break>` or `<U+202E>`.
+- Actions that need `config.blood` can't be in a file.
+
+Only add pads you trust. A pad can press keys and type text, and that can control any app, even Terminal. A pad that types, opens files or runs scripts
+needs an extra confirmation: a switch that says you have read all of that. Adding a pad never turns on **Allow scripts**.

@@ -28,10 +28,20 @@ pub service Desktop {
     fn feel(strength: bloodpad.core.HapticStrength)
     /// The keyboard layout and the displays.
     fn desk() -> bloodpad.actions.Desk
+    /// Asks where a file goes, with a name to begin with, and which file to open. Both wait until the panel is gone: see `while_paused`. `None` for
+    /// Cancel, and when Bloodpad has to quit.
+    fn ask_save(name: str) -> Option<str>
+    fn ask_open() -> Option<str>
+    /// The first bytes of a file, or why it can't be read.
+    fn read_file(path: str, most: u64) -> Result<Vec<u8>, str>
+    /// Writes a file and reads it again, or says what went wrong.
+    fn write_file(path: str, text: str) -> Result<(), str>
+    /// Shows it in the Finder.
+    fn show_file(path: str)
 }
 
 pub layer Desktop.Live: Desktop needs {
-    Cocoa, std.mem.Arena, std.sys.Clock, bloodpad.platform.Access, bloodpad.platform.AccessPrompt, bloodpad.platform.Haptics, bloodpad.system.AppKit, bloodpad.system.Cf,
+    Cocoa, std.mem.Arena, std.sys.Clock, std.sys.Fs, bloodpad.platform.Access, bloodpad.platform.AccessPrompt, bloodpad.platform.Haptics, bloodpad.system.AppKit, bloodpad.system.Cf,
     bloodpad.system.Keyboard,
 } {
     // Not the one of the touch task, which only has it open while a key is held.
@@ -84,6 +94,16 @@ pub layer Desktop.Live: Desktop needs {
         if bloodpad.platform.tick_for(strength) is .Some(id) { ticker.with_mutex { mut t => t.tick_as(id, std.sys.Clock.now()) } }
     }
     fn desk() -> bloodpad.actions.Desk { bloodpad.system.read_desk() }
+    fn ask_save(name: str) -> Option<str> {
+        let panel = Cocoa.save_panel(Cocoa.ns_save_panel())
+        Cocoa.set_file_name(panel, ns(name))
+        run_panel(panel)
+    }
+    /// As it comes, the panel gives one file, and no folder.
+    fn ask_open() -> Option<str> { run_panel(Cocoa.open_panel(Cocoa.ns_open_panel())) }
+    fn read_file(path: str, most: u64) -> Result<Vec<u8>, str> { read_part(path, most) }
+    fn write_file(path: str, text: str) -> Result<(), str> { write_checked(path, text) }
+    fn show_file(path: str) { let _ = Cocoa.reveal(Cocoa.workspace(Cocoa.ns_workspace()), ns(path), ns("")) }
 }
 
 /// The page of System Settings with the list for `what`. The one where apps are added by hand has another address.

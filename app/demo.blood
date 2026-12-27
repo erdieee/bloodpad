@@ -15,6 +15,14 @@ priv struct Pretend {
     /// The web pages that were to be opened.
     pages: Vec<str> = [],
     screens: Vec<bloodpad.actions.Screen> = [],
+    /// The file that is picked in a panel, or Cancel, and what goes wrong when a file is written.
+    picks: Option<str> = .None,
+    /// How long the user looks at a panel.
+    panel_ms: i64 = 0,
+    write_fails: str = "",
+    /// The names that the panels were opened with, "" for one that opens a file, and the files that the Finder showed.
+    panels: Vec<str> = [],
+    revealed: Vec<str> = [],
 }
 
 priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.System {
@@ -50,7 +58,7 @@ priv fn forget(move p: Shared<Mutex<Pretend>>) { Shared.release_mutex(move p) }
 priv fn count(p: Shared<Mutex<Pretend>>) { p.with_mutex { mut x => x.calls += 1 } }
 
 /// Permissions are given as soon as somebody clicks.
-priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop {
+priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop needs { std.sys.Clock, std.sys.Fs } {
     let p: Shared<Mutex<Pretend>> = move from
     defer forget(move p)
     fn can_listen() -> bool { p.with_mutex { mut x => x.listen } }
@@ -75,6 +83,23 @@ priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop {
     fn set_login(on: bool) { p.with_mutex { mut x => x.login = on } }
     fn feel(strength: bloodpad.core.HapticStrength) { p.with_mutex { mut x => x.felt.push(strength) } }
     fn desk() -> bloodpad.actions.Desk { bloodpad.actions.Desk { keys: bloodpad.actions.KeyMap.us(), screens: p.with_mutex({ mut x => x.screens.clone() }) } }
+    /// No panel comes. In the demo that is always Cancel.
+    fn ask_save(name: str) -> Option<str> { pick(p, name) }
+    fn ask_open() -> Option<str> { pick(p, "") }
+    fn read_file(path: str, most: u64) -> Result<Vec<u8>, str> { read_part(path, most) }
+    fn write_file(path: str, text: str) -> Result<(), str> {
+        let why = p.with_mutex { mut x => x.write_fails.clone() }
+        if why.is_empty() { write_checked(path, text) } else { .Err(why) }
+    }
+    fn show_file(path: str) { p.with_mutex { mut x => x.revealed.push(path.clone()) } }
+}
+
+priv fn pick(p: Shared<Mutex<Pretend>>, name: str) -> Option<str> needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(p.with_mutex({ mut x => x.panel_ms })))
+    p.with_mutex { mut x =>
+        x.panels.push(name.clone())
+        x.picks.clone()
+    }
 }
 
 /// Plays with the fingers, or, if `idle`, does nothing at all.

@@ -54,7 +54,7 @@ pub fn sentence(text: str) -> str {
 /// Saves a new layout.toml, or says why not. `field` is where it was typed.
 fn State.put_layout(mut s: State, what: str, field: Option<Field>, after: Result<str, bloodpad.config.Refused>) -> bool needs { std.sys.Fs } {
     if s.is_locked() {
-        s.message = "The layout comes from config.blood. Change it there, or choose another source under General, Advanced."
+        s.message = LOCKED
         return false
     }
     match after {
