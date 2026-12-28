@@ -5,6 +5,7 @@ priv enum Plan {
     Press(Stroke)
     Type(Vec<Typed>)
     Media(bloodpad.core.MediaKey)
+    Mac(bloodpad.core.MacKey)
     Arrange(Place)
     /// Runs `first`, and `second` if that fails. `problem` is for the user if both do.
     Start { first: Program, second: Option<Program> = .None, problem: str, script: bool = false }
@@ -36,6 +37,7 @@ priv fn plan_for(action: bloodpad.core.Action, b: Setup) -> Plan fails { Trouble
         .Keys(keys) => .Press(parse_keys(keys, b.desk.keys)?)
         .Text(text) => .Type(typed_parts(text))
         .Media(key) => .Media(key)
+        .Mac(key) => .Mac(key)
         .Window(name) => {
             let .Some(place) = Place.parse(name) else {
                 fail Trouble.refused("there is no window place called \"${quote(name)}\"")
@@ -137,6 +139,7 @@ priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) needs
             }
         }
         .Media(key) => System.media(key)?
+        .Mac(key) => System.mac(key)?
         .Arrange(place) => System.place(place, screens)?
         .Start { first, second, problem, script } => {
             if script && !allows_scripts(r) { fail Trouble.refused(SCRIPTS_OFF) }

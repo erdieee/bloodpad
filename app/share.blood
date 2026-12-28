@@ -46,11 +46,11 @@ priv fn head_of(i: bloodpad.config.PadItem) -> u64 {
         .Applescript | .Shell | .Macro | .Callback => 0,
         .Text | .Keys => 1,
         .OpenUrl | .OpenFile | .OpenApp | .Shortcut => 2,
-        .Media | .Window | .Slider | .Wait => 3,
+        .Media | .Mac | .Window | .Slider | .Wait => 3,
     }
 }
 
-/// What is done, for the words before `PadItem.value`, and its picture.
+/// What is done, for the words before `PadItem.value`, and its picture. "" when the value says it all.
 priv fn deed_words(i: bloodpad.config.PadItem) -> (str, Glyph) {
     match i.deed {
         .Shell => ("Runs this shell command", .Script),
@@ -58,17 +58,21 @@ priv fn deed_words(i: bloodpad.config.PadItem) -> (str, Glyph) {
         .OpenFile => ("Opens this file:", .Folder),
         .Text => ("Types:", .Name),
         .Keys => ("Presses", .Keys),
-        .OpenUrl => ("Opens the website", .Source),
+        .OpenUrl => ("Opens the website", .Globe),
         .OpenApp => ("Opens the app", .Apps),
         .Shortcut => ("Runs the Shortcut", .Macros),
         .Media => ("Media key:", .Volume),
-        .Window => ("Window:", .Place),
+        .Mac => ("On the Mac:", if mac_key(i.value) is .Some(k) { mac_glyph(k) } else { .General }),
+        .Window => (if is_for_mac(i.value) { "" } else { "Window:" }, .Place),
         .Slider => ("Changes:", .Slider),
         .Wait => ("Waits", .Clock),
         .Macro => ("Runs the macro", .Macros),
         .Callback => ("Runs the function", .Script),
     }
 }
+
+/// `PadItem.value` of a `Mac` again as what it was.
+priv fn mac_key(name: str) -> Option<bloodpad.core.MacKey> { (try std.json.decode<bloodpad.core.MacKey>(std.json.encode(name))).ok() }
 
 /// What the finger does and where, and which step of which macro this is.
 priv fn place_words(p: bloodpad.config.Pad, i: bloodpad.config.PadItem) -> str {
@@ -196,16 +200,20 @@ priv fn add_head(mut out: Vec<Line>, text: str, tail: str, is_alarm: bool) {
 priv fn add_thing(mut out: Vec<Line>, p: bloodpad.config.Pad, i: bloodpad.config.PadItem, number: u64) {
     let is_alarm = i.is_script
     let (deed, sign) = deed_words(i)
-    // A place of one's own is four numbers with spaces, and no name.
-    let is_name = i.deed is .Slider | .Media || i.deed is .Window && !i.value.contains(" ")
-    let value = bloodpad.config.visible(if is_name { pretty(i.value) } else { i.value })
+    let value = bloodpad.config.visible(match i.deed {
+        .Slider | .Media => pretty(i.value),
+        // A place of one's own is four numbers with spaces, and no name.
+        .Window => if i.value.contains(" ") { i.value.clone() } else { place_name(i.value) },
+        .Mac => if mac_key(i.value) is .Some(k) { mac_name(k) } else { i.value.clone() },
+        _ => i.value.clone(),
+    })
     let place = broken(place_words(p, i), PRINT_W, false)
     // Short things stand beside the place, if it is sure that both fit. Scripts and typed text always get lines of their own.
-    let whole = "$deed $value"
+    let whole = if deed.is_empty() { value.clone() } else { "$deed $value" }
     let is_short = !(i.deed is .Text | .Shell | .Applescript) && is_plain(value) && text_width(whole, false) <= PRINT_W
     let is_one = place.len() == 1 && is_plain(place[0])
     let fits = is_short && is_one && text_width(place[0], false) + text_width(whole, false) + 20.0 <= PRINT_W
-    let has_tail = is_one && text_width(place[0], false) + text_width(deed, false) + 20.0 <= PRINT_W
+    let has_tail = is_one && !deed.is_empty() && text_width(place[0], false) + text_width(deed, false) + 20.0 <= PRINT_W
     for k in 0..place.len() {
         let first = k == 0
         out.push(Line {
@@ -269,6 +277,11 @@ fn State.parcel_to_save(s: State, p: bloodpad.config.Pad, text: str) -> Parcel {
     let lines: Vec<Line> = []
     let name = bloodpad.config.visible(pretty(p.layer.name))
     add_long_names(mut lines, name, "")
+    let needs = p.needs_version()
+    if !needs.is_empty() {
+        add_head(mut lines, "Bloodpad version", "", false)
+        add_words(mut lines, "Others need Bloodpad $needs or later for this pad.", .Words)
+    }
     let shapes = p.own_shapes()
     let has_apps = s.layout.apps.any({ a => a.layers.any({ c => c.name == p.layer.name }) })
     if has_apps || !shapes.is_empty() { add_head(mut lines, "Not in the file", "", false) }

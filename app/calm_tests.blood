@@ -126,9 +126,11 @@ test "a double tap is added, changed and taken away in one list" {
         on_page { mut s =>
             send(mut s, .PickZone(zone_of(s, .Button)))
             for of in [Target.Double, .Long] {
-                let list: ListKind = .Kind(of.clone())
-                assert s.entries(list)[0].label == NOTHING && s.entries(list)[0].is_on && s.entries(.Kind(.Zone))[0].label != NOTHING
-                send(mut s, s.entries(list)[1].does.clone())
+                let list: ListKind = .Action(of.clone())
+                assert s.entries(list)[0].label == NOTHING && s.entries(list)[0].is_on && s.entries(.Action(.Zone))[0].label != NOTHING
+                // The first line below "Nothing" is a title.
+                assert s.entries(list)[1].is_head
+                send(mut s, s.entries(list)[2].does.clone())
                 assert s.action_of(of) is .Some(.OpenApp(_)) && !s.entries(list)[0].is_on
                 send(mut s, s.entries(list)[0].does.clone())
                 assert s.action_of(of) is .None && s.message == ""

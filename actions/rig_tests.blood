@@ -61,6 +61,7 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
     fn press(stroke: Stroke) fails { Trouble } { note_call(f, "press ${stroke.code} ${stroke.flags}")? }
     fn type_text(chunk: str) fails { Trouble } { note_call(f, "type $chunk")? }
     fn media(key: bloodpad.core.MediaKey) fails { Trouble } { note_call(f, "media ${word_of(key)}")? }
+    fn mac(key: bloodpad.core.MacKey) fails { Trouble } { note_call(f, "mac ${word_of(key)}")? }
     fn scroll(pixels: i32) fails { Trouble } { note_call(f, "scroll $pixels")? }
     fn place(place: Place, screens: Vec<Screen>) fails { Trouble } { note_call(f, "place $place ${screens.len()}")? }
     fn level(dial: Dial) -> f64 fails { Trouble } {

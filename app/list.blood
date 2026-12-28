@@ -25,9 +25,8 @@ pub enum ListKind {
     /// An app that has zones of its own already.
     App,
     Macro,
-    /// What kind of action, and which media key, window place or macro.
-    Kind { of: Target },
-    Pick { of: Target },
+    /// Has a field: everything that an action can do.
+    Action { of: Target },
     /// Has a field, too: where an action puts the window.
     WindowPlace { of: Target },
     /// These three have a field, and hold the apps on this Mac: the one that an action opens, one that gets zones of its own, and the one that
@@ -39,8 +38,11 @@ pub enum ListKind {
 
 pub fn ListKind.is_of_apps(k: ListKind) -> bool { k is .OpenApp(_) | .AddApp | .StepApp(_) }
 
+/// Whether it is in groups, and only as high as what fits.
+fn ListKind.is_of_actions(k: ListKind) -> bool { k is .Action(_) | .WindowPlace(_) }
+
 /// Whether one types into it, to see only what fits.
-pub fn ListKind.has_field(k: ListKind) -> bool { k.is_of_apps() || k is .WindowPlace(_) }
+pub fn ListKind.has_field(k: ListKind) -> bool { k.is_of_apps() || k.is_of_actions() }
 
 /// Where the field of a list is, in a window of this size.
 @derive(Copy, Eq, std.Show)
@@ -64,6 +66,8 @@ pub struct OpenList {
     pub way: f32 = 0.0,
     /// What is in its field.
     pub typed: str = "",
+    /// What is being composed there while nothing is typed yet.
+    pub composed: str = "",
     /// The letters typed quickly after each other in a list without a field, and when the last one came.
     priv letters: str = "",
     priv lettered_at: u64 = 0,
@@ -159,25 +163,7 @@ pub fn State.entries(s: State, of: ListKind, typed: str = "") -> Vec<Entry> {
             let names = [pretty(m.name) for m in s.shown().macros]
             lines(names.view_of(), .Some(s.r#macro), |i| .PickMacro(i))
         },
-        .Kind(target) => {
-            let now = s.action_of(target)
-            let all = lines(ACTION_NAMES, if now is .Some(a) { action_kind(a) } else { .None }, |i| .ActionKind { of: target.clone(), kind: i })
-            // A single tap always does something.
-            if !(target is .Double | .Long) { return all }
-            let out = [Entry { label: NOTHING, is_on: now is .None, does: if now is .None { .CloseList } else { .RemoveTap(target.clone()) } }]
-            for e in all { out.push(e.clone()) }
-            out
-        },
-        .Pick(target) => {
-            match s.action_of(target) {
-                .Some(.Media(k)) => lines(MEDIA_NAMES, MEDIA.find_index({ x => x == k }), |i| .ActionPick { of: target.clone(), at: i }),
-                .Some(.Macro(m)) => {
-                    let names = [pretty(x.name) for x in s.shown().macros]
-                    lines(names.view_of(), s.shown().macros.find_index({ x => x.name == m }), |i| .ActionPick { of: target.clone(), at: i })
-                },
-                _ => [],
-            }
-        },
+        .Action(target) => s.action_entries(target, typed),
         .WindowPlace(target) => s.place_entries(target, typed),
         .OpenApp(_) | .AddApp | .StepApp(_) => s.app_entries(of, typed),
     }
@@ -302,7 +288,7 @@ fn State.open_list(mut s: State, of: ListKind, at: Option<Anchor>, from: ui.Id) 
     if of.is_of_apps() { s.errands.push(.FindApps) }
     let o = OpenList { of: of.clone(), at, from }
     o.mark = s.entries(of).find_index({ e => e.is_on })
-    o.show_mark(s.entries(of).len())
+    if of.has_field() { o.centre_mark(s.entries(of).len()) } else { o.show_mark(s.entries(of).len()) }
     s.list = .Some(move o)
 }
 
@@ -311,6 +297,17 @@ fn State.marked(s: State) -> Option<Msg> {
     let .Some(o) = s.list else { return .None }
     let all = s.entries(o.of, o.typed)
     if o.mark is .Some(i) && i < all.len() { .Some(all[i].does.clone()) } else { .None }
+}
+
+/// What VoiceOver says about the open list while the keyboard is in its field: the marked line, or why there is none. `None` without such a list.
+fn State.spoken_mark(s: State) -> Option<str> {
+    let o = s.list?
+    if !o.of.has_field() { return .None }
+    let all = s.entries(o.of, o.typed)
+    if all.is_empty() { return .Some(nothing_words(s, o)) }
+    let .Some(i) = o.mark else { return .Some("") }
+    if i >= all.len() { return .Some("") }
+    .Some(if all[i].detail.is_empty() { "${all[i].label}." } else { "${all[i].label}, ${all[i].detail}." })
 }
 
 /// The app that is marked in the open list, so that it can be marked again when the list changes.
@@ -329,7 +326,7 @@ fn State.mark_app(mut s: State, marked: Option<(str, str)>) {
         o.mark = if marked is .Some(m) { all.find_index({ e => e.app == .Some(m.0.clone()) && (!m.0.is_empty() || e.label == m.1) }) } else { .None }
         if o.mark is .Some(_) { o.scroll_to(o.way, all.len()) } else {
             o.mark = if o.typed.trim().is_empty() { all.find_index({ e => e.is_on }) } else if all.is_empty() { .None } else { .Some(0) }
-            o.show_mark(all.len())
+            o.centre_mark(all.len())
         }
     }
     s.list = .Some(move o)
@@ -374,11 +371,21 @@ fn State.move_in_list(mut s: State, msg: Msg) {
         },
         .Filter(text) => {
             o.typed = first_chars(text, LONGEST_TYPED)
+            o.composed = ""
             let fits = s.entries(o.of, o.typed)
-            o.mark = if o.typed.trim().is_empty() { fits.find_index({ e => e.is_on }) } else { fits.find_index({ e => !e.is_head }) }
             o.way = 0.0
-            o.show_mark(fits.len())
+            if o.typed.trim().is_empty() {
+                o.mark = fits.find_index({ e => e.is_on })
+                o.centre_mark(fits.len())
+            } else {
+                // The apps are in the order of how well they fit already.
+                o.mark = if o.of.is_of_actions() { best_line(fits, o.typed) } else { fits.find_index({ e => !e.is_head }) }
+                o.show_mark(fits.len())
+                // The top of the list stays, unless the line is further down.
+                if o.way > 0.0 { o.centre_mark(fits.len()) }
+            }
         },
+        .Compose(text) => o.composed = first_chars(text, LONGEST_TYPED),
         _ => {},
     }
     s.list = .Some(move o)
@@ -400,8 +407,8 @@ priv fn first_chars(text: str, most: u64) -> str {
 /// How high an entry is, how many show at once (half a one says that there are more), and what is around them.
 priv const ROW_H: f32 = 28.0
 priv const ROWS_SHOWN: f32 = 9.5
-/// The places for windows are many, in small groups.
-priv const PLACES_SHOWN: f32 = 15.5
+/// Actions and places for windows are many, in small groups.
+priv const GROUPS_SHOWN: f32 = 15.5
 priv const LIST_PAD: f32 = 5.0
 priv const FIELD_ROOM: f32 = CONTROL_H + 5.0
 /// How near the list gets to the edge of the window, and to its field.
@@ -412,7 +419,7 @@ priv const USUAL_WINDOW: ui.Size = ui.Size { w: SETTINGS_W, h: SETTINGS_H }
 
 /// The height of a list with `count` entries, with everything around them.
 priv fn list_height(of: ListKind, count: u64) -> f32 {
-    let rows = if of.is_of_apps() { ROWS_SHOWN } else if of.has_field() { PLACES_SHOWN } else { std.num.min(std.num.max(count, 1).to_f32(), ROWS_SHOWN) }
+    let rows = if of.is_of_apps() { ROWS_SHOWN } else if of.has_field() { GROUPS_SHOWN } else { std.num.min(std.num.max(count, 1).to_f32(), ROWS_SHOWN) }
     rows * ROW_H + 2.0 * LIST_PAD + (if of.has_field() { FIELD_ROOM } else { 0.0 })
 }
 
@@ -445,6 +452,13 @@ priv fn OpenList.rows_height(o: OpenList, count: u64) -> f32 {
 
 fn OpenList.scroll_to(mut o: OpenList, way: f32, count: u64) {
     o.way = std.num.clamp(way, 0.0, std.num.max(count.to_f32() * ROW_H - o.rows_height(count), 0.0))
+}
+
+/// Scrolls so that the marked entry is about in the middle, as far as the list goes, with a whole entry at the top.
+fn OpenList.centre_mark(mut o: OpenList, count: u64) {
+    let .Some(i) = o.mark else { return }
+    let above = ((o.rows_height(count) - ROW_H) / 2.0 / ROW_H).floor()
+    o.scroll_to((i.to_f32() - above) * ROW_H, count)
 }
 
 /// Scrolls just as far as the marked entry needs.

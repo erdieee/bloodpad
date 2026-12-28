@@ -52,7 +52,8 @@ priv fn next_action(a: Option<bloodpad.core.Action>) -> Option<bloodpad.core.Act
         .Some(.OpenFile(_)) => .Some(.Keys("cmd+\"")),
         .Some(.Keys(_)) => .Some(.Text(HARD)),
         .Some(.Text(_)) => .Some(.Media(.VolumeUp)),
-        .Some(.Media(_)) => .Some(.Window("left_half")),
+        .Some(.Media(_)) => .Some(.Mac(.LockScreen)),
+        .Some(.Mac(_)) => .Some(.Window("left_half")),
         .Some(.Window(_)) => .Some(.WindowAt { x: 0.0, y: 12.5, width: 33.333333333333336, height: 60.0 }),
         .Some(.WindowAt { .. }) => .Some(.Shortcut("My \\ Shortcut")),
         .Some(.Shortcut(_)) => .Some(.Applescript("tell app \"Finder\"\n\tbeep\nend tell")),
@@ -433,6 +434,43 @@ test "what can start something that the item alone doesn't tell needs trust" {
     }
     // Of the ready-made pads, only the one for video types: it plays and stops with the space bar.
     assert [l.name.clone() for l in ready_pads() if Pad { layer: l.clone(), macros: [] }.needs_trust()] == ["video_editing"]
+}
+
+test "a pad with actions for the Mac needs no switch, but each one is in the preview" {
+    let all = [bloodpad.core.Action.Mac(pad.named<bloodpad.core.MacKey>(name) ?? .LockScreen) for name in MAC]
+    let l = layout_with([button("b$i", all[i]) for i in 0..all.len()], [steps("m", [.Run(a.clone()) for a in all])])
+    l.layers[0].zones.push(button("all", .Macro("m")))
+    let p = pad_of(pad_text(l, "p")?)?
+    assert p.layer == l.layers[0] && p.macros == l.macros && !p.needs_trust() && !p.needs_scripts()
+    let items = p.contents()
+    assert items.len() == 2 * MAC.len()
+    for i in 0..items.len() {
+        let k = i % MAC.len()
+        assert items[i].deed is .Mac && items[i].value == MAC[k] && !items[i].can_run && !items[i].is_script && !items[i].presses_return
+        assert if i < MAC.len() { items[i].place == "b$k" && items[i].step == 0 } else { items[i].place == "all" && items[i].step == k + 1 }
+    }
+    // Together with something that types, the pad needs the switch as before.
+    l.layers[0].zones.push(button("types", .Text("a")))
+    assert pad_of(pad_text(l, "p")?)?.needs_trust()
+}
+
+test "a pad file says that it needs a newer Bloodpad, only when it has an action for the Mac" {
+    let note = "# It needs Bloodpad 0.3.0 or later.\n"
+    let mac = bloodpad.core.Action.Mac(.LockScreen)
+    for (action, step, is_new) in [
+        (mac.clone(), bloodpad.core.Step.Wait(5), true), (runs("m"), .Run(mac.clone()), true), (runs("m"), .IfApp { app: "a.b", action: mac.clone() }, true),
+        (.Window("app_expose"), .Wait(5), false), (runs("m"), .Run(.Media(.Next)), false),
+    ] {
+        let l = layout_with([button("a", action)], if action is .Macro(_) { [steps("m", [.Wait(5), step.clone()])] } else { [] })
+        let text = pad_text(l, "p")?
+        assert text.starts_with("$PAD_HEAD${if is_new { note } else { "" }}\nversion = 1\n\n[layer.p]\n") && text.count("#") == (if is_new { 2 } else { 1 })
+        let p = pad_of(text)?
+        assert p.layer == l.layers[0] && p.macros == l.macros && p.needs_version() == (if is_new { "0.3.0" } else { "" })
+        assert pad_text(alone(p), "p")? == text
+    }
+    // A macro of another pad doesn't count.
+    let l = layout_with([button("a", .Text("x"))], [steps("m", [.Run(mac.clone())])])
+    assert !pad_text(l, "p")?.contains(note)
 }
 
 test "a pad that can do too much is refused before it is listed" {

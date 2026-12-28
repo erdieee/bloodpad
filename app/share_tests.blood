@@ -164,6 +164,36 @@ test "the page before saving tells what won't be in the file, and a pad that cha
     }
 }
 
+test "the page before saving says when others need a newer Bloodpad, and uses the names of the lists" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let line = "Others need Bloodpad 0.3.0 or later for this pad."
+            send(mut s, .ShowSaving)
+            assert s.parcel is .Some(_) && !page_text(s).contains("Others need")
+            let mac = "{ mac = \"lock_screen\" }"
+            for (action, more, is_new) in [
+                (mac, "", true), ("{ macro = \"m\" }", "[macro.m]\nsteps = [{ if_app = \"a.b\", mac = \"lock_screen\" }]\n", true), ("{ window = \"app_expose\" }", "", false),
+            ] {
+                put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), "$HEAD${button_text("a", action)}$more")
+                s.read_layout()
+                send(mut s, .Go(.Layers))
+                send(mut s, .ShowSaving)
+                assert s.message == "" && page_text(s).starts_with("Bloodpad version\n$line\n") == is_new && page_text(s).contains(line) == is_new
+                assert page_text(s).contains(if is_new { "On the Mac: Lock the screen" } else { "Tap on A | Windows of this app" })
+            }
+            // Beside a long place there is no room, so it gets a line of its own. A place for one window says so.
+            for (name, want) in [("mission_control", "\nMission Control"), ("show_desktop", "\nShow desktop"), ("left_half", "\nWindow: Left half")] {
+                let steps = "[macro.m]\nsteps = [{ if_app = \"com.example.a-rather-long-name\", window = \"$name\" }]\n"
+                put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), "$HEAD${button_text("a", "{ macro = \"m\" }")}$steps")
+                s.read_layout()
+                send(mut s, .ShowSaving)
+                assert s.message == "" && page_text(s).ends_with(want)
+                assert action_words(.Window(name.clone())) == want.trim()
+            }
+        }
+    }
+}
+
 test "a pad from a file: nothing happens before Add pad, and one undo takes all of it away" {
     provide { std.sys.Host } {
         let mac = Shared.new_mutex(Pretend {})
@@ -725,4 +755,20 @@ test "a long text is broken into lines that fit, and nothing is left out" {
         }
     }
     assert broken("a<line break>b", 500.0, true) == ["a<line break>", "b"]
+}
+
+test "the page names every action for the Mac, and asks for no switch" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let text = HEAD.clone()
+            let keys = ["lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop", "microphone", "sound_output"]
+            for i in 0..keys.len() { text.push(button_text("b$i", "{ mac = \"${keys[i]}\" }")) }
+            s.show_opened(std.bytes.of_str(text), "x.toml")
+            assert s.message == ""
+            let all = page_text(s)
+            assert all.contains("${HEADS[3]} | ${keys.len()}") && !all.contains(HEADS[0])
+            for i in 0..keys.len() { assert all.contains("Tap on B$i | On the Mac: ${MAC_NAMES[i]}") }
+            assert s.parcel is .Some(p) && !p.pad.needs_trust()
+        }
+    }
 }

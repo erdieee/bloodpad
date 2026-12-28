@@ -357,3 +357,37 @@ test "mistakes in a window place get their line and a plain reason" {
         assert first_reason(app).starts_with("layout.toml:${line_of(app, "long = { window")}:") && first_reason(app).contains(want)
     }
 }
+
+test "every action for the Mac is read and written, everywhere an action can be" {
+    for i in 0..MAC.len() {
+        let name = MAC[i]
+        let .Some(key) = pad.named<bloodpad.core.MacKey>(name) else {
+            assert "$name has no MacKey" == ""
+            return
+        }
+        let want = bloodpad.core.Action.Mac(key)
+        let act = "{ mac = \"$name\" }"
+        assert pad.name_of(key) == name && action_text(want) == act
+        let text = rich_text().replace("double = { keys = \"cmd+t\" }\nlong = { macro = \"new_note\" }", "double = $act\nlong = $act")
+            .replace("circle = { open_app = \"Safari\" }", "circle = $act").replace("    { open_app = \"Notes\" },", "    $act, { if_app = \"a.b\", mac = \"$name\" },")
+        let l = read_layout(text, LAYOUT_TOML)?.layout
+        let next = l.layers[0].zones[4].clone()
+        assert next.double == .Some(want.clone()) && next.long == .Some(want.clone()) && l.layers[0].shapes[0].action == want
+        assert l.macros[0].steps[0] == .Run(want.clone()) && l.macros[0].steps[1] == .IfApp { app: "a.b", action: want.clone() }
+        assert l.problems().is_empty() && std.json.decode<bloodpad.core.Layout>(std.json.encode(l))? == l
+    }
+}
+
+test "mistakes in an action for the Mac get their line and a plain reason" {
+    let head = "[layer.media.shapes]\n"
+    for (value, want) in [
+        ("mac = \"lock_scren\"", "\"lock_scren\" is not a known action for the Mac. Did you mean \"lock_screen\"?"), ("mac = \"next_dekstop\"", "Did you mean \"next_desktop\"?"),
+        ("mac = \"Dark_mode\"", "Did you mean \"dark_mode\"?"), ("mac = \"\"", "is not a known action for the Mac"), ("mac = 1", "mac must be text in quotes, but this is the number 1"),
+        ("mca = \"lock_screen\"", "Did you mean \"mac\"?"), ("macr = \"new_note\"", "Did you mean \"macro\"?"), ("mac = \"mission_control\"", "is not a known action for the Mac"),
+        ("mac = \"lock_screen\", media = \"mute\"", "only one action fits here"),
+    ] {
+        let text = default_layout_text().replace(head, "${head}zigzag = { $value }\n")
+        let got = first_reason(text)
+        assert "$value | $got".contains("$value | layout.toml:${line_of(text, "zigzag = ")}:") && got.contains(want)
+    }
+}

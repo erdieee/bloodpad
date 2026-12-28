@@ -4,9 +4,9 @@ namespace bloodpad.config
 priv const MOST_ERRORS: u64 = 5
 
 /// Names a config.blood may misspell.
-priv const WORDS: [str; 33] = [
+priv const WORDS: [str; 34] = [
     "layer", "app", "steps", "slider", "button", "button_with", "draw_area", "shape", "remove", "zone", "run", "wait", "if_app", "front_app",
-    "open_app", "open_url", "open_file", "keys", "text", "window", "shortcut", "applescript", "shell", "run_macro", "media", "press_keys",
+    "open_app", "open_url", "open_file", "keys", "text", "window", "shortcut", "applescript", "shell", "run_macro", "media", "mac", "press_keys",
     "type_text", "run_shortcut", "rect", "timeout_ms", "fingers", "press", "sensitivity",
 ]
 

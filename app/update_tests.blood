@@ -201,15 +201,21 @@ test "actions: every kind can be chosen and changed, for a button and for a shap
         with_state { mut s =>
             send(mut s, .PickZone(s.layout.layers[0].zones.find_index({ z => z.kind is .Button }) ?? 0))
             for of in [Target.Zone, .Shape(s.layout.layers[0].shapes[0].shape.clone())] {
-                for kind in 0..ACTION_NAMES.len() {
-                    send(mut s, .ActionKind { of: of.clone(), kind })
-                    assert s.message == ""
-                    assert s.action_of(of) is .Some(a) && action_kind(a) == .Some(kind)
-                    send(mut s, .ActionPick { of: of.clone(), at: 0 })
-                    assert s.message == ""
+                let kinds: Vec<bloodpad.core.Action> = [
+                    .OpenApp("Safari"), .OpenUrl("https://www.apple.com"), .OpenFile("~/Downloads"), .Keys("cmd+c"), .Text("Hello"), .Media(.PlayPause), .Window("left_half"),
+                    .Shortcut("My Shortcut"), .Macro(s.layout.macros[0].name.clone()), .Applescript("beep"), .Shell("say hi"), .Mac(.LockScreen),
+                ]
+                for a in kinds {
+                    send(mut s, .Menu { of: .Action(of.clone()) })
+                    let all = s.entries(.Action(of.clone()))
+                    let at = all.find_index({ e => e.does == .SetAction { of: of.clone(), to: a.clone() } }) ?? 0
+                    assert !all[at].is_head
+                    send(mut s, .Mark(at))
+                    send(mut s, .TakeMarked)
+                    assert s.message == "" && s.list is .None && s.action_of(of) == .Some(a.clone())
                 }
             }
-            send(mut s, .ActionKind { of: .Zone, kind: 3 })
+            send(mut s, .SetAction { of: .Zone, to: .Keys("cmd+c") })
             type_in(mut s, .ActionText(.Zone), "cmd+shift+4")
             assert s.action_of(.Zone) == .Some(.Keys("cmd+shift+4"))
             type_in(mut s, .ActionText(.Zone), "cmd+nonsense")
@@ -303,7 +309,7 @@ test "apps: add an open one, change zones in it, delete it" {
             send(mut s, .AppControl { zone: "volume", control: .Zoom })
             assert on_disk(s).layers_for("com.apple.Preview")[0].zones.any({ z => z.name == "volume" && z.controls == .Some(.Zoom) })
             send(mut s, .AppMode { zone: "next", mode: 1 })
-            send(mut s, .ActionKind { of: .AppZone("next"), kind: 3 })
+            send(mut s, .SetAction { of: .AppZone("next"), to: .Keys("cmd+c") })
             type_in(mut s, .ActionText(.AppZone("next")), "cmd+t")
             assert s.app_zone("next").action == .Some(.Keys("cmd+t"))
             type_in(mut s, .AppName, "PDFs")
@@ -327,7 +333,7 @@ test "macros: steps, waits, conditions, order, limits" {
             send(mut s, .LowerStep(2))
             send(mut s, .LowerStep(3))
             send(mut s, .RaiseStep(3))
-            send(mut s, .ActionKind { of: .Step(2), kind: 5 })
+            send(mut s, .SetAction { of: .Step(2), to: .Media(.PlayPause) })
             type_in(mut s, .MacroName, "My macro")
             let m = on_disk(s).macros[s.r#macro].clone()
             assert m.name == "my_macro" && m.timeout_ms == 6000 && m.steps[3] == .Wait(250)
@@ -672,6 +678,36 @@ test "New pad never takes the left Ctrl key by itself" {
         with_state { mut s =>
             for _ in 0..20u64 { send(mut s, .AddLayer) }
             assert !s.message.is_empty() && !s.layout.layers.any({ x => x.hold.len() == 1 && x.hold[0] == .LeftCtrl })
+        }
+    }
+}
+
+test "every action for the Mac can be picked, with its name and a picture of its own" {
+    let names = ["Lock the screen", "Turn the display off", "Dark mode on/off", "Keep the Mac awake on/off", "Screenshot of the whole screen", "Screenshot of an area", "Screenshot and recording bar", "Next desktop", "Previous desktop", "Microphone on/off", "Next sound output"]
+    let keys = ["lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop", "microphone", "sound_output"]
+    assert names.len() == MAC.len()
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            send(mut s, .PickZone(s.layout.layers[0].zones.find_index({ z => z.kind is .Button }) ?? 0))
+            let signs: Vec<Glyph> = []
+            for i in 0..MAC.len() {
+                let offered = s.entries(.Action(.Zone))
+                send(mut s, offered[offered.find_index({ e => e.label == names[i] }) ?? 0].does.clone())
+                let .Some(a) = s.action_of(.Zone) else {
+                    assert false
+                    return
+                }
+                assert s.message == "" && a == .Mac(MAC[i]) && mac_key(keys[i]) == .Some(MAC[i]) && s.layout_text.contains("{ mac = \"${keys[i]}\" }")
+                assert action_words(a) == names[i] && action_text(a) is .None
+                let all = [e.clone() for e in s.entries(.Action(.Zone)) if e.is_on]
+                assert all.len() == 1 && all[0].label == names[i]
+                let .Some(g) = place_glyph(.Some(a)) else {
+                    assert false
+                    return
+                }
+                assert all[0].sign == .Some(g) && !signs.contains(g)
+                signs.push(g)
+            }
         }
     }
 }

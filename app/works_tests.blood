@@ -20,6 +20,7 @@ priv layer StuckSystem(move from: Shared<Mutex<Calls>>): bloodpad.actions.System
     fn press(stroke: bloodpad.actions.Stroke) {}
     fn type_text(chunk: str) {}
     fn media(key: bloodpad.core.MediaKey) { hang(c) }
+    fn mac(key: bloodpad.core.MacKey) {}
     fn scroll(pixels: i32) {}
     fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) {}
     fn level(dial: bloodpad.actions.Dial) -> f64 { 0.5 }

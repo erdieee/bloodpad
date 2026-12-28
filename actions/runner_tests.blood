@@ -278,3 +278,20 @@ test "when no worker comes back, what waits is reported" {
     assert !asked(f).contains("press")
     f.release_mutex()
 }
+
+test "each action for the Mac asks for the right one, in order with the keys" {
+    let all: [bloodpad.core.MacKey; 11] = [.LockScreen, .DisplayOff, .DarkMode, .KeepAwake, .Screenshot, .ScreenshotArea, .ScreenshotBar, .NextDesktop, .PreviousDesktop, .Microphone, .SoundOutput]
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            for key in all { assert r.submit(.Mac(key)) && ended(r) == "mac ${word_of(key)}: ok" }
+            r.set_macros([new_macro("m", 5000, [.Run(.Mac(.DarkMode)), .Run(.Keys("a"))])])
+            assert r.submit(.Macro("m")) && ended(r) == "macro \"m\": ok"
+            set_world(f, { mut w => w.broken = "mac" })
+            assert r.submit(.Mac(.Screenshot)) && ended(r) == "mac screenshot: failed, mac is broken"
+        })
+    }
+    assert asked(f) == "mac lock_screen; mac display_off; mac dark_mode; mac keep_awake; mac screenshot; mac screenshot_area; mac screenshot_bar; mac next_desktop; mac previous_desktop; mac microphone; mac sound_output; mac dark_mode; press 0 0; mac screenshot"
+    for key in all { assert lane_of(.Mac(key)) is .Input && limit_of(.Mac(key), Options {}) == 2 * SECOND }
+    f.release_mutex()
+}

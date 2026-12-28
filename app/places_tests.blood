@@ -18,7 +18,7 @@ priv fn heads(s: State, of: Target, typed: str) -> Vec<str> { [e.label.clone() f
 test "the list has every place once, in its group, each with a picture" {
     provide { std.sys.Host } {
         on_button { mut s =>
-            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            send(mut s, .SetAction { of: .Zone, to: .Window("left_half") })
             let all = s.entries(.WindowPlace(.Zone))
             assert heads(s, .Zone, "") == ["Halves", "Quarters", "Thirds", "Fourths", "Sixths", "Size", "Move", "Window and tabs", "The whole Mac"]
             assert all.len() == bloodpad.core.WINDOW_PLACES.len() + 1 + 9 && all[0].label == "Own place…"
@@ -41,18 +41,27 @@ test "typing shows only the places that fit, by name or by group" {
             // Both spellings, also half typed, and the names of the layout file.
             for text in ["center third", "centre third", "cent third"] { assert names(s, .Zone, text).contains("Centre third") }
             for text in ["maximise", "maximize", "maxi"] { assert names(s, .Zone, text).contains("Full size") }
-            assert names(s, .Zone, "expose") == ["App Exposé"] && names(s, .Zone, "own").contains("Own place…")
+            for text in ["expose", "Exposé", "app expose", "windows of this"] { assert names(s, .Zone, text) == ["Windows of this app"] }
+            assert names(s, .Zone, "own").contains("Own place…")
             assert s.entries(.WindowPlace(.Zone), "nowhere").is_empty()
         }
     }
 }
 
+/// Two clicks: on what a tap does, and on the line that leads to all places. The list opens around the chosen action, so first back to its top.
+priv fn open_places(mut d: Desk, mut s: State) needs { std.sys.Fs } {
+    d.click_on(mut s, chooser("kind"))
+    send(mut s, .ScrollBy(-9000.0))
+    d.draw(s)
+    d.click_on(mut s, row(s.entries(.Action(.Zone)).find_index({ e => e.label == "More places…" }) ?? 0))
+}
+
 test "typing and Return choose a place, and the arrows never stop at a title" {
     provide { std.sys.Host } {
         on_button { mut s =>
-            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            send(mut s, .SetAction { of: .Zone, to: .Window("left_half") })
             let d = Desk.new(mut s)
-            d.click_on(mut s, chooser("pick"))
+            open_places(mut d, mut s)
             assert s.list is .Some(o) && o.of == .WindowPlace(.Zone) && marked_label(s) == "Left half" && d.w.focused() == list_keys()
             d.does(mut s, .Commit { text: "third" })
             assert s.list is .Some(o) && o.typed == "third" && marked_label(s) == "First third"
@@ -66,9 +75,9 @@ test "typing and Return choose a place, and the arrows never stop at a title" {
             d.key(mut s, .Down)
             d.key(mut s, .Down)
             d.key(mut s, .Enter)
-            assert s.list is .None && s.action_of(.Zone) == .Some(.Window("last_third")) && d.w.focused() == chooser("pick")
+            assert s.list is .None && s.action_of(.Zone) == .Some(.Window("last_third")) && d.w.focused() == chooser("kind")
             // Nothing fits: Return does nothing bad.
-            d.click_on(mut s, chooser("pick"))
+            open_places(mut d, mut s)
             d.does(mut s, .Commit { text: "nowhere" })
             d.key(mut s, .Enter)
             assert s.action_of(.Zone) == .Some(.Window("last_third"))
@@ -82,8 +91,8 @@ priv fn own_part(name: str) -> ui.Id { content().child("zone").child("single-not
 test "an own place begins where the window would be, and a wrong number never gets into the layout" {
     provide { std.sys.Host } {
         on_button { mut s =>
-            send(mut s, .ActionKind { of: .Zone, kind: 6 })
-            send(mut s, .ActionPick { of: .Zone, at: place_at("last_third") ?? 0 })
+            send(mut s, .SetAction { of: .Zone, to: .Window("left_half") })
+            send(mut s, .SetAction { of: .Zone, to: .Window("last_third") })
             send(mut s, .OwnPlace(.Zone))
             assert s.message == "" && s.action_of(.Zone) == .Some(.WindowAt { x: 66.67, y: 0.0, width: 33.33, height: 100.0 })
             let good = s.layout_text.clone()
@@ -132,8 +141,8 @@ priv fn check_own_start(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sy
     ] {
         mac.with_mutex { mut m => m.screens = [bloodpad.actions.Screen { full: main, free: main }, bloodpad.actions.Screen { full: other, free: other }] }
         provide { DemoDesktop(mac.share()) } { let _ = s.catch_up(w, mut l, 1u64 << DESK.to_u64(), std.sys.Clock.now()) }
-        send(mut s, .ActionKind { of: .Zone, kind: 6 })
-        send(mut s, .ActionPick { of: .Zone, at: place_at(name) ?? 0 })
+        send(mut s, .SetAction { of: .Zone, to: .Window("left_half") })
+        send(mut s, .SetAction { of: .Zone, to: .Window(name.clone()) })
         // The picture in the list stays.
         assert place_glyph(s.action_of(.Zone)) is .Some(.Area(r)) && bloodpad.core.WINDOW_PLACES[place_at(name) ?? 0].area == .Some(r)
         send(mut s, .OwnPlace(.Zone))
@@ -144,10 +153,10 @@ priv fn check_own_start(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sy
 test "an own place shows its picture and numbers, and gives way to another place again" {
     provide { std.sys.Host } {
         on_button { mut s =>
-            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            send(mut s, .SetAction { of: .Zone, to: .Window("left_half") })
             let d = Desk.new(mut s, TALL)
             assert d.w.rect_of(own_part("Left")) is .None
-            d.click_on(mut s, chooser("pick"))
+            open_places(mut d, mut s)
             d.does(mut s, .Commit { text: "own" })
             d.key(mut s, .Enter)
             for name in OWN_NAMES { assert d.w.rect_of(own_part(name)) is .Some(_) }
@@ -157,10 +166,12 @@ test "an own place shows its picture and numbers, and gives way to another place
             assert s.own_shown(.Zone) is .Some(.Area(r)) && r.w == 0.3
             send(mut s, .Typed { field: .Own { of: .Zone, side: 2 }, text: "300" })
             assert s.own_shown(.Zone) is .Some(.Area(r)) && r.w == 0.5
-            // "Window" once more keeps it; another place takes over.
-            send(mut s, .ActionKind { of: .Zone, kind: 6 })
+            // Its line in the list of actions keeps it; another place takes over.
+            let mine = [e.clone() for e in s.entries(.Action(.Zone)) if e.is_on]
+            assert mine.len() == 1 && mine[0].label == OWN_PLACE
+            send(mut s, mine[0].does.clone())
             assert s.action_of(.Zone) is .Some(.WindowAt { .. })
-            send(mut s, .ActionPick { of: .Zone, at: place_at("larger") ?? 0 })
+            send(mut s, .SetAction { of: .Zone, to: .Window("larger") })
             assert s.action_of(.Zone) == .Some(.Window("larger"))
             // One without a part of the screen begins in the middle.
             send(mut s, .OwnPlace(.Zone))
@@ -182,7 +193,7 @@ test "a place can be chosen wherever an action is" {
             send(mut s, .AddApp { name: "Preview", bundle_id: "com.apple.Preview" })
             send(mut s, .AppMode { zone: button.clone(), mode: 1 })
             for of in [Target.Zone, .Double, .Long, .Shape(shape), .Step(0), .Step(ends - 1), .AppZone(button)] {
-                send(mut s, .ActionKind { of: of.clone(), kind: 6 })
+                send(mut s, .SetAction { of: of.clone(), to: .Window("left_half") })
                 send(mut s, .Menu { of: .WindowPlace(of.clone()) })
                 send(mut s, .Filter("last third"))
                 send(mut s, .TakeMarked)
@@ -201,6 +212,7 @@ test "a card and the list of zones show the place" {
     assert place_glyph(.Some(.Window("center_third"))) is .Some(.Area(_)) && place_glyph(.Some(.Media(.Mute))) is .None && place_glyph(.Some(.Window("nowhere"))) is .None
     let z = bloodpad.core.Zone { name: "a", kind: .Button, rect: SPOTS[0], action: .Some(.Window("smaller")) }
     assert zone_glyph(z) == .Smaller && zone_glyph(bloodpad.core.Zone { action: .Some(.Media(.Mute)), ..z.clone() }) == .Tap
+    assert zone_glyph(bloodpad.core.Zone { action: .Some(.Mac(.KeepAwake)), ..z.clone() }) == .Cup
     let o = Overlay {}
     o.take_action(.Some(.Window("smaller")))
     assert o.place == .Some(.Smaller) && o.app == ""

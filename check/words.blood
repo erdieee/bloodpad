@@ -39,6 +39,7 @@ pub fn action_words(a: bloodpad.core.Action) -> str {
         .Keys(keys) => "press $keys",
         .Text(_) => "type a text",
         .Media(key) => "media key ${std.json.encode(key).replace("\"", "")}",
+        .Mac(key) => "do on the Mac: ${std.json.encode(key).replace("\"", "")}",
         .Window(place) => "move the window: $place",
         .WindowAt { x, y, width, height } => "move the window: x $x, y $y, $width x $height %",
         .Shortcut(name) => "run the shortcut $name",

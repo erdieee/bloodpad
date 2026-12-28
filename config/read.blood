@@ -13,7 +13,7 @@ priv struct Reader { found: Vec<Found>, path: Vec<toml.PathSeg> }
 /// More problems than this at once help nobody.
 priv const MOST_FOUND: u64 = 20
 
-priv const ACTIONS: [str; 11] = ["open_app", "open_url", "open_file", "keys", "text", "media", "window", "shortcut", "applescript", "shell", "macro"]
+priv const ACTIONS: [str; 12] = ["open_app", "open_url", "open_file", "keys", "text", "media", "window", "shortcut", "applescript", "shell", "macro", "mac"]
 priv const ZONE_FIELDS: [str; 15] = [
     "kind", "rect", "fingers", "press", "controls", "up", "down", "step", "sensitivity", "fine", "reverse", "ticks", "action", "double", "long",
 ]
@@ -26,6 +26,10 @@ priv const CONTROLS: [str; 5] = ["volume", "brightness", "scroll", "zoom", "keys
 /// In percent.
 priv const OWN_PLACE: [str; 4] = ["x", "y", "width", "height"]
 priv const MEDIA: [str; 6] = ["previous", "play_pause", "next", "mute", "volume_up", "volume_down"]
+priv const MAC: [str; 11] = [
+    "lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop",
+    "microphone", "sound_output",
+]
 
 priv fn has(list: [str], name: str) -> bool {
     for x in list {
@@ -114,7 +118,7 @@ priv fn flag(mut r: Reader, t: Vec<toml.Entry>, key: str) -> Option<bool> {
 priv fn choice<T: std.Json>(mut r: Reader, t: Vec<toml.Entry>, key: str, known: [str]) -> Option<T> {
     let got = text_of(mut r, t, key)?
     if has(known, got) { return pad.named<T>(got) }
-    say_at(mut r, key, .Value, "\"${shown(got)}\" is not a known $key.${hint(got, known)}")
+    say_at(mut r, key, .Value, "\"${shown(got)}\" is not a known ${if key == "mac" { "action for the Mac" } else { key }}.${hint(got, known)}")
     .None
 }
 
@@ -203,6 +207,7 @@ priv fn action_of(mut r: Reader, t: Vec<toml.Entry>, beside: [str]) -> Option<bl
     }
     let key = t[i].key
     if key == "media" { return .Some(.Media(choice<bloodpad.core.MediaKey>(mut r, t, "media", MEDIA)?)) }
+    if key == "mac" { return .Some(.Mac(choice<bloodpad.core.MacKey>(mut r, t, "mac", MAC)?)) }
     if key == "window" { return window_of(mut r, t, t[i].value) }
     let v = text_of(mut r, t, key)?
     match key {

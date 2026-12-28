@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 97] = [
+priv const SCENES: [Scene; 111] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -41,6 +41,8 @@ priv const SCENES: [Scene; 97] = [
     Scene { name: "ready-added", window: .Settings, dark: true },
     Scene { name: "share-save", window: .Settings, dark: true },
     Scene { name: "share-save-light", window: .Settings, dark: false },
+    Scene { name: "share-save-mac", window: .Settings, dark: true },
+    Scene { name: "share-save-mac-light", window: .Settings, dark: false },
     Scene { name: "share-check", window: .Settings, dark: true },
     Scene { name: "share-check-light", window: .Settings, dark: false },
     Scene { name: "share-scripts", window: .Settings, dark: true },
@@ -52,6 +54,17 @@ priv const SCENES: [Scene; 97] = [
     Scene { name: "share-menu", window: .Settings, dark: true },
     Scene { name: "list-edge", window: .Settings, dark: true },
     Scene { name: "list-edge-light", window: .Settings, dark: false },
+    Scene { name: "actions-open", window: .Settings, dark: true },
+    Scene { name: "actions-mac", window: .Settings, dark: true },
+    Scene { name: "actions-previous", window: .Settings, dark: true },
+    Scene { name: "actions-top", window: .Settings, dark: true },
+    Scene { name: "actions-play", window: .Settings, dark: true },
+    Scene { name: "actions-macro", window: .Settings, dark: true },
+    Scene { name: "actions-search", window: .Settings, dark: true },
+    Scene { name: "actions-light", window: .Settings, dark: false },
+    Scene { name: "actions-small", window: .Settings, dark: true },
+    Scene { name: "actions-macro-step", window: .Settings, dark: true },
+    Scene { name: "actions-shape", window: .Settings, dark: true },
     Scene { name: "app-list", window: .Settings, dark: true },
     Scene { name: "app-list-open", window: .Settings, dark: true },
     Scene { name: "app-list-light", window: .Settings, dark: false },
@@ -59,6 +72,7 @@ priv const SCENES: [Scene; 97] = [
     Scene { name: "places", window: .Settings, dark: true },
     Scene { name: "places-light", window: .Settings, dark: false },
     Scene { name: "places-end", window: .Settings, dark: true },
+    Scene { name: "places-far", window: .Settings, dark: true },
     Scene { name: "places-third", window: .Settings, dark: true },
     Scene { name: "own-place", window: .Settings, dark: true },
     Scene { name: "own-place-light", window: .Settings, dark: false },
@@ -118,7 +132,7 @@ priv fn touch(x: f64, y: f64, pressure: f64, zone: u64) -> bloodpad.session.Touc
 priv fn zone_of(s: State, kind: bloodpad.core.Kind) -> u64 { if s.this_layer() is .Some(l) { l.zones.find_index({ z => z.kind == kind }) ?? 0 } else { 0 } }
 
 /// Chooses the button of the pad, and lets a tap on it do this.
-priv fn State.give_button(mut s: State, a: bloodpad.core.Action) {
+fn State.give_button(mut s: State, a: bloodpad.core.Action) {
     let at = zone_of(s, .Button)
     s.zone = .Some(at)
     for l in mut s.layout.layers { if at < l.zones.len() && l.zones[at].kind is .Button { l.zones[at].action = .Some(a.clone()) } }
@@ -153,6 +167,9 @@ priv fn State.open_from(mut s: State, of: ListKind, field: ui.Id) {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
     s.open_list(of, if w.rect_of(field) is .Some(r) { .Some(Anchor.new(r, window)) } else { .None }, field)
 }
+
+/// The field for what a tap on the button does.
+priv fn action_field() -> ui.Id { content().child("zone").child("single").child("single-action").child("line").child("kind").child("action") }
 
 priv fn content() -> ui.Id { ui.key("root").child("main").child("page").child("middle").child("content") }
 
@@ -206,7 +223,7 @@ fn State.pose(mut s: State, name: str) {
                 "general-small" => s.page = .General,
                 "places-small" => {
                     s.give_button(.Window("first_third"))
-                    s.open_from(.WindowPlace(.Zone), content().child("zone").child("single").child("single-action").child("line").child("pick").child("action"))
+                    s.open_from(.WindowPlace(.Zone), action_field())
                 },
                 _ => {},
             }
@@ -254,8 +271,42 @@ fn State.pose(mut s: State, name: str) {
         "list-edge" | "list-edge-light" => {
             s.zone = .Some(zone_of(s, .Button))
             s.settings_h = 720.0
-            s.open_from(.Kind(.Zone), content().child("zone").child("single").child("single-action").child("line").child("kind").child("action"))
+            s.open_from(.Action(.Zone), action_field())
             s.move_in_list(.MarkBy(1))
+        },
+        "actions-open" | "actions-mac" | "actions-previous" | "actions-top" | "actions-play" | "actions-macro" | "actions-search" | "actions-small" => {
+            match name {
+                "actions-mac" => s.give_button(.Mac(.KeepAwake)),
+                "actions-previous" => s.give_button(.Media(.Previous)),
+                "actions-macro" => {
+                    let long = bloodpad.core.Macro { name: "everything_for_a_very_long_day_at_my_desk", timeout_ms: 5000, steps: [.Wait(1)] }
+                    s.layout.macros.push(long)
+                    s.give_button(.Macro("new_note"))
+                },
+                "actions-top" => s.give_button(.OpenUrl("https://www.apple.com")),
+                _ => s.zone = .Some(zone_of(s, .Button)),
+            }
+            if name == "actions-small" {
+                s.settings_width = 820.0
+                s.settings_h = 460.0
+            }
+            s.open_from(.Action(.Zone), action_field())
+            if name == "actions-play" { s.move_in_list(.Filter("play")) }
+            if name == "actions-search" { s.move_in_list(.Filter("mic")) }
+        },
+        // Where nothing is an answer, too.
+        "actions-light" => {
+            s.zone = .Some(zone_of(s, .Button))
+            s.open_from(.Action(.Double), content().child("zone").child("double").child("double-action").child("line").child("kind").child("action"))
+        },
+        "actions-macro-step" => {
+            s.page = .Macros
+            s.open_from(.Action(.Step(0)), content().child("steps").child("step-0").child("action").child("line").child("kind").child("action"))
+        },
+        "actions-shape" => {
+            s.page = .Shapes
+            let shape = if s.this_layer() is .Some(l) && l.shapes.len() > 0 { l.shapes[0].shape.clone() } else { "" }
+            s.open_from(.Action(.Shape(shape.clone())), content().child("used").child("shape-$shape").child("action").child("line").child("kind").child("action"))
         },
         "app-list" | "app-list-open" | "app-list-light" | "app-missing" => {
             s.give_button(.OpenApp(if name == "app-missing" { "Winamp" } else { "Safari" }))
@@ -265,9 +316,13 @@ fn State.pose(mut s: State, name: str) {
                 if name != "app-list-open" { s.move_in_list(.Filter("s")) }
             }
         },
-        "places" | "places-light" | "places-end" | "places-third" => {
-            s.give_button(.Window(if name == "places-end" { "mission_control" } else { "right_half" }))
-            s.open_from(.WindowPlace(.Zone), content().child("zone").child("single").child("single-action").child("line").child("pick").child("action"))
+        "places" | "places-light" | "places-end" | "places-far" | "places-third" => {
+            s.give_button(.Window(match name {
+                "places-end" => "mission_control",
+                "places-far" => "larger",
+                _ => "right_half",
+            }))
+            s.open_from(.WindowPlace(.Zone), action_field())
             if name == "places-third" { s.move_in_list(.Filter("third")) }
         },
         "own-place" | "own-place-light" | "own-place-error" => {
@@ -287,6 +342,12 @@ fn State.pose(mut s: State, name: str) {
             s.settings_h = 820.0
         },
         "ready-thirds" => s.show_ready(4),
+        "share-save-mac" | "share-save-mac-light" => {
+            s.give_button(.Mac(.KeepAwake))
+            if !s.dark { s.settings_h = 1240.0 }
+            for l in mut s.layout.layers { l.shapes.push(bloodpad.core.Shape { shape: "line_down", action: .Window("app_expose") }) }
+            if s.this_layer() is .Some(l) { s.parcel = .Some(s.parcel_to_save(bloodpad.config.Pad { layer: l.to_owned(), macros: s.layout.macros.clone() }, "")) }
+        },
         "share-save" | "share-save-light" => {
             if s.this_layer() is .Some(l) {
                 let p = bloodpad.config.Pad { layer: l.to_owned(), macros: s.layout.macros.clone() }

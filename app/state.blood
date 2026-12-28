@@ -60,6 +60,7 @@ pub enum Permission { Listen, Control }
 pub enum Msg {
     Go { page: Page },
     /// Opens this list, or closes it. `at` is where its field is in the window, and `from` the field itself, to go back to.
+    /// Without them it takes the place of the list that is open.
     Menu { of: ListKind, at: Option<Anchor> = .None, from: ui.Id = ui.NO_KEY },
     CloseList,
     /// This entry of the open list is the one that Return takes.
@@ -71,7 +72,11 @@ pub enum Msg {
     Letters { text: str, at_ns: u64 },
     /// What is in the field of the open list now.
     Filter { text: str },
+    /// What is being composed in that field while it is empty, such as an accent that waits for its letter. "" when that ends.
+    Compose { text: str },
     TakeMarked,
+    /// Keeps the keyboard in the open list.
+    StayInList,
     /// `was` is what the field shows when nothing is typed.
     Typed { field: Field, text: str, was: Option<str> = .None },
     Enter,
@@ -106,10 +111,8 @@ pub enum Msg {
     SetFingers { count: u64 },
     Flip { what: Flip },
     Turn { knob: Knob, up: bool },
-    /// `kind` is a place in `ACTION_NAMES`.
-    ActionKind { of: Target, kind: u64 },
-    /// The media key, window place or macro.
-    ActionPick { of: Target, at: u64 },
+    /// Does this from now on. What it opens, types or runs stays if that is what it does already.
+    SetAction { of: Target, to: bloodpad.core.Action },
     /// A window place with own numbers.
     OwnPlace { of: Target },
     /// Gives a button a double tap or a long press, or takes it away.

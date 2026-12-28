@@ -31,6 +31,7 @@ priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.Syste
     fn press(stroke: bloodpad.actions.Stroke) { count(p) }
     fn type_text(chunk: str) { count(p) }
     fn media(key: bloodpad.core.MediaKey) { count(p) }
+    fn mac(key: bloodpad.core.MacKey) { count(p) }
     fn scroll(pixels: i32) { count(p) }
     fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) { count(p) }
     fn level(dial: bloodpad.actions.Dial) -> f64 { p.with_mutex { mut x => if dial is .Volume { x.volume } else { x.brightness } } }

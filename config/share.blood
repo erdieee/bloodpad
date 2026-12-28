@@ -6,7 +6,7 @@ namespace bloodpad.config
 @derive(Eq)
 pub struct Pad { pub layer: bloodpad.core.Layer, pub macros: Vec<bloodpad.core.Macro> }
 
-priv const PAD_HEAD: str = "# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n\nversion = 1\n\n"
+priv const PAD_HEAD: str = "# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n"
 /// What the messages call a pad that has no file yet.
 priv const NEW_PAD: str = "pad"
 
@@ -31,7 +31,8 @@ pub fn pad_text(l: bloodpad.core.Layout, name: str) -> str fails { Refused } {
     let has_callback = false
     each_action(alone(p)) { _, action => if action is .Callback(_) { has_callback = true } }
     if has_callback { fail Refused.one(NEW_PAD, "this pad runs a function of your config.blood, and that can't be saved in a file.") }
-    let out: str = PAD_HEAD.clone()
+    let needs = p.needs_version()
+    let out = "$PAD_HEAD${if needs.is_empty() { "" } else { "# It needs Bloodpad $needs or later.\n" }}\nversion = 1\n\n"
     out.push(layer_block(p.layer))
     for m in p.macros { out.push("\n${macro_block(m)}") }
     if out.len() > MOST_BYTES { fail Refused.one(NEW_PAD, "the file would get too big.") }
@@ -108,6 +109,13 @@ pub fn Pad.own_shapes(p: Pad) -> Vec<str> {
     [s.shape.clone() for s in p.layer.shapes if !bloodpad.core.BUILT_IN_SHAPES.any({ k => k == s.shape })]
 }
 
+/// The first version of Bloodpad that can read the pad, or "" when every version with pad files can.
+pub fn Pad.needs_version(p: Pad) -> str {
+    let out = ""
+    each_action(alone(p)) { _, action => if action is .Mac(_) { out = "0.3.0" } }
+    out
+}
+
 /// Whether the pad has a shell command or an AppleScript, which only run while scripts are on. Other things in it can start something too: see
 /// `needs_trust`.
 pub fn Pad.needs_scripts(p: Pad) -> bool {
@@ -125,6 +133,8 @@ pub fn Pad.needs_trust(p: Pad) -> bool {
 }
 
 priv fn can_run(a: bloodpad.core.Action) -> bool {
+    // These type, open and run nothing, so they need no switch. The preview still names each one.
+    if a is .Mac(_) { return false }
     needs_scripts(a) || does_type(a) || a is .Keys(k) && is_risky_key(k) || a is .OpenFile(path) && bloodpad.actions.may_run(path)
 }
 
@@ -147,7 +157,7 @@ pub enum Way { Tap, DoubleTap, Hold, Slide, Up, Down, Draw }
 
 @derive(Copy, Eq, std.Show)
 pub enum Deed {
-    OpenApp, OpenUrl, OpenFile, Keys, Text, Media, Window, Shortcut, Applescript, Shell, Slider,
+    OpenApp, OpenUrl, OpenFile, Keys, Text, Media, Mac, Window, Shortcut, Applescript, Shell, Slider,
     /// A pause in a macro.
     Wait,
     /// These two can't be in a pad from `read_pad`. They are here so that nothing is ever left out.
@@ -229,6 +239,7 @@ priv fn item_of(place: str, way: Way, a: bloodpad.core.Action) -> PadItem {
         .Keys(_) => .Keys,
         .Text(_) => .Text,
         .Media(_) => .Media,
+        .Mac(_) => .Mac,
         .Window(_) | .WindowAt { .. } => .Window,
         .Shortcut(_) => .Shortcut,
         .Applescript(_) => .Applescript,

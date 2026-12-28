@@ -78,8 +78,12 @@ rect = [0.2, 0.2, 0.6, 0.8]
 #   { open_app = "Safari" }        { open_url = "https://..." }     { open_file = "~/notes.txt" }
 #   { keys = "cmd+shift+t" }       { text = "Hello" }               { media = "play_pause" }
 #   { window = "left_half" }       { shortcut = "My Shortcut" }     { macro = "new_note" }
-#   { applescript = "beep" }       { shell = "say hi" }
+#   { applescript = "beep" }       { shell = "say hi" }             { mac = "lock_screen" }
 # applescript and shell do nothing until you turn scripts on in the settings (scripts = true in settings.toml).
+#
+# mac can be:
+#   lock_screen, display_off, dark_mode (on or off), keep_awake (on or off), screenshot (the whole screen), screenshot_area,
+#   screenshot_bar, next_desktop, previous_desktop, microphone (on or off) or sound_output (the next one).
 #
 # window can be:
 #   left_half, centre_half, right_half, top_half, bottom_half, top_left, top_right, bottom_left, bottom_right,

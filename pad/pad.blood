@@ -32,6 +32,10 @@ pub fn Ctx.run_macro(mut c: Ctx, name: str) { c.actions.push(.Macro(name.clone()
 pub fn Ctx.media(mut c: Ctx, key: str) {
     if pad.named<bloodpad.core.MediaKey>(key) is .Some(k) { c.actions.push(.Media(k)) } else { c.mistake = "\"$key\" is not a media key." }
 }
+/// "lock_screen", "dark_mode", "screenshot" and so on: the list is in layout.toml.
+pub fn Ctx.mac(mut c: Ctx, key: str) {
+    if pad.named<bloodpad.core.MacKey>(key) is .Some(k) { c.actions.push(.Mac(k)) } else { c.mistake = "\"$key\"$NOT_MAC" }
+}
 
 /// Plain actions, for the steps of a macro.
 pub fn open_app(name: str) -> bloodpad.core.Action { .OpenApp(name.clone()) }
@@ -42,6 +46,12 @@ pub fn type_text(text: str) -> bloodpad.core.Action { .Text(text.clone()) }
 pub fn window(place: str) -> bloodpad.core.Action { .Window(place.clone()) }
 pub fn window_at(x: f64, y: f64, width: f64, height: f64) -> bloodpad.core.Action { .WindowAt { x, y, width, height } }
 pub fn run_shortcut(name: str) -> bloodpad.core.Action { .Shortcut(name.clone()) }
+/// The names are those of `Ctx.mac`. For any other one it gives a callback that isn't there, with the mistake as its name: see `Pad.steps`.
+pub fn mac(key: str) -> bloodpad.core.Action {
+    if pad.named<bloodpad.core.MacKey>(key) is .Some(k) { .Mac(k) } else { .Callback("\"$key\"$NOT_MAC") }
+}
+
+priv const NOT_MAC: str = " is not a mac action."
 
 /// The callback that was asked for, if any, and its answer; and the mistakes so far.
 priv struct Desk { want: str, front: str, answer: Option<Ctx>, mistakes: Vec<str> }
@@ -239,6 +249,14 @@ pub fn Pad.app(mut p: Pad, bundle_id: str, hold: str, body: (mut Change) -> ()) 
 pub fn Pad.steps(mut p: Pad, name: str, o: MacroOptions, body: (mut Steps) -> ()) {
     let s = Steps { steps: [] }
     body(mut s)
+    for step in s.steps {
+        let action: Option<bloodpad.core.Action> = match step {
+            .Run(a) => .Some(a.clone()),
+            .IfApp { action, .. } => .Some(action.clone()),
+            .Wait(_) => .None,
+        }
+        if action is .Some(.Callback(why)) && why.ends_with(NOT_MAC) { p.desk.mistakes.push("$name: $why") }
+    }
     p.layout.macros.push(bloodpad.core.Macro { name: name.clone(), timeout_ms: o.timeout_ms, steps: s.steps })
 }
 

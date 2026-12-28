@@ -178,6 +178,7 @@ An action is one of these. Several things at once need a [macro](#macros).
 | `{ keys = "cmd+shift+t" }` | Presses keys, see below |
 | `{ text = "Hello" }` | Types text, up to 10,000 bytes |
 | `{ media = "play_pause" }` | `previous`, `play_pause`, `next`, `mute`, `volume_up`, `volume_down` |
+| `{ mac = "lock_screen" }` | Does something with the Mac itself, see below |
 | `{ window = "left_half" }` | Does something with the window in front, see below |
 | `{ window = { x = 0, y = 0, width = 60, height = 100 } }` | Puts the window in front in a place of your own, see below |
 | `{ shortcut = "My Shortcut" }` | Runs a shortcut from Apple's Shortcuts app |
@@ -188,6 +189,22 @@ An action is one of these. Several things at once need a [macro](#macros).
 **Keys.** Any of `cmd`, `option`, `shift`, `ctrl` and `fn`, then one key, joined with `+`. The key is a character, such as `t` or `.`, or one of `return`,
 `tab`, `space`, `delete`, `forward_delete`, `escape`, `home`, `end`, `page_up`, `page_down`, `left`, `right`, `up`, `down`, `f1` to `f20`, `plus`,
 `minus`, `equal`, `comma`, `period`, `slash`.
+
+**The Mac.** Mission Control, App Exposé and Show Desktop are window places, further below.
+
+| Name | What it does |
+|---|---|
+| `lock_screen` | Locks the screen |
+| `display_off` | Turns the display off. The Mac goes on working |
+| `dark_mode` | Turns dark mode on or off |
+| `keep_awake` | Keeps the Mac awake. Using this action again lets it sleep as before |
+| `screenshot` | Takes a picture of the whole screen |
+| `screenshot_area` | Lets you choose a part of the screen and takes a picture of it |
+| `screenshot_bar` | Opens the bar of macOS for screenshots and recordings |
+| `next_desktop` | Goes to the desktop on the right |
+| `previous_desktop` | Goes to the desktop on the left |
+| `microphone` | Turns the microphone off, or on again |
+| `sound_output` | Switches to the next speaker or headphones |
 
 **Windows.** The American spellings `center`, `maximize` and `minimize` work too, also inside a name such as `center_third`.
 
@@ -387,8 +404,8 @@ fn layout(mut pad: Pad) {
 | In a layer | `slider(controls, rect, ..)`, `key_slider(name, rect, up, down, ..)`, `button(name, rect)`, `button_with(name, rect, .{ fingers, press })`, `double_tap(button)`, `long_press(button)`, `draw_area(rect)`, `shape(name)` |
 | Options of a slider | `fingers`, `press`, `step`, `sensitivity`, `fine`, `reverse`, `ticks`, as in `layout.toml` |
 | In an app | `remove(zone)`, `button(name)`, `double_tap(button)`, `long_press(button)`, `zone(change)`, `shape(name)` |
-| In a button or shape (`ctx`) | `front_app()`, `open_app`, `open_url`, `open_file`, `keys`, `text`, `media`, `window`, `window_at(x, y, width, height)`, `shortcut`, `run_macro`, `applescript`, `shell` |
-| In a macro | `run(action)`, `wait(ms)`, `if_app(bundle_id, action)` with the actions `open_app`, `open_url`, `open_file`, `press_keys`, `type_text`, `window`, `window_at`, `run_shortcut` |
+| In a button or shape (`ctx`) | `front_app()`, `open_app`, `open_url`, `open_file`, `keys`, `text`, `media`, `mac`, `window`, `window_at(x, y, width, height)`, `shortcut`, `run_macro`, `applescript`, `shell` |
+| In a macro | `run(action)`, `wait(ms)`, `if_app(bundle_id, action)` with the actions `open_app`, `open_url`, `open_file`, `press_keys`, `type_text`, `window`, `window_at`, `run_shortcut`, `mac` |
 
 A layer has the name of its keys here, and a slider the name of what it controls. The rules for zones, names and actions are those of `layout.toml`.
 
@@ -424,6 +441,7 @@ steps = [
 - The drawings of recorded shapes aren't in the file. Record them under **Shapes**, with the same name.
 - A file can have up to 256 kB, and a pad in it can do up to 1,000 things.
 - Characters that can't be seen are written out in the preview, for example `<line break>` or `<U+202E>`.
+- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later. The file says so in a comment at the top.
 - Actions that need `config.blood` can't be in a file.
 
 Only add pads you trust. A pad can press keys and type text, and that can control any app, even Terminal. A pad that types, opens files or runs scripts

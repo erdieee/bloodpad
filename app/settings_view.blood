@@ -188,23 +188,25 @@ priv fn stepper(mut v: ui.View<Msg>, s: State, l: Look, key: str, label: str, fi
 /// Opens and closes the part of a page that is needed less often.
 priv fn more_door(mut v: ui.View<Msg>, s: State, l: Look, what: str) { door(mut v, l, "more", .More, "More", what, if s.more { .Open } else { .Choose }, .ShowMore(!s.more)) }
 
-/// What an action does, and its text or choice, one beside the other. `most` is the room for the second one.
+/// What an action does, and its text or app, one beside the other. `most` is the room for the second one.
 priv fn action_editor(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: Target, most: f32) {
     let now = s.action_of(of)
     v.row(key, ui.Box { w: .Hug }) { mut v =>
         v.row("line", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-            select(mut v, s, l, "kind", .Kind(of.clone()), if now is .None { NOTHING } else { "Function of config.blood" }, 190.0)
+            let has_text = now is .Some(a) && action_text(a) is .Some(_)
+            let (name, sign): (str, Option<Glyph>) = if now is .Some(a) { (action_name(a), .Some(action_glyph(a))) } else { (NOTHING, .None) }
+            opener(mut v, s, l, "kind", .Action(of.clone()), name, .None, .Value, if has_text { KIND_W } else { KIND_W + most }, sign, if now is .Some(.Macro(_)) { MACRO } else { "" })
             let .Some(a) = now else { return }
             match a {
-                .Media(_) | .Macro(_) => select(mut v, s, l, "pick", .Pick(of.clone()), "", most),
-                .Window(name) => select(mut v, s, l, "pick", .WindowPlace(of.clone()), pretty(name), std.num.max(most, 200.0)),
-                .WindowAt { .. } => select(mut v, s, l, "pick", .WindowPlace(of.clone()), OWN_PLACE, most),
                 .OpenApp(name) => app_select(mut v, s, l, "app", .OpenApp(of.clone()), name, "Choose an app…", most),
                 _ => if action_text(a) is .Some(text) { edit(mut v, s, l, "text", action_hint(a), .ActionText(of.clone()), text, std.num.min(text_room(mut v, s, .ActionText(of.clone()), text), most)) },
             }
         }
     }
 }
+
+/// The room for the name of an action that has a text beside it.
+priv const KIND_W: f32 = 200.0
 
 /// How wide a field has to be for what is in it, with some room to type.
 priv fn text_room(mut v: ui.View<Msg>, s: State, field: Field, saved: str) -> f32 {

@@ -135,9 +135,7 @@ priv fn select(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, e
         opener(mut v, s, l, key, of, empty, .None, .Value, width)
         return
     }
-    // The value of a window place is easier to see than to read.
-    let sign: Option<Glyph> = if of is .WindowPlace(target) { place_glyph(s.action_of(target)) } else { .None }
-    opener(mut v, s, l, key, of, all[i].label, all[i].app, .Value, width, sign)
+    opener(mut v, s, l, key, of, all[i].label, all[i].app, .Value, width)
 }
 
 /// The same for an app, named as in a layout file. "" when there is none yet.
@@ -148,7 +146,7 @@ priv fn app_select(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKin
 /// A button that opens a list of what can be added.
 priv fn adder(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, words: str) { opener(mut v, s, l, key, of, words, .None, .Add, 240.0) }
 
-priv fn opener(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, shown: str, app: Option<str>, dress: Dress, most: f32, sign: Option<Glyph> = .None) {
+priv fn opener(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, shown: str, app: Option<str>, dress: Dress, most: f32, sign: Option<Glyph> = .None, spoken: str = "") {
     let is_open = s.list is .Some(o) && o.of == of
     let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
     let before: f32 = if dress is .Add || app is .Some(_) || sign is .Some(_) { 31.0 } else { 9.0 }
@@ -182,7 +180,7 @@ priv fn opener(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: ListKind, s
             }
             if opens { .Send(.Menu { of: of.clone(), at: .Some(Anchor.new(e.rect, window)), from: owner }) } else { .Pass }
         }
-        v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "")
+        v.describe(if is_open { ui.EXPANDED } else { 0u8 }, spoken)
         if dress is .Key { return }
         v.row("sign", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 8.0, right: 7.0 } }) { mut v =>
             v.decorative()
@@ -204,7 +202,7 @@ priv fn floating_list(mut v: ui.View<Msg>, s: State, l: Look) {
     let has_field = o.of.has_field()
     let has_icons = has_field || all.any({ e => e.app is .Some(_) || e.sign is .Some(_) })
     let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-    let widest: f32 = if o.of.is_of_apps() { 300.0 } else if has_field { 250.0 } else { 120.0 }
+    let widest: f32 = if o.of is .Action(_) { 320.0 } else if o.of.is_of_apps() { 300.0 } else if has_field { 250.0 } else { 120.0 }
     // The lists of apps have many entries and stay as wide as they are.
     if !has_field { for e in all { widest = std.num.max(widest, v.measure_text(e.label, font) + (if e.detail.is_empty() { 0.0 } else { v.measure_text(e.detail, font) + 12.0 }) + (if has_icons { 86.0 } else { 60.0 })) } }
     if o.at is .Some(a) { widest = std.num.max(widest, a.field().w + (if has_field { 2.0 * LIST_PAD } else { 0.0 })) }
@@ -217,8 +215,8 @@ priv fn floating_list(mut v: ui.View<Msg>, s: State, l: Look) {
         if right > window.w * 0.6 { near = .Some(Anchor.new(ui.Rect { x: right - widest + (if has_field { 2.0 * LIST_PAD } else { 0.0 }), w: widest, ..field }, window)) }
     }
     let at = place_list(near, window, ui.Size { w: widest, h: list_height(o.of, all.len()) }, has_field)
-    // With fewer places it ends sooner, and its field stays where it is.
-    if o.of is .WindowPlace(_) { at.h = std.num.min(at.h, std.num.max(all.len(), 2).to_f32() * ROW_H + 2.0 * LIST_PAD + FIELD_ROOM) }
+    // With fewer entries it ends sooner, and its field stays where it is.
+    if o.of.is_of_actions() { at.h = std.num.min(at.h, std.num.max(all.len(), 2).to_f32() * ROW_H + 2.0 * LIST_PAD + FIELD_ROOM) }
     v.stack("list", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
         for (key, msg) in [
             (ui.KeyIn.Escape, Msg.CloseList), (.Enter, .TakeMarked), (.Down, .MarkBy(1)), (.Up, .MarkBy(-1)), (.PageDown, .MarkBy(9)), (.PageUp, .MarkBy(-9)),
@@ -237,7 +235,7 @@ priv fn floating_list(mut v: ui.View<Msg>, s: State, l: Look) {
                 shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.32,
             })
             v.stack("panel", ui.Box { style: st, w: .Fixed(at.w), h: .Fixed(at.h), pad: ui.Insets.all(LIST_PAD) }) { mut v =>
-                if has_field { list_field(mut v, l, o) } else { list_letters(mut v, all, o) }
+                if has_field { list_field(mut v, l, o, s.spoken_mark() ?? "") } else { list_letters(mut v, all, o) }
                 v.col("under", ui.Box { h: .Fill, pad: ui.Insets { top: if has_field { FIELD_ROOM } else { 0.0 } } }) { mut v =>
                     if all.is_empty() { quiet(mut v, l, "none", nothing_words(s, o)) }
                     let room = std.num.max(at.h - 2.0 * LIST_PAD - (if has_field { FIELD_ROOM } else { 0.0 }), 0.0)
@@ -248,29 +246,55 @@ priv fn floating_list(mut v: ui.View<Msg>, s: State, l: Look) {
                     if first < end { v.list("rows", ui.Box { h: .Fill }, part) { mut v => for i in first..end { list_row(mut v, l, i, all[i], o.mark == .Some(i), has_icons) } } }
                 }
             }
-            v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.ScrollBy(dy)) } else { .Pass } }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.ScrollBy(dy)),
+                    // On a title, for example. It would take the keyboard away from the list.
+                    .Down { .. } => .Send(.StayInList),
+                    _ => .Pass,
+                }
+            }
         }
     }
 }
 
 priv fn nothing_words(s: State, o: OpenList) -> str {
     if o.of is .WindowPlace(_) { return "No place is called that." }
+    if o.of is .Action(of) {
+        let wants_macro = std.text.lower(o.typed).contains("macro") && !(of is .Step(_))
+        return if wants_macro && s.shown().macros.is_empty() { "Make a macro first, under Macros." } else { "No action is called that." }
+    }
     if !o.of.is_of_apps() { return "Nothing to choose." }
     if !s.knows_apps { return "Looking for your apps…" }
     "No app is called that. You can also type its bundle id, such as com.apple.Safari."
 }
 
-/// Its field takes what is typed. The arrows and Return belong to the list all the same.
-priv fn list_field(mut v: ui.View<Msg>, l: Look, o: OpenList) {
+/// Its field takes what is typed. The arrows and Return belong to the list all the same. VoiceOver reads `marked` as a part of its name.
+priv fn list_field(mut v: ui.View<Msg>, l: Look, o: OpenList, marked: str) {
     let st = v.style(ui.Style {
         bg: .Some(l.lift(l.bg, 0.04)), border_w: 1.0, border: .Some(l.line), radius: 6.0, pad: ui.Insets.xy(9.0, 5.0),
-        // An empty field shows its label.
-        color: .Some(if o.typed.is_empty() { l.muted } else { l.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR), caret_ink: .Some(l.accent),
+        // An empty field would show its label, and that is not only the hint.
+        color: .Some(if o.typed.is_empty() { ui.Color.clear() } else { l.text }), font: ui.Font.sized(13.0, ui.FACE_REGULAR), caret_ink: .Some(if o.composed.is_empty() { l.accent } else { ui.Color.clear() }),
     })
-    v.field("keys", if o.of is .WindowPlace(_) { "Type a place, such as third" } else { "Type the name of an app" }, o.typed, ui.FieldSpec { h: .Fixed(CONTROL_H), style: st }, |move text| .Filter(move text))
+    let hint: str = if o.of is .WindowPlace(_) { "Type a place, such as third" } else if o.of is .Action(_) { "Type what it should do, such as mute" } else { "Type the name of an app" }
+    v.field("keys", if marked.is_empty() { hint.clone() } else { "$marked $hint" }, o.typed, ui.FieldSpec { h: .Fixed(CONTROL_H), style: st }, |move text| .Filter(move text))
     // A field would keep these two for its caret.
     v.on_key(.Down, ui.Mods {}, .MarkBy(1))
     v.on_key(.Up, ui.Mods {}, .MarkBy(-1))
+    if !o.typed.is_empty() { return }
+    // The hint has to go for what is composed. The field doesn't show what is sent on from here, so that is drawn below, as the field would.
+    v.on_input { move e => if e.kind is .Composing { text, .. } { .Send(.Compose(text)) } else { .Pass } }
+    v.row("hint", ui.Box { h: .Fixed(CONTROL_H), align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+        v.decorative()
+        if o.composed.is_empty() { v.text("words", hint, v.style(ink(13.0, ui.FACE_REGULAR, l.muted))) } else {
+            v.col("composed", ui.Box { w: .Hug, h: .Fixed(CONTROL_H - 10.0) }) { mut v =>
+                v.text("words", o.composed, v.style(ink(13.0, ui.FACE_REGULAR, l.text)))
+                v.space()
+                v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(l.accent) }), h: .Fixed(1.5) })
+            }
+            v.rect("caret", ui.Box { style: v.style(ui.Style { bg: .Some(l.accent) }), w: .Fixed(1.5), h: .Fixed(CONTROL_H - 10.0) })
+        }
+    }
 }
 
 /// Lies behind the entries and has the keyboard. VoiceOver reads the marked entry here.
@@ -295,15 +319,18 @@ priv fn list_row(mut v: ui.View<Msg>, l: Look, i: u64, e: Entry, is_marked: bool
         return
     }
     v.stack_ix(i, ui.Box { h: .Fixed(ROW_H) }) { mut v =>
+        // A long name ends before the detail.
+        let after = if e.detail.is_empty() { 9.0 } else { v.measure_text(e.detail, ui.Font.sized(12.0, ui.FACE_REGULAR)).ceil() + 17.0 }
         let st = v.style(ui.Style {
-            font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: if has_icons { 50.0 } else { 26.0 }, top: 6.0, right: 9.0, bottom: 6.0 }, radius: 6.0, color: .Some(l.text),
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: if has_icons { 50.0 } else { 26.0 }, top: 6.0, right: after, bottom: 6.0 }, radius: 6.0, color: .Some(l.text),
             bg: .Some(if is_marked { l.lift(l.surface, 0.14) } else { ui.Color.clear() }), pressed_bg: .Some(l.lift(l.surface, 0.2)),
         })
         v.button_box("action", e.label, .Fill, .Fill, st, e.does.clone())
         v.describe(if e.is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, e.detail)
         v.on_input { move x =>
             match x.kind {
-                .Move if !is_marked => .Send(.Mark(i)),
+                // Return takes the marked line, so that is also the one that Tab comes to.
+                .Move | .Focus if !is_marked => .Send(.Mark(i)),
                 // Only what lies on top is asked, so every part of the list has to scroll it.
                 .Wheel { dy, .. } => .Send(.ScrollBy(dy)),
                 _ => .Pass,

@@ -10,6 +10,7 @@ priv fn lane_of(action: bloodpad.core.Action) -> Lane {
     match action {
         .Keys(_) | .Text(_) => .Input
         .Media(_) => .Input
+        .Mac(_) => .Input
         .Window(_) | .WindowAt { .. } => .Input
         .OpenApp(_) | .OpenUrl(_) | .OpenFile(_) => .Open
         _ => .Free
@@ -21,6 +22,7 @@ priv fn limit_of(action: bloodpad.core.Action, options: Options) -> u64 {
     match action {
         .Keys(_) => 2 * SECOND
         .Media(_) => 2 * SECOND
+        .Mac(_) => 2 * SECOND
         .Callback(_) => 2 * SECOND
         .Window(_) | .WindowAt { .. } => 5 * SECOND
         .Text(_) => 10 * SECOND

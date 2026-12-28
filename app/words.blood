@@ -46,6 +46,15 @@ pub const PRESSES: [bloodpad.core.Press; 3] = [.Any, .Light, .Firm]
 pub const PRESS_NAMES: [str; 3] = ["Any", "Light tap", "Firm press"]
 pub const MEDIA: [bloodpad.core.MediaKey; 6] = [.PlayPause, .Previous, .Next, .Mute, .VolumeUp, .VolumeDown]
 pub const MEDIA_NAMES: [str; 6] = ["Play or pause", "Previous track", "Next track", "Mute", "Volume up", "Volume down"]
+pub const MAC: [bloodpad.core.MacKey; 11] = [
+    .LockScreen, .DisplayOff, .DarkMode, .KeepAwake, .Screenshot, .ScreenshotArea, .ScreenshotBar, .NextDesktop, .PreviousDesktop, .Microphone,
+    .SoundOutput,
+]
+pub const MAC_NAMES: [str; 11] = [
+    "Lock the screen", "Turn the display off", "Dark mode on/off", "Keep the Mac awake on/off", "Screenshot of the whole screen",
+    "Screenshot of an area", "Screenshot and recording bar", "Next desktop", "Previous desktop", "Microphone on/off",
+    "Next sound output",
+]
 
 pub const STRENGTHS: [bloodpad.core.HapticStrength; 4] = [.Off, .Light, .Medium, .Strong]
 pub const STRENGTH_NAMES: [str; 4] = ["Off", "Light", "Medium", "Strong"]
@@ -93,44 +102,23 @@ pub fn key_signs(keys: str) -> str {
 /// Both keys of a slider, first the one for down or left: "← →".
 pub fn slide_signs(z: bloodpad.core.Zone) -> str { "${key_signs(z.down ?? "")}  ${key_signs(z.up ?? "")}" }
 
-pub const ACTION_NAMES: [str; 11] = [
-    "Open an app", "Open a website", "Open a file or folder", "Press keys", "Type text", "Media key", "Window", "Run a Shortcut", "Run a macro",
-    "Run AppleScript", "Run a shell command",
-]
-
-/// Where an action is in `ACTION_NAMES`. `None` for a function of config.blood, which only that file can choose.
-pub fn action_kind(a: bloodpad.core.Action) -> Option<u64> {
+/// The line of an action in the list of all, without its text.
+pub fn action_name(a: bloodpad.core.Action) -> str {
     match a {
-        .OpenApp(_) => .Some(0),
-        .OpenUrl(_) => .Some(1),
-        .OpenFile(_) => .Some(2),
-        .Keys(_) => .Some(3),
-        .Text(_) => .Some(4),
-        .Media(_) => .Some(5),
-        .Window(_) | .WindowAt { .. } => .Some(6),
-        .Shortcut(_) => .Some(7),
-        .Macro(_) => .Some(8),
-        .Applescript(_) => .Some(9),
-        .Shell(_) => .Some(10),
-        .Callback(_) => .None,
-    }
-}
-
-/// An action of this kind that can be saved as it is. `None` for a macro when there is none yet.
-pub fn first_action(kind: u64, macros: Vec<bloodpad.core.Macro>) -> Option<bloodpad.core.Action> {
-    match kind {
-        0 => .Some(.OpenApp("Safari")),
-        1 => .Some(.OpenUrl("https://www.apple.com")),
-        2 => .Some(.OpenFile("~/Downloads")),
-        3 => .Some(.Keys("cmd+c")),
-        4 => .Some(.Text("Hello")),
-        5 => .Some(.Media(.PlayPause)),
-        6 => .Some(.Window("left_half")),
-        7 => .Some(.Shortcut("My Shortcut")),
-        8 => if macros.is_empty() { .None } else { .Some(.Macro(macros[0].name.clone())) },
-        9 => .Some(.Applescript("beep")),
-        10 => .Some(.Shell("say hi")),
-        _ => .None,
+        .OpenApp(_) => "Open an app",
+        .OpenUrl(_) => "Open a website",
+        .OpenFile(_) => "Open a file or folder",
+        .Keys(_) => "Press keys",
+        .Text(_) => "Type text",
+        .Media(k) => MEDIA_NAMES[MEDIA.find_index({ x => x == k }) ?? 0].clone(),
+        .Mac(k) => mac_name(k),
+        .Window(v) => place_name(v),
+        .WindowAt { .. } => OWN_PLACE,
+        .Shortcut(_) => "Run a Shortcut",
+        .Macro(v) => pretty(v),
+        .Applescript(_) => "Run AppleScript",
+        .Shell(_) => "Run a shell command",
+        .Callback(_) => "Function of config.blood",
     }
 }
 
@@ -180,17 +168,16 @@ pub fn action_words(a: bloodpad.core.Action) -> str {
         .OpenUrl(v) => "Open ${v.replace("https://", "")}",
         .OpenFile(v) => "Open $v",
         .Keys(v) => "Press ${key_signs(v)}",
-        .Text(_) => "Type text",
-        .Media(k) => MEDIA_NAMES[MEDIA.find_index({ x => x == k }) ?? 0].clone(),
-        .Window(v) => "Window: ${place_name(v)}",
+        .Window(v) => if is_for_mac(v) { place_name(v) } else { "Window: ${place_name(v)}" },
         .WindowAt { .. } => "Window: own place",
         .Shortcut(v) => "Shortcut $v",
         .Macro(v) => "Macro ${pretty(v)}",
-        .Applescript(_) => "Run AppleScript",
-        .Shell(_) => "Run a shell command",
         .Callback(v) => "Function ${pretty(v)}",
+        .Text(_) | .Media(_) | .Mac(_) | .Applescript(_) | .Shell(_) => action_name(a),
     }
 }
+
+pub fn mac_name(k: bloodpad.core.MacKey) -> str { MAC_NAMES[MAC.find_index({ x => x == k }) ?? 0].clone() }
 
 pub fn place_name(name: str) -> str {
     match place_at(name) {
@@ -198,6 +185,9 @@ pub fn place_name(name: str) -> str {
         .None => pretty(name),
     }
 }
+
+/// Whether the place is for the whole Mac, such as Mission Control, and not for one window.
+fn is_for_mac(name: str) -> bool { place_at(name) is .Some(i) && bloodpad.core.WINDOW_PLACES[i].group is .Mac }
 
 /// Where a window place is in the list, whichever way it is spelled.
 pub fn place_at(name: str) -> Option<u64> { bloodpad.core.window_place_at(name) }

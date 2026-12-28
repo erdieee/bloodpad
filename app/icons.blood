@@ -5,11 +5,13 @@ namespace bloodpad.app
 pub enum Glyph {
     Zones, Shapes, Apps, Macros, General, Problems, Viewer, Lock,
     Name, Power, Dock, Card, Done, Ring, Map, Clock, Ticks, More,
-    Tap, DoubleTap, LongTap, Firm, Fingers, Palm, Pointer, Block, Script, Source, Folder, Reset, Trash,
+    Tap, DoubleTap, LongTap, Firm, Fingers, Palm, Pointer, Block, Script, Source, Globe, Folder, Reset, Trash,
     Slider, Button, Volume, Brightness, Scroll, Zoom, Keys, Place, Steps, Speed, Slow, Turned,
     /// A screen with this part of it filled, and what else a window can do on one.
     Area { rect: bloodpad.core.Rect },
     FullHeight, Larger, Smaller, ToLeft, ToRight, ToTop, ToBottom, NextScreen, LastScreen, NextTab, LastTab, AllWindows, AppWindows,
+    DisplayOff, DarkMode, Cup, Camera, PickArea, Microphone, SoundOutput,
+    Play, LastTrack, NextTrack, Mute, Quieter,
     Wait, Plus, Minus, Close, Up, Down, Left, Right, Next, Back, Choose, Open, Check,
 }
 
@@ -189,6 +191,12 @@ priv fn paint_glyph(mut c: ui.canvas.Ctx, g: Glyph, size: f32, color: ui.Color) 
             p.path(mut c, [(6.2, 8.0), (9.8, 8.0)])
             p.path(mut c, [(6.2, 10.8), (9.8, 10.8)])
         },
+        .Globe => {
+            p.ring(mut c, 8.0, 8.0, 5.9)
+            p.path(mut c, [(2.1, 8.0), (13.9, 8.0)])
+            p.arc(mut c, 2.6, 8.0, 8.0, -0.53, 0.53)
+            p.arc(mut c, 13.4, 8.0, 8.0, 1.47, 2.53)
+        },
         .Folder => p.path(mut c, [(2.2, 12.6), (2.2, 3.8), (6.2, 3.8), (7.6, 5.6), (13.8, 5.6), (13.8, 12.6), (2.2, 12.6)]),
         .Reset => {
             p.arc(mut c, 8.0, 8.4, 5.2, -1.6, 1.7)
@@ -308,6 +316,68 @@ priv fn paint_glyph(mut c: ui.canvas.Ctx, g: Glyph, size: f32, color: ui.Color) 
             p.screen(mut c)
             for x in [0.06f64, 0.56] { p.fill(mut c, bloodpad.core.Rect { x, y: 0.2, w: 0.38, h: 0.6 }) }
         },
+        .DisplayOff => {
+            p.screen(mut c)
+            p.path(mut c, [(5.6, 10.4), (10.4, 5.6)])
+        },
+        .DarkMode => {
+            p.ring(mut c, 8.0, 8.0, 5.9)
+            p.path(mut c, [(8.0, 2.1), (8.0, 13.9)])
+            for r in [0.6f32, 1.6, 2.6, 3.6, 4.6] { p.arc(mut c, 8.0, 8.0, r, -1.0, 1.0) }
+        },
+        .Cup => {
+            p.path(mut c, [(2.4, 6.4), (11.2, 6.4), (11.2, 10.6)])
+            p.path(mut c, [(2.4, 6.4), (2.4, 10.6)])
+            p.arc(mut c, 5.0, 10.6, 2.6, 1.0, 2.0)
+            p.path(mut c, [(5.0, 13.2), (8.6, 13.2)])
+            p.arc(mut c, 8.6, 10.6, 2.6, 0.0, 1.0)
+            p.arc(mut c, 11.4, 9.0, 2.1, -1.0, 1.0)
+            for x in [5.2f32, 8.4] { p.path(mut c, [(x, 2.4), (x, 4.0)]) }
+        },
+        .Camera => {
+            p.frame(mut c, 1.6, 4.6, 12.8, 8.6, 1.8)
+            p.path(mut c, [(5.2, 4.4), (6.4, 2.6), (9.6, 2.6), (10.8, 4.4)])
+            p.ring(mut c, 8.0, 8.9, 2.2)
+        },
+        .PickArea => {
+            p.path(mut c, [(2.4, 4.8), (2.4, 2.8), (4.4, 2.8)])
+            p.path(mut c, [(11.6, 2.8), (13.6, 2.8), (13.6, 4.8)])
+            p.path(mut c, [(13.6, 11.2), (13.6, 13.2), (11.6, 13.2)])
+            p.path(mut c, [(4.4, 13.2), (2.4, 13.2), (2.4, 11.2)])
+            for y in [2.8f32, 13.2] { p.path(mut c, [(7.2, y), (8.8, y)]) }
+            for x in [2.4f32, 13.6] { p.path(mut c, [(x, 7.2), (x, 8.8)]) }
+        },
+        .Microphone => {
+            p.frame(mut c, 5.8, 1.8, 4.4, 7.6, 2.2)
+            p.arc(mut c, 8.0, 7.4, 4.6, 0.0, 2.0)
+            p.path(mut c, [(8.0, 12.2), (8.0, 14.2)])
+        },
+        .SoundOutput => {
+            p.path(mut c, [(1.6, 6.4), (3.6, 6.4), (6.6, 3.6), (6.6, 12.4), (3.6, 9.6), (1.6, 9.6), (1.6, 6.4)])
+            p.path(mut c, [(9.4, 8.0), (14.2, 8.0)])
+            p.path(mut c, [(12.0, 5.8), (14.2, 8.0), (12.0, 10.2)])
+        },
+        .Play => {
+            p.path(mut c, [(1.8, 3.8), (8.0, 8.0), (1.8, 12.2), (1.8, 3.8)])
+            for x in [11.0f32, 14.2] { p.path(mut c, [(x, 3.8), (x, 12.2)]) }
+        },
+        .NextTrack => {
+            p.path(mut c, [(2.0, 4.0), (7.4, 8.0), (2.0, 12.0), (2.0, 4.0)])
+            p.path(mut c, [(7.4, 4.0), (12.8, 8.0), (7.4, 12.0), (7.4, 4.0)])
+            p.path(mut c, [(14.2, 4.0), (14.2, 12.0)])
+        },
+        .LastTrack => {
+            p.path(mut c, [(14.0, 4.0), (8.6, 8.0), (14.0, 12.0), (14.0, 4.0)])
+            p.path(mut c, [(8.6, 4.0), (3.2, 8.0), (8.6, 12.0), (8.6, 4.0)])
+            p.path(mut c, [(1.8, 4.0), (1.8, 12.0)])
+        },
+        .Mute | .Quieter => {
+            p.path(mut c, [(2.4, 6.4), (4.6, 6.4), (7.8, 3.6), (7.8, 12.4), (4.6, 9.6), (2.4, 9.6), (2.4, 6.4)])
+            if g is .Quieter { p.arc(mut c, 8.4, 8.0, 2.4, -0.55, 0.55) } else {
+                p.path(mut c, [(10.4, 6.2), (14.0, 9.8)])
+                p.path(mut c, [(14.0, 6.2), (10.4, 9.8)])
+            }
+        },
         .Wait => {
             p.path(mut c, [(5.6, 3.6), (5.6, 12.4)])
             p.path(mut c, [(10.4, 3.6), (10.4, 12.4)])
@@ -352,6 +422,46 @@ priv fn control_glyph(c: bloodpad.core.Control) -> Glyph {
         .Scroll => .Scroll,
         .Zoom => .Zoom,
         .Keys => .Keys,
+    }
+}
+
+/// Going to another desktop looks like moving a window that way.
+priv fn mac_glyph(k: bloodpad.core.MacKey) -> Glyph {
+    match k {
+        .LockScreen => .Lock,
+        .DisplayOff => .DisplayOff,
+        .DarkMode => .DarkMode,
+        .KeepAwake => .Cup,
+        .Screenshot => .Camera,
+        .ScreenshotArea => .PickArea,
+        .ScreenshotBar => .Card,
+        .NextDesktop => .ToRight,
+        .PreviousDesktop => .ToLeft,
+        .Microphone => .Microphone,
+        .SoundOutput => .SoundOutput,
+    }
+}
+
+/// The picture of an action beside its name.
+priv fn action_glyph(a: bloodpad.core.Action) -> Glyph {
+    if place_glyph(.Some(a.clone())) is .Some(g) { return g }
+    match a {
+        .OpenApp(_) => .Apps,
+        .OpenUrl(_) => .Globe,
+        .OpenFile(_) => .Folder,
+        .Keys(_) => .Keys,
+        .Text(_) => .Name,
+        .Media(k) => match k {
+            .PlayPause => .Play,
+            .Previous => .LastTrack,
+            .Next => .NextTrack,
+            .Mute => .Mute,
+            .VolumeUp => .Volume,
+            .VolumeDown => .Quieter,
+        },
+        .Shortcut(_) | .Macro(_) => .Macros,
+        .Applescript(_) | .Shell(_) | .Callback(_) => .Script,
+        .Mac(_) | .Window(_) | .WindowAt { .. } => .Place,
     }
 }
 

@@ -52,8 +52,8 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
 
             // Everything a zone can have, and a mistake with it.
             let area = "        media.draw_area("
-            let rich = default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n$area")
-                .replace("it.wait(400)", "it.run(window(\"center_third\"))")
+            let rich = default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n        media.shape(\"line_down\") { ctx => ctx.mac(\"dark_mode\") }\n$area")
+                .replace("it.wait(400)", "it.run(window(\"center_third\"))\n        it.run(mac(\"screenshot\"))\n        it.if_app(\"com.apple.Notes\", mac(\"lock_screen\"))")
                 .replace("        safari.remove(\"next\")", "        safari.long_press(\"play_pause\") { ctx => ctx.text(\"hi\") }\n        safari.remove(\"next\")")
             write(f, CONFIG_BLOOD, rich)
             let .Some(.Layout { layout: got, .. }) = event_where(live, { e => e is .Layout { .. } }) else {
@@ -64,12 +64,21 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
             assert zones.any({ z => z.name == "seek" && z.controls == .Some(.Keys) && z.up == .Some("right") && z.down == .Some("left") && z.step == 0.1 && !z.fine })
             assert zones.any({ z => z.name == "next" && z.double == .Some(.Callback("left_option/double/next")) && z.long == .Some(.Media(.Mute)) })
             assert got.layers[0].shapes.any({ s => s.shape == "caret" && s.action == .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 } })
+            assert got.layers[0].shapes.any({ s => s.shape == "line_down" && s.action == .Mac(.DarkMode) })
             assert got.macros[0].steps[1] == .Run(.Window("center_third"))
+            assert got.macros[0].steps[2] == .Run(.Mac(.Screenshot)) && got.macros[0].steps[3] == .IfApp { app: "com.apple.Notes", action: .Mac(.LockScreen) }
             assert live.call("left_option/double/next", "f5")? == [bloodpad.core.Action.Keys("f5")]
             let in_app = got.apps[0].layers[0].zones.clone()
             assert in_app.len() == 1 && in_app[0].action == .Some(.Keys("cmd+shift+t")) && in_app[0].long == .Some(.Text("hi"))
             write(f, CONFIG_BLOOD, rich.replace("media.double_tap(\"next\")", "media.double_tap(\"nxt\")"))
             assert notes_say(live, "double_tap(\"nxt\") needs a button with that name above it")
+
+            write(f, CONFIG_BLOOD, rich.replace("ctx.mac(\"dark_mode\")", "ctx.mac(\"dark\")"))
+            assert notes_say(live, "\"dark\" is not a mac action")
+            for (from, to) in [("mac(\"screenshot\")", "mac(\"screen_shot\")"), ("mac(\"lock_screen\")", "mac(\"lock\")")] {
+                write(f, CONFIG_BLOOD, rich.replace(from, to))
+                assert notes_say(live, "new_note: ${part_of(to, "(", ")")} is not a mac action.")
+            }
 
             // A mistake: its place, and the old layout still answers.
             let good = default_blood_text()

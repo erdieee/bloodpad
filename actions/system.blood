@@ -77,6 +77,7 @@ pub shareable service System {
     /// Types at most `CHUNK_UNITS` UTF-16 units.
     fn type_text(chunk: str) fails { Trouble }
     fn media(key: bloodpad.core.MediaKey) fails { Trouble }
+    fn mac(key: bloodpad.core.MacKey) fails { Trouble }
     /// More than 0 is up.
     fn scroll(pixels: i32) fails { Trouble }
     /// Moves, minimises or closes the window that is used now, or shows Mission Control and the like.

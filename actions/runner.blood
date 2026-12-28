@@ -83,7 +83,7 @@ pub enum Bar {
 /// Actions of the same lane run one after the other, in their order. Any number of `Free` ones run side by side.
 @derive(Copy, Eq)
 priv enum Lane {
-    /// Keys, text, media keys and windows.
+    /// Keys, text, media keys, windows and the Mac itself.
     Input
     Open
     Free
@@ -550,6 +550,7 @@ pub fn name_of(action: bloodpad.core.Action) -> str {
         .Keys(_) => "keys"
         .Text(_) => "text"
         .Media(key) => "media ${word_of(key)}"
+        .Mac(key) => "mac ${word_of(key)}"
         .Window(place) => "window \"$place\""
         .WindowAt { .. } => "window at an own place"
         .Shortcut(name) => "shortcut \"$name\""

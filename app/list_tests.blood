@@ -155,23 +155,25 @@ test "the arrows, Return, Escape and the first letters work, and the keyboard go
             assert s.list is .Some(o) && o.mark == .Some(0)
             d.key(mut s, .Escape)
             assert s.list is .None && s.layer == 1 && d.w.focused() == layers()
-            // The first letters, in the list of actions.
+            // The first letters, in the list of positions.
             send(mut s, .PickLayer(0))
             send(mut s, .PickZone(zone_of(s, .Button)))
             d.draw(s)
-            d.does(mut s, .Focus { id: chooser("kind") })
+            send(mut s, .ShowMore(true))
+            d.draw(s)
+            d.does(mut s, .Focus { id: content().child("zone").child("place").child("spot").child("action") })
             d.key(mut s, .Space)
             assert d.w.focused() == list_keys()
-            for (text, want) in [("r", "Run"), ("t", "Type text")] {
+            for (text, want) in [("r", "Right edge"), ("t", "Top edge")] {
                 send(mut s, .Letters { text: text.clone(), at_ns: if text == "r" { 5_000_000_000 } else { 9_000_000_000 } })
-                assert marked_label(s).starts_with(want)
+                assert marked_label(s) == want
             }
             // Quickly after each other they are one word, and a wrong one starts again.
-            let word = ["O", "p", "e", "n", " ", "a", " ", "w"]
+            let word = ["L", "e", "f", "t", " ", "h"]
             for i in 0..word.len { send(mut s, .Letters { text: word[i].clone(), at_ns: 20_000_000_000 + i * 200_000_000 }) }
-            assert marked_label(s) == "Open a website"
+            assert marked_label(s) == "Left half"
             d.does(mut s, .Commit { text: "m" })
-            assert marked_label(s) == "Media key"
+            assert marked_label(s) == "Middle"
             send(mut s, .TakeMarked)
             assert s.list is .None && s.message == ""
         }
@@ -274,11 +276,53 @@ test "the app list: the open ones first, the best fit first, and free text at th
     }
 }
 
+test "what is being composed shows in the empty field of a list, in place of the hint" {
+    provide { std.sys.Host } {
+        on_pads { mut s =>
+            let d = Desk.new(mut s, TALL)
+            let hint = panel().child("hint")
+            for of in [ListKind.Action(.Zone), .WindowPlace(.Zone), .OpenApp(.Zone)] {
+                send(mut s, .Menu { of: of.clone() })
+                d.draw(s)
+                d.does(mut s, .Focus { id: list_keys() })
+                let mark = marked_label(s)
+                // An accent that waits for its letter, then nothing after all, then longer and longer words.
+                for text in ["´", "", "に", "にほ", "にほん", ""] {
+                    d.does(mut s, .Preedit { text: text.clone(), cursor_start: text.len().to_u32(), cursor_end: text.len().to_u32() })
+                    assert s.list is .Some(o) && o.composed == text && o.typed == "" && marked_label(s) == mark
+                    assert d.w.rect_of(hint.child("words")) is .Some(_) == text.is_empty()
+                    let drawn = d.w.rect_of(hint.child("composed").child("words"))
+                    assert if text.is_empty() { drawn is .None } else { drawn is .Some(r) && r.w > 0.0 && r.h > 0.0 }
+                }
+                // What comes of it is typed, whether the Mac ends the composing first or not. After that the field shows it itself.
+                for ends_first in [true, false] {
+                    d.does(mut s, .Preedit { text: "´", cursor_start: 2, cursor_end: 2 })
+                    if ends_first { d.does(mut s, .Preedit { text: "" }) }
+                    d.does(mut s, .Commit { text: "é", composed: true })
+                    assert s.list is .Some(o) && o.typed == "é" && o.composed == "" && d.w.rect_of(hint) is .None
+                    d.does(mut s, .Preedit { text: "´", cursor_start: 2, cursor_end: 2 })
+                    d.does(mut s, .Commit { text: "á", composed: true })
+                    assert s.list is .Some(o) && o.typed == "éá" && o.composed == ""
+                    for _ in 0..2u64 { d.key(mut s, .Backspace) }
+                    assert s.list is .Some(o) && o.typed == "" && d.w.rect_of(hint.child("words")) is .Some(_)
+                }
+                // Another list begins without it.
+                d.does(mut s, .Preedit { text: "´", cursor_start: 2, cursor_end: 2 })
+                d.key(mut s, .Escape)
+                assert s.list is .None
+                send(mut s, .Menu { of: of.clone() })
+                assert s.list is .Some(o) && o.composed == ""
+                send(mut s, .CloseList)
+            }
+        }
+    }
+}
+
 test "an app is chosen by typing its name, and the file has it as before" {
     provide { std.sys.Host } {
         on_pads { mut s =>
             let d = Desk.new(mut s, TALL)
-            send(mut s, .ActionKind { of: .Zone, kind: 0 })
+            send(mut s, .SetAction { of: .Zone, to: .OpenApp("Safari") })
             s.errands.clear()
             d.draw(s)
             d.does(mut s, .Focus { id: chooser("app") })

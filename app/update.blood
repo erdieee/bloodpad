@@ -52,8 +52,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
             return
         },
-        .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) => {
+        .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) | .Compose(_) => {
             s.move_in_list(msg)
+            return
+        },
+        .StayInList => {
+            if s.list is .Some(_) { cmds.focus(list_keys()) }
             return
         },
         .MoveParcel { by, room } => {
@@ -95,7 +99,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
 /// Everything but typing. `open` is the list that was open.
 fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs } {
     match msg {
-        .Typed { .. } | .Pause(_) | .Enter | .Recorded(_) | .Focused { .. } | .Near { .. } | .Far(_) | .CloseList | .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) | .TakeMarked | .MoveParcel { .. } => {},
+        .Typed { .. } | .Pause(_) | .Enter | .Recorded(_) | .Focused { .. } | .Near { .. } | .Far(_) | .CloseList | .Mark(_) | .MarkBy(_) | .ScrollBy(_) | .Letters { .. } | .Filter(_) | .Compose(_) | .TakeMarked | .StayInList | .MoveParcel { .. } => {},
         .Record(field) => s.recording = .Some(field.clone()),
         .Go(page) => {
             let _ = s.go(page)
@@ -105,7 +109,7 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
             let _ = s.go(.General)
             s.advanced = on
         },
-        .Menu { of, at, from } => if !(open is .Some(o) && o.of == of) { s.open_list(of, at, from) },
+        .Menu { of, at, from } => if open is .Some(o) && from == ui.NO_KEY { s.open_list(of, o.at, o.from) } else if !(open is .Some(o) && o.of == of) { s.open_list(of, at, from) },
         .Undo => s.undo_last(),
         .Closed(window) => s.close(window),
         .PickLayer(at) => {
@@ -137,7 +141,6 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
             let _ = s.put_layout("delete ${pretty(at.zone)}", .None, after)
         },
         .SetKind(kind) => {
-            let macros = s.layout.macros.clone()
             s.change_zone("kind", .None) { mut z =>
                 z.kind = kind
                 z.controls = if kind is .Slider { .Some(z.controls ?? .Volume) } else { .None }
@@ -145,7 +148,7 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
                     z.up = .None
                     z.down = .None
                 }
-                if kind is .Button { if z.action is .None { z.action = first_action(5, macros) } } else {
+                if kind is .Button { if z.action is .None { z.action = .Some(.Media(.PlayPause)) } } else {
                     z.action = .None
                     z.double = .None
                     z.long = .None
@@ -161,25 +164,7 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
         .SetFingers(count) => s.change_zone("fingers", .None) { mut z => z.fingers = std.num.clamp(count, 1, MOST_FINGERS) },
         .Flip(what) => s.flip(what),
         .Turn { knob, up } => s.turn(knob, up),
-        .ActionKind { of, kind } => if first_action(kind, s.layout.macros) is .Some(a) {
-            if s.action_of(of) is .Some(now) && action_kind(now) == .Some(kind) { return }
-            if of is .Double | .Long && s.this_zone() is .Some(z) && z.press is .Firm {
-                s.message = FIRM_ALONE
-                return
-            }
-            let _ = s.put_action(of, a, .None)
-        } else {
-            s.message = "Make a macro first, under Macros."
-        },
-        .ActionPick { of, at } => if s.action_of(of) is .Some(now) {
-            let new: bloodpad.core.Action = match now {
-                .Media(_) => .Media(MEDIA[std.num.min(at, MEDIA.len() - 1)]),
-                .Window(_) | .WindowAt { .. } => .Window(bloodpad.core.WINDOW_PLACES[std.num.min(at, bloodpad.core.WINDOW_PLACES.len() - 1)].name.clone()),
-                .Macro(_) if at < s.layout.macros.len() => .Macro(s.layout.macros[at].name.clone()),
-                _ => now.clone(),
-            }
-            let _ = s.put_action(of, new, .None)
-        },
+        .SetAction { of, to } => if !(s.action_of(of) is .Some(now) && is_same_choice(now, to)) { let _ = s.put_action(of, to, .None) },
         .OwnPlace(of) => s.own_place(of),
         .RemoveTap(of) => s.change_zone(if of is .Double { "double tap" } else { "press and hold" }, .None) { mut z => if of is .Double { z.double = .None } else { z.long = .None } },
         .SetHaptics(haptics) => {
@@ -603,6 +588,10 @@ pub fn State.action_of(s: State, t: Target) -> Option<bloodpad.core.Action> {
 }
 
 fn State.put_action(mut s: State, t: Target, a: bloodpad.core.Action, field: Option<Field>) -> bool needs { std.sys.Fs } {
+    if t is .Double | .Long && s.this_zone() is .Some(z) && z.press is .Firm {
+        s.message = FIRM_ALONE
+        return false
+    }
     match t {
         .Zone => s.change_zone("action", field) { mut z => z.action = .Some(a.clone()) },
         .Double => s.change_zone("double tap", field) { mut z => z.double = .Some(a.clone()) },

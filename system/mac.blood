@@ -13,6 +13,7 @@ pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, 
     fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble } { press_key(stroke)? }
     fn type_text(chunk: str) fails { bloodpad.actions.Trouble } { type_chunk(chunk)? }
     fn media(key: bloodpad.core.MediaKey) fails { bloodpad.actions.Trouble } { press_media(key)? }
+    fn mac(key: bloodpad.core.MacKey) fails { bloodpad.actions.Trouble } { fail bloodpad.actions.Trouble.refused("this action isn't built yet") }
     fn scroll(pixels: i32) fails { bloodpad.actions.Trouble } { turn_wheel(pixels)? }
     fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) fails { bloodpad.actions.Trouble } {
         provide { Threads.Live } { provide { Elements.Live(silent_until.share()) } { provide { Windows.Live } { arrange(place, screens, moves)? } } }

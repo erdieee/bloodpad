@@ -91,9 +91,9 @@ test "double tap and press and hold: add, change, remove, and never with a firm 
             send(mut s, .PickZone(first_button(s)))
             let start = zone_now(s)
             for of in [Target.Double, .Long] {
-                send(mut s, .ActionKind { of: of.clone(), kind: 5 })
+                send(mut s, .SetAction { of: of.clone(), to: .Media(.PlayPause) })
                 assert s.message == "" && s.action_of(of) is .Some(_)
-                send(mut s, .ActionKind { of: of.clone(), kind: 3 })
+                send(mut s, .SetAction { of: of.clone(), to: .Keys("cmd+c") })
                 type_in(mut s, .ActionText(of.clone()), "cmd+t")
                 assert s.action_of(of) == .Some(.Keys("cmd+t"))
             }
@@ -109,12 +109,12 @@ test "double tap and press and hold: add, change, remove, and never with a firm 
             send(mut s, .SetPress(.Firm))
             assert s.message == "" && zone_now(s).press is .Firm
             for of in [Target.Double, .Long] {
-                send(mut s, .ActionKind { of: of.clone(), kind: 5 })
+                send(mut s, .SetAction { of: of.clone(), to: .Media(.PlayPause) })
                 assert s.message == FIRM_ALONE && s.action_of(of) is .None
             }
             // Another kind of zone has none of them.
             send(mut s, .SetPress(.Any))
-            send(mut s, .ActionKind { of: .Long, kind: 5 })
+            send(mut s, .SetAction { of: .Long, to: .Media(.PlayPause) })
             send(mut s, .SetKind(.Slider))
             assert s.message == "" && zone_now(s).long is .None && zone_now(s).action is .None
         }

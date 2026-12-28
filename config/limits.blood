@@ -127,6 +127,7 @@ priv fn action_value(a: bloodpad.core.Action) -> str {
         .Macro(v) => v.clone(),
         .Callback(v) => v.clone(),
         .Media(k) => pad.name_of(k),
+        .Mac(k) => pad.name_of(k),
         .WindowAt { .. } => "",
     }
 }
@@ -140,6 +141,7 @@ priv fn action_name(a: bloodpad.core.Action) -> str {
         .Keys(_) => "keys",
         .Text(_) => "text",
         .Media(_) => "media",
+        .Mac(_) => "mac",
         .Window(_) | .WindowAt { .. } => "window",
         .Shortcut(_) => "shortcut",
         .Applescript(_) => "applescript",

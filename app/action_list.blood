@@ -1,0 +1,91 @@
+/// The list of everything that an action can do: what is in it, and what finds it.
+namespace bloodpad.app
+
+/// Title, action as it is saved at first, and more words to find it by. The windows stand after the first ones, and the macros before `OWN_CHOICES`.
+priv const FILE_CHOICES: [(str, bloodpad.core.Action, str); 3] = [
+    ("Apps and files", .OpenApp("Safari"), "start launch program application"),
+    ("Apps and files", .OpenUrl("https://www.apple.com"), "url link address internet browser web page"),
+    ("Apps and files", .OpenFile("~/Downloads"), "document finder"),
+]
+priv const CHOICES: [(str, bloodpad.core.Action, str); 22] = [
+    ("Mac", .Mac(.LockScreen), "password"),
+    ("Mac", .Mac(.DisplayOff), "sleep screen monitor"),
+    ("Mac", .Mac(.DarkMode), "light appearance night"),
+    ("Mac", .Mac(.KeepAwake), "caffeine no sleep"),
+    ("Mac", .Window("mission_control"), "all windows overview"),
+    ("Mac", .Window("app_expose"), "app expose exposé all windows"),
+    ("Mac", .Window("show_desktop"), "hide all windows"),
+    ("Mac", .Mac(.NextDesktop), "space right"),
+    ("Mac", .Mac(.PreviousDesktop), "space left"),
+    ("Sound and music", .Media(.PlayPause), "stop song video"),
+    ("Sound and music", .Media(.Previous), "song back last"),
+    ("Sound and music", .Media(.Next), "song skip"),
+    ("Sound and music", .Media(.Mute), "silent quiet"),
+    ("Sound and music", .Media(.VolumeUp), "louder"),
+    ("Sound and music", .Media(.VolumeDown), "quieter"),
+    ("Sound and music", .Mac(.Microphone), "mute mic call"),
+    ("Sound and music", .Mac(.SoundOutput), "headphones speakers airpods audio device"),
+    ("Screenshots", .Mac(.Screenshot), "capture picture photo"),
+    ("Screenshots", .Mac(.ScreenshotArea), "capture picture photo part selection"),
+    ("Screenshots", .Mac(.ScreenshotBar), "capture picture photo video record"),
+    ("Keys and text", .Keys("cmd+c"), "shortcut keyboard hotkey"),
+    ("Keys and text", .Text("Hello"), "write paste snippet"),
+]
+priv const OWN_CHOICES: [(str, bloodpad.core.Action, str); 3] = [
+    ("Your own", .Shortcut("My Shortcut"), "shortcuts app automation"),
+    ("Scripts", .Applescript("beep"), "code"),
+    ("Scripts", .Shell("say hi"), "terminal bash zsh code"),
+]
+
+/// The places that are there before anything is typed.
+priv const SHORT_PLACES: [str; 4] = ["left_half", "right_half", "maximise", "next_display"]
+
+/// Beside the name of a macro, which can be called like any other action.
+priv const MACRO: str = "Macro"
+
+/// What fits `typed`, in groups.
+fn State.action_entries(s: State, of: Target, typed: str) -> Vec<Entry> {
+    let now = s.action_of(of)
+    let words = words_in(typed)
+    let out: Vec<Entry> = []
+    // A single tap always does something.
+    if of is .Double | .Long && fits("nothing none", words) {
+        out.push(Entry { label: NOTHING, is_on: now is .None, does: if now is .None { .CloseList } else { .RemoveTap(of.clone()) } })
+    }
+    for (group, a, more) in FILE_CHOICES { offer(mut out, words, group, more, s.entry_of(of, a)) }
+    let is_typed = !words.is_empty()
+    for p in bloodpad.core.WINDOW_PLACES {
+        // Those for the whole Mac are in `CHOICES`.
+        if p.group is .Mac { continue }
+        let e = s.entry_of(of, .Window(p.name.clone()))
+        if is_typed || e.is_on || SHORT_PLACES.any({ n => n == p.name }) { offer(mut out, words, "Windows", "${place_text(p)} place", e) }
+    }
+    if is_typed || now is .Some(.WindowAt { .. }) { offer(mut out, words, "Windows", "", own_entry(of, now)) }
+    offer(mut out, words, "Windows", "", Entry { label: "More places…", sign: .Some(.Place), does: .Menu { of: .WindowPlace(of.clone()) } })
+    for (group, a, more) in CHOICES { offer(mut out, words, group, more, s.entry_of(of, a)) }
+    // A macro can't run another one.
+    if !(of is .Step(_)) { for m in s.shown().macros { offer(mut out, words, "Your own", "macro", s.entry_of(of, .Macro(m.name.clone()))) } }
+    for (group, a, more) in OWN_CHOICES { offer(mut out, words, group, more, s.entry_of(of, a)) }
+    out
+}
+
+priv fn State.entry_of(s: State, of: Target, a: bloodpad.core.Action) -> Entry {
+    let detail: str = if a is .Macro(_) { MACRO } else if a is .Applescript(_) | .Shell(_) && !s.settings.scripts { "Allow scripts is off" } else { "" }
+    Entry {
+        label: action_name(a), detail, sign: .Some(action_glyph(a)),
+        is_on: s.action_of(of) is .Some(now) && is_same_choice(now, a), does: .SetAction { of: of.clone(), to: a.clone() },
+    }
+}
+
+/// Adds `e` below the title of its group, if its name, its group and `more` have every one of `words`.
+priv fn offer(mut out: Vec<Entry>, words: Vec<str>, group: str, more: str, e: Entry) {
+    if !fits(std.text.lower("${e.label} $more $group"), words) { return }
+    if !out.any({ x => x.is_head && x.label == group }) { out.push(Entry { label: group.clone(), is_head: true, does: .CloseList }) }
+    out.push(e.clone())
+}
+
+/// Whether both are the same line of the list: two websites are, two media keys are not.
+priv fn is_same_choice(a: bloodpad.core.Action, b: bloodpad.core.Action) -> bool {
+    if a is .Window(x) && b is .Window(y) { return place_at(x) == place_at(y) }
+    with_text(a, "") == with_text(b, "")
+}

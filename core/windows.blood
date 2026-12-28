@@ -106,7 +106,7 @@ pub const WINDOW_PLACES: [WindowPlace; 47] = [
     WindowPlace { name: "next_tab", group: .Window, label: "Next tab" },
     WindowPlace { name: "previous_tab", group: .Window, label: "Previous tab" },
     WindowPlace { name: "mission_control", group: .Mac, label: "Mission Control" },
-    WindowPlace { name: "app_expose", group: .Mac, label: "App Exposé" },
+    WindowPlace { name: "app_expose", group: .Mac, label: "Windows of this app" },
     WindowPlace { name: "show_desktop", group: .Mac, label: "Show desktop" },
 ]
 

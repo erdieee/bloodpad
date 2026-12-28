@@ -221,6 +221,20 @@ test "the new fields can be edited, and back gives the same bytes" {
     assert layout_of(change_app_zone(before, "safari", "media", keys)?)?.apps[0].layers[0].zones.contains(keys)
 }
 
+test "an action for the Mac in what an app changes is written and read" {
+    let before = default_layout_text()
+    let mac = bloodpad.core.Action.Mac(.DarkMode)
+    let c = bloodpad.core.ZoneChange { name: "previous", action: .Some(mac.clone()), double: .Some(mac.clone()), long: .Some(mac.clone()) }
+    let app = Spot { layer: "media", app: "safari" }
+    let zone = change_app_zone(before, "safari", "media", c)?
+    let after = set_shape(zone, app, "zigzag", mac)?
+    assert grew(before, zone) && grew(zone, after) && after.contains("double = { mac = \"dark_mode\" }")
+    let change = layout_of(after)?.apps[0].layers[0].clone()
+    assert change.zones.contains(c) && change.shapes == [bloodpad.core.Shape { shape: "zigzag", action: mac.clone() }]
+    assert layout_of(after)?.layers_for("com.apple.Safari")[0].zones.any({ z => z.name == "previous" && z.action == .Some(mac.clone()) })
+    assert layout_of(delete_shape(after, app, "zigzag")?)?.apps[0].layers[0].shapes.is_empty()
+}
+
 test "a slider can begin and stop pressing keys, whatever its step was" {
     // One has "step" and "fine" in the file, one only "step", and one nothing.
     let bare = default_layout_text().replace("step = 0.02                 # how much one tick changes: 0.02 is 2 %\n", "")

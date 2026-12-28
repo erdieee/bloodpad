@@ -98,8 +98,7 @@ priv fn any_list(mut d: Dice, s: State) -> ListKind {
         3 => .MoreShapes,
         4 => .App,
         5 => .Macro,
-        6 => .Kind(any_target(mut d, s)),
-        7 => .Pick(any_target(mut d, s)),
+        6 | 7 => .Action(any_target(mut d, s)),
         8 => .OpenApp(any_target(mut d, s)),
         19 => .WindowPlace(any_target(mut d, s)),
         9 => .AddApp,
@@ -114,6 +113,18 @@ priv fn any_list(mut d: Dice, s: State) -> ListKind {
     }
 }
 
+/// One of everything in the list of actions, or something that is not in it.
+priv fn any_action(mut d: Dice, s: State) -> bloodpad.core.Action {
+    let all = s.entries(.Action(.Zone), "a")
+    if all.len() > 0 && all[d.below(all.len())].does is .SetAction { to, .. } { return to.clone() }
+    match d.below(4) {
+        0 => .Macro("gone"),
+        1 => .Window("nowhere"),
+        2 => .WindowAt { x: 90.0, y: 0.0, width: 50.0, height: 50.0 },
+        _ => .Callback("gone"),
+    }
+}
+
 /// One of all messages there are, with places that may be too high.
 priv fn any_msg(mut d: Dice, s: State) -> Msg {
     let at = d.below(8)
@@ -121,12 +132,12 @@ priv fn any_msg(mut d: Dice, s: State) -> Msg {
     match d.below(70) {
         // Within a list, if one is open.
         66 | 67 => .OwnPlace(any_target(mut d, s)),
-        68 => .ActionKind { of: any_target(mut d, s), kind: 6 },
+        68 => .SetAction { of: any_target(mut d, s), to: .Window("left_half") },
         69 => .Far(s.nears),
         60 => .MarkBy([1i64, -1, 9, 100][d.below(4)]),
         61 => .Mark(d.below(20)),
         62 => .ScrollBy([40.0f32, -40.0, 9000.0][d.below(3)]),
-        63 => .Letters { text: ["p", "å", "o"][d.below(3)].clone(), at_ns: 1 },
+        63 => if d.below(2) == 0 { .Compose(["´", ""][d.below(2)].clone()) } else { .Letters { text: ["p", "å", "o"][d.below(3)].clone(), at_ns: 1 } },
         64 => .Filter(["", "r", "no such app", "com.example.two", "third"][d.below(5)].clone()),
         65 => if d.below(2) == 0 { .TakeMarked } else { .CloseList },
         0 => .Go([Page.Layers, .Shapes, .Apps, .Macros, .General, .Problems][d.below(6)]),
@@ -151,8 +162,8 @@ priv fn any_msg(mut d: Dice, s: State) -> Msg {
         27 => .SetFingers(at),
         28 => .Flip([Flip.Fine, .Reverse, .Ticks, .Scripts, .Overlay, .Map, .Blocks, .Login, .Cards, .Dock][d.below(10)]),
         29 => .Turn { knob: [Knob.IdleLimit, .HoldLimit, .PalmSize, .PalmWidth, .MapDelay, .DoubleTime, .LongTime][d.below(7)], up: d.below(2) == 0 },
-        30 => .ActionKind { of: any_target(mut d, s), kind: d.below(13) },
-        31 => .ActionPick { of: any_target(mut d, s), at: d.below(60) },
+        30 => .SetAction { of: any_target(mut d, s), to: any_action(mut d, s) },
+        31 => .SetAction { of: any_target(mut d, s), to: any_action(mut d, s) },
         32 => .AddShape(at),
         33 => .DeleteShape("r1"),
         34 => .Learn,
@@ -170,7 +181,7 @@ priv fn any_msg(mut d: Dice, s: State) -> Msg {
         46 => .DeleteStep(at),
         47 => if d.below(2) == 0 { .RaiseStep(at) } else { .LowerStep(at) },
         48 => .StepAppPick { at, bundle_id: "com.example.one" },
-        49 => .ActionKind { of: [Target.Double, .Long][d.below(2)].clone(), kind: d.below(13) },
+        49 => .SetAction { of: [Target.Double, .Long][d.below(2)].clone(), to: any_action(mut d, s) },
         50 => [Msg.ShowMore(true), .ShowMore(false), .ShowAdvanced(true), .ShowAdvanced(false)][d.below(4)].clone(),
         51 => .RemoveTap([Target.Double, .Long][d.below(2)].clone()),
         52 => .Record(any_field(mut d, s)),

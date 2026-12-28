@@ -164,7 +164,7 @@ priv fn note_unknown(mut out: Vec<UnknownShape>, path: str, shapes: Vec<Shape>, 
 priv fn check_action(mut out: Vec<Problem>, path: str, action: Action, macros: Vec<Macro>) {
     let is_empty = match action {
         .OpenApp(s) | .OpenUrl(s) | .OpenFile(s) | .Keys(s) | .Text(s) | .Window(s) | .Shortcut(s) | .Applescript(s) | .Shell(s) => s.is_empty(),
-        .Media(_) => false,
+        .Media(_) | .Mac(_) => false,
         .Macro(s) => s.is_empty(),
         .Callback(s) => s.is_empty(),
         .WindowAt { x, y, width, height } => {

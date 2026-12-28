@@ -75,6 +75,8 @@ test "the lists in the documentation name everything there is" {
         for key in ZONE_FIELDS { assert docs.contains("| `$key`") || docs.contains("`up`, `down`") && (key == "up" || key == "down") }
         for c in CONTROLS { assert docs.contains("`\"$c\"`") }
         for m in MEDIA { assert docs.contains("`$m`") }
+        let mac = part_of(docs, "**The Mac.**", "**Windows.**")
+        for m in MAC { assert mac.contains("\n| `$m` | ") && sample.contains(m) }
 
         // Every action of the table, one shape for each.
         let table = part_of(docs, "\n### Actions\n", "**Keys.**")

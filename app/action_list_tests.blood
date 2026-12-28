@@ -1,0 +1,438 @@
+/// The list of everything that an action can do: each line of it, what finds it, and what stays as it is.
+namespace bloodpad.app
+
+priv fn on_action(body: (mut State) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        send(mut s, .PickZone(zone_of(s, .Button)))
+        body(mut s)
+        ran = true
+    }
+    assert ran
+}
+
+priv fn found(s: State, typed: str) -> Vec<str> { [e.label.clone() for e in s.entries(.Action(.Zone), typed) if !e.is_head] }
+
+priv fn titles(s: State, of: Target, typed: str = "") -> Vec<str> { [e.label.clone() for e in s.entries(.Action(of.clone()), typed) if e.is_head] }
+
+priv fn checked(s: State, typed: str = "") -> Vec<str> { [e.label.clone() for e in s.entries(.Action(.Zone), typed) if e.is_on] }
+
+/// Chooses the line with this name as one does with the keyboard.
+priv fn choose(mut s: State, of: Target, name: str) needs { std.sys.Fs } {
+    send(mut s, .Menu { of: .Action(of.clone()) })
+    send(mut s, .Mark(s.entries(.Action(of.clone())).find_index({ e => e.label == name && !e.is_head }) ?? 0))
+    assert marked_label(s) == name
+    send(mut s, .TakeMarked)
+}
+
+test "every line of the list of actions writes its line of the layout" {
+    let lines = [
+        ("Open an app", "{ open_app = \"Safari\" }"), ("Open a website", "{ open_url = \"https://www.apple.com\" }"), ("Open a file or folder", "{ open_file = \"~/Downloads\" }"),
+        ("Left half", "{ window = \"left_half\" }"), ("Right half", "{ window = \"right_half\" }"), ("Full size", "{ window = \"maximise\" }"), ("Next display", "{ window = \"next_display\" }"),
+        ("Lock the screen", "{ mac = \"lock_screen\" }"), ("Turn the display off", "{ mac = \"display_off\" }"), ("Dark mode on/off", "{ mac = \"dark_mode\" }"),
+        ("Keep the Mac awake on/off", "{ mac = \"keep_awake\" }"), ("Mission Control", "{ window = \"mission_control\" }"), ("Windows of this app", "{ window = \"app_expose\" }"),
+        ("Show desktop", "{ window = \"show_desktop\" }"), ("Next desktop", "{ mac = \"next_desktop\" }"), ("Previous desktop", "{ mac = \"previous_desktop\" }"),
+        ("Play or pause", "{ media = \"play_pause\" }"), ("Previous track", "{ media = \"previous\" }"), ("Next track", "{ media = \"next\" }"), ("Mute", "{ media = \"mute\" }"),
+        ("Volume up", "{ media = \"volume_up\" }"), ("Volume down", "{ media = \"volume_down\" }"), ("Microphone on/off", "{ mac = \"microphone\" }"), ("Next sound output", "{ mac = \"sound_output\" }"),
+        ("Screenshot of the whole screen", "{ mac = \"screenshot\" }"), ("Screenshot of an area", "{ mac = \"screenshot_area\" }"), ("Screenshot and recording bar", "{ mac = \"screenshot_bar\" }"),
+        ("Press keys", "{ keys = \"cmd+c\" }"), ("Type text", "{ text = \"Hello\" }"), ("Run a Shortcut", "{ shortcut = \"My Shortcut\" }"),
+        ("Run AppleScript", "{ applescript = \"beep\" }"), ("Run a shell command", "{ shell = \"say hi\" }"),
+    ]
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            let want = [name.clone() for (name, _) in lines]
+            want.push("More places…")
+            for m in s.layout.macros { want.push(pretty(m.name)) }
+            let all = s.entries(.Action(.Zone))
+            let names = found(s, "")
+            assert names.len() == want.len() && want.all({ n => names.contains(n) })
+            assert titles(s, .Zone) == ["Apps and files", "Windows", "Mac", "Sound and music", "Screenshots", "Keys and text", "Your own", "Scripts"]
+            // Each has a picture.
+            assert all.all({ e => e.is_head || e.sign is .Some(_) })
+            for (name, line) in lines {
+                choose(mut s, .Zone, name)
+                assert s.message == "" && s.layout_text.contains("action = $line") && checked(s) == [name.clone()]
+                assert on_disk(s).layers[0].zones[s.zone ?? 0].action == s.action_of(.Zone)
+            }
+            for m in s.layout.macros.clone() {
+                choose(mut s, .Zone, pretty(m.name))
+                assert s.message == "" && s.action_of(.Zone) == .Some(.Macro(m.name.clone())) && checked(s) == [pretty(m.name)]
+            }
+        }
+    }
+}
+
+test "search finds an action by its name, its group and other plain words" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            for (typed, want) in [
+                ("mute", "Microphone on/off"), ("mute", "Mute"), ("mic", "Microphone on/off"), ("sleep", "Turn the display off"), ("dark", "Dark mode on/off"), ("headphones", "Next sound output"),
+                ("caffeine", "Keep the Mac awake on/off"), ("browser", "Open a website"), ("all windows", "Windows of this app"), ("SCRIPTS", "Run a shell command"), (" apps  and file ", "Open an app"),
+                ("expose", "Windows of this app"), ("App Exposé", "Windows of this app"), ("maximize", "Full size"), ("macro", pretty(s.layout.macros[0].name)), ("more places", "More places…"),
+            ] { assert found(s, typed).contains(want) }
+            for typed in ["screenshot", "capture"] { assert found(s, typed) == ["Screenshot of the whole screen", "Screenshot of an area", "Screenshot and recording bar"] && titles(s, .Zone, typed) == ["Screenshots"] }
+            // Typing finds every place, once.
+            assert !found(s, "").contains("Last two thirds") && found(s, "last two") == ["Last two thirds"] && titles(s, .Zone, "last two") == ["Windows"]
+            for p in bloodpad.core.WINDOW_PLACES { assert [n.clone() for n in found(s, p.label) if n == p.label].len() == 1 }
+            assert s.entries(.Action(.Zone), "nowhere at all").is_empty()
+            // By keyboard: the first that fits is marked, never its title.
+            let d = Desk.new(mut s)
+            d.click_on(mut s, chooser("kind"))
+            assert s.list is .Some(o) && o.of == .Action(.Zone) && d.w.focused() == list_keys()
+            d.does(mut s, .Commit { text: "caffeine" })
+            assert marked_label(s) == "Keep the Mac awake on/off"
+            d.key(mut s, .Enter)
+            assert s.list is .None && s.action_of(.Zone) == .Some(.Mac(.KeepAwake)) && d.w.focused() == chooser("kind")
+            d.click_on(mut s, chooser("kind"))
+            d.does(mut s, .Commit { text: "nowhere at all" })
+            assert s.list is .Some(o) && nothing_words(s, o) == "No action is called that."
+            d.key(mut s, .Enter)
+            assert s.action_of(.Zone) == .Some(.Mac(.KeepAwake))
+        }
+    }
+}
+
+test "the arrows go over the titles, and the chosen action shows when the list opens" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            let d = Desk.new(mut s)
+            send(mut s, .SetAction { of: .Zone, to: .Shell("say hi") })
+            d.draw(s)
+            d.click_on(mut s, chooser("kind"))
+            assert marked_label(s) == "Run a shell command" && s.list is .Some(o) && o.way > 0.0 && o.mark is .Some(i) && d.w.rect_of(row(i)) is .Some(_)
+            let count = found(s, "").len()
+            let seen: Vec<str> = []
+            for _ in 0..60u64 {
+                let name = marked_label(s)
+                if !seen.contains(name) { seen.push(name) }
+                assert s.list is .Some(o) && o.mark is .Some(i) && !s.entries(o.of)[i].is_head
+                d.key(mut s, .Up)
+            }
+            // Not one is left out, and at the top its title shows, too.
+            assert seen.len() == count && marked_label(s) == "Open an app" && s.list is .Some(o) && o.way == 0.0
+            d.key(mut s, .Escape)
+            assert s.list is .None && s.action_of(.Zone) == .Some(.Shell("say hi"))
+        }
+    }
+}
+
+test "a list with a field opens with the chosen line about in the middle" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            for (a, of, is_far) in [
+                (bloodpad.core.Action.Media(.Previous), ListKind.Action(.Zone), true), (.Window("larger"), .WindowPlace(.Zone), true), (.OpenApp("App 1300"), .OpenApp(.Zone), true),
+                // Near an end there is nothing more to show.
+                (.OpenApp("Notes"), .Action(.Zone), false), (.Shell("say hi"), .Action(.Zone), false), (.OpenApp("App 1000"), .OpenApp(.Zone), false),
+            ] {
+                send(mut s, .SetAction { of: .Zone, to: a.clone() })
+                s.take_apps([])
+                let d = Desk.new(mut s)
+                send(mut s, .Menu { of: of.clone() })
+                // They are found a little later.
+                if of.is_of_apps() { s.take_apps(many_apps(600)) }
+                d.draw(s)
+                let list = d.w.rect_of(panel().child("under")) ?? ui.Rect.zero()
+                assert s.list is .Some(o) && o.mark is .Some(i) && s.entries(o.of)[i].is_on
+                let r = if s.list is .Some(o) && o.mark is .Some(i) { d.w.rect_of(row(i)) ?? ui.Rect.zero() } else { ui.Rect.zero() }
+                assert r.h > 0.0 && r.y >= list.y && r.y + r.h <= list.y + list.h
+                let off = r.y + r.h / 2.0 - list.y - list.h / 2.0
+                assert (std.num.max(off, -off) <= ROW_H) == is_far
+                // An arrow doesn't move the list there.
+                let way = if s.list is .Some(o) { o.way } else { -1.0 }
+                if is_far {
+                    d.key(mut s, .Down)
+                    assert s.list is .Some(o) && o.way == way
+                    // An emptied field is like one just opened.
+                    send(mut s, .Filter("nowhere"))
+                    send(mut s, .Filter(""))
+                    assert s.list is .Some(o) && o.way == way
+                }
+                send(mut s, .CloseList)
+            }
+        }
+    }
+}
+
+test "typing marks the line that fits best, and Return takes it" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            let d = Desk.new(mut s)
+            for (typed, want) in [
+                ("play", "Play or pause"), ("text", "Type text"), ("file", "Open a file or folder"), ("own", "Own place…"), ("shortcut", "Run a Shortcut"), ("mic", "Microphone on/off"),
+                ("mute", "Mute"), ("  TEXT ", "Type text"), ("center th", "Centre third"), ("centre th", "Centre third"), ("track prev", "Previous track"), ("ssion", "Mission Control"),
+                // Only the group or the other words have it: the first one.
+                ("caffeine", "Keep the Mac awake on/off"), ("scripts", "Run AppleScript"),
+            ] {
+                send(mut s, .Menu { of: .Action(.Zone) })
+                d.draw(s)
+                d.does(mut s, .Focus { id: list_keys() })
+                d.does(mut s, .Commit { text: typed.clone() })
+                assert "$typed: ${marked_label(s)}" == "$typed: $want"
+                assert s.list is .Some(o) && o.mark is .Some(i) && d.w.rect_of(row(i)) is .Some(_)
+                send(mut s, .CloseList)
+            }
+            // The order is the usual one.
+            assert found(s, "play")[0] != "Play or pause"
+            for (typed, want) in [("own", "Own place…"), ("place", "Own place…"), ("third", "First third"), ("third f", "Third fourth"), ("size", "Full size"), ("left", "Left half"), ("up", "To the top edge")] {
+                send(mut s, .Menu { of: .WindowPlace(.Zone) })
+                send(mut s, .Filter(typed.clone()))
+                assert "$typed: ${marked_label(s)}" == "$typed: $want"
+                send(mut s, .CloseList)
+            }
+            send(mut s, .Menu { of: .Action(.Zone) })
+            send(mut s, .Filter("play"))
+            send(mut s, .TakeMarked)
+            assert s.action_of(.Zone) == .Some(.Media(.PlayPause))
+        }
+    }
+}
+
+test "VoiceOver hears the marked line in the field of a list, and what is typed" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            s.take_apps(some_apps())
+            for (of, a, typed) in [
+                (ListKind.Action(.Zone), bloodpad.core.Action.Media(.Previous), "mic"), (.WindowPlace(.Zone), .Window("larger"), "last th"), (.OpenApp(.Zone), .OpenApp("Notes"), "saf"),
+            ] {
+                send(mut s, .SetAction { of: .Zone, to: a.clone() })
+                let d = Desk.new(mut s)
+                send(mut s, .Menu { of: of.clone() })
+                d.draw(s)
+                d.does(mut s, .Focus { id: list_keys() })
+                let first = marked_label(s)
+                assert d.w.a11y.speak(list_keys()).starts_with("$first. Type ")
+                let told = s.spoken_mark()
+                d.key(mut s, .Down)
+                assert marked_label(s) != first && d.w.a11y.speak(list_keys()).starts_with("${marked_label(s)}")
+                assert to_announce(told, s.spoken_mark()) == s.spoken_mark() && s.spoken_mark() is .Some(x) && x.starts_with(marked_label(s))
+                d.does(mut s, .Commit { text: typed.clone() })
+                let said = d.w.a11y.speak(list_keys())
+                assert said.starts_with(marked_label(s)) && said.ends_with(", $typed") && s.list is .Some(o) && o.typed == typed
+                d.does(mut s, .Commit { text: "zzz" })
+                assert s.spoken_mark() is .Some(x) && x.starts_with(if of.is_of_apps() { "Use " } else { "No " }) && d.w.a11y.speak(list_keys()).starts_with(as_spoken(x))
+                send(mut s, .CloseList)
+                assert s.spoken_mark() is .None
+            }
+            // Only what changed while the list is open is told: when it opens, the field is read anyway.
+            assert to_announce(.None, .Some("Mute.")) is .None && to_announce(.Some("Mute."), .Some("Mute.")) is .None && to_announce(.Some("Mute."), .None) is .None
+            assert to_announce(.Some(""), .Some("Mute.")) == .Some("Mute.") && to_announce(.Some("Mute."), .Some("")) is .None
+            // A list without a field has the marked line as it was.
+            send(mut s, .Menu { of: .Zone })
+            assert s.spoken_mark() is .None
+        }
+    }
+}
+
+test "a click on a title changes nothing, and the keyboard stays in the field" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            send(mut s, .SetAction { of: .Zone, to: .OpenApp("Notes") })
+            let d = Desk.new(mut s)
+            for (typed, next) in [("sc", "r"), ("th", "i")] {
+                if typed == "sc" { d.click_on(mut s, chooser("kind")) } else { open_places(mut d, mut s) }
+                d.does(mut s, .Commit { text: typed.clone() })
+                let (text, before) = (s.layout_text.clone(), s.list.clone())
+                let title = if s.list is .Some(o) { s.entries(o.of, o.typed).find_index({ e => e.is_head }) ?? 99 } else { 99 }
+                let r = d.w.rect_of(panel().child("under").child("rows").index(title)) ?? ui.Rect.zero()
+                assert r.h > 0.0
+                d.click(mut s, r.x + 40.0, r.y + 12.0)
+                assert d.w.focused() == list_keys() && s.list == before && s.layout_text == text && s.message == ""
+                // The next letter goes on after the others.
+                d.does(mut s, .Commit { text: next.clone() })
+                assert s.list is .Some(o) && o.typed == "$typed$next"
+                d.key(mut s, .Escape)
+            }
+            // Titles scroll the list as before.
+            d.click_on(mut s, chooser("kind"))
+            let r = d.w.rect_of(panel().child("under").child("rows").index(0u64)) ?? ui.Rect.zero()
+            d.does(mut s, .Wheel { x: r.x + 40.0, y: r.y + 12.0, dy: 56.0 })
+            assert s.list is .Some(o) && o.way == 56.0
+            // So it is in a list without a field.
+            d.key(mut s, .Escape)
+            send(mut s, .Menu { of: .HoldKeys })
+            d.draw(s)
+            d.does(mut s, .Focus { id: list_keys() })
+            let at = s.entries(.HoldKeys).find_index({ e => e.is_head }) ?? 99
+            send(mut s, .ScrollBy(9000.0))
+            d.draw(s)
+            let (text, r) = (s.layout_text.clone(), d.w.rect_of(panel().child("under").child("rows").index(at)) ?? ui.Rect.zero())
+            assert r.h > 0.0
+            d.click(mut s, r.x + 40.0, r.y + 14.0)
+            assert d.w.focused() == list_keys() && s.list is .Some(o) && o.of == .HoldKeys && s.layout_text == text
+        }
+    }
+}
+
+test "Return takes the line that Tab came to" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            send(mut s, .SetAction { of: .Zone, to: .OpenApp("Notes") })
+            for steps in [1u64, 2, 3, 6] {
+                let d = Desk.new(mut s)
+                d.click_on(mut s, chooser("kind"))
+                for _ in 0..steps { d.key(mut s, .Tab) }
+                let at = if s.list is .Some(o) { o.mark ?? 99 } else { 99 }
+                assert d.w.focused() == row(at)
+                let want = marked_label(s)
+                d.key(mut s, .Enter)
+                assert s.list is .None && s.action_of(.Zone) is .Some(a) && action_name(a) == want
+                // The arrows go on from there.
+                send(mut s, .SetAction { of: .Zone, to: .OpenApp("Notes") })
+                d.draw(s)
+            }
+        }
+    }
+}
+
+test "a macro says that it is one, in the list and for VoiceOver" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            type_in(mut s, .MacroName, "mute")
+            let name = s.layout.macros[s.r#macro].name.clone()
+            assert name == "mute"
+            let two = [e.clone() for e in s.entries(.Action(.Zone), "mute") if e.label == "Mute"]
+            assert two.len() == 2 && two[0].detail == "" && two[1].detail == "Macro" && two[1].does == .SetAction { of: .Zone, to: .Macro("mute") }
+            let d = Desk.new(mut s)
+            for (a, said) in [(bloodpad.core.Action.Media(.Mute), "Mute, button"), (.Macro("mute"), "Mute, button, Macro")] {
+                send(mut s, .SetAction { of: .Zone, to: a.clone() })
+                d.draw(s)
+                assert d.w.a11y.speak(chooser("kind")) == said
+                d.click_on(mut s, chooser("kind"))
+                assert d.w.a11y.speak(list_keys()).starts_with(if a is .Macro(_) { "Mute, Macro. " } else { "Mute. " })
+                d.key(mut s, .Escape)
+            }
+        }
+    }
+}
+
+test "a place that isn't one of the short ones has a checked line of its own" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            send(mut s, .SetAction { of: .Zone, to: .Window("left_half") })
+            let usual = found(s, "").len()
+            send(mut s, .SetAction { of: .Zone, to: .Window("last_two_thirds") })
+            assert found(s, "").len() == usual + 1 && checked(s) == ["Last two thirds"] && titles(s, .Zone).len() == 8
+            // American spelling is the same place.
+            send(mut s, .SetAction { of: .Zone, to: .Window("center_third") })
+            assert s.action_of(.Zone) == .Some(.Window("center_third")) && checked(s) == ["Centre third"]
+            send(mut s, .SetAction { of: .Zone, to: .Window("centre_third") })
+            assert s.action_of(.Zone) == .Some(.Window("center_third"))
+            // Also numbers of one's own, and those begin from any action.
+            send(mut s, .SetAction { of: .Zone, to: .Media(.Mute) })
+            send(mut s, .OwnPlace(.Zone))
+            assert s.message == "" && s.action_of(.Zone) == .Some(.WindowAt { x: 10.0, y: 10.0, width: 80.0, height: 80.0 }) && checked(s) == [OWN_PLACE]
+            // Those of the whole Mac are only there.
+            send(mut s, .SetAction { of: .Zone, to: .Window("app_expose") })
+            assert found(s, "").len() == usual && checked(s) == ["Windows of this app"] && checked(s, "exp") == ["Windows of this app"]
+        }
+    }
+}
+
+test "More places… opens the list of places at the same field" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            let before = s.layout_text.clone()
+            let d = Desk.new(mut s)
+            open_places(mut d, mut s)
+            assert s.list is .Some(o) && o.of == .WindowPlace(.Zone) && o.at is .Some(_) && o.from == chooser("kind") && o.typed == "" && d.w.focused() == list_keys()
+            assert s.layout_text == before
+            d.does(mut s, .Commit { text: "last third" })
+            d.key(mut s, .Enter)
+            assert s.message == "" && s.action_of(.Zone) == .Some(.Window("last_third")) && d.w.focused() == chooser("kind")
+        }
+    }
+}
+
+test "choosing what is chosen already changes nothing, and one Undo takes a choice back" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            for (a, name) in [
+                (bloodpad.core.Action.OpenApp("Notes"), "Open an app"), (.OpenUrl("https://example.com"), "Open a website"), (.OpenFile("~/Music"), "Open a file or folder"), (.Keys("cmd+t"), "Press keys"),
+                (.Text("Bye"), "Type text"), (.Shortcut("Mine"), "Run a Shortcut"), (.Applescript("beep 2"), "Run AppleScript"), (.Shell("say bye"), "Run a shell command"),
+                (.WindowAt { x: 5.0, y: 0.0, width: 60.0, height: 100.0 }, OWN_PLACE), (.Media(.Next), "Next track"), (.Mac(.DarkMode), "Dark mode on/off"),
+            ] {
+                send(mut s, .SetAction { of: .Zone, to: a.clone() })
+                let (text, steps) = (s.layout_text.clone(), s.undo.len())
+                choose(mut s, .Zone, name)
+                assert s.message == "" && s.action_of(.Zone) == .Some(a.clone()) && s.layout_text == text && s.undo.len() == steps
+            }
+            let text = s.layout_text.clone()
+            choose(mut s, .Zone, "Lock the screen")
+            assert s.layout_text != text
+            send(mut s, .Undo)
+            assert s.layout_text == text
+        }
+    }
+}
+
+test "a macro can't run a macro, and without one the list says where they are made" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            let name = pretty(s.layout.macros[0].name)
+            let shape = s.layout.layers[0].shapes[0].shape.clone()
+            send(mut s, .AddApp { name: "Preview", bundle_id: "com.apple.Preview" })
+            send(mut s, .AppMode { zone: if s.this_zone() is .Some(z) { z.name.clone() } else { "" }, mode: 1 })
+            let zone = if s.this_zone() is .Some(z) { z.name.clone() } else { "" }
+            for of in [Target.Zone, .Double, .Long, .Shape(shape), .AppZone(zone)] { assert labels(s.entries(.Action(of.clone()))).contains(name) }
+            let of: ListKind = .Action(.Step(0))
+            assert !labels(s.entries(of)).contains(name) && s.entries(of, "macro").is_empty() && labels(s.entries(of)).contains("Run a Shortcut")
+            assert nothing_words(s, OpenList { of: of.clone(), typed: "macro" }) == "No action is called that."
+            let had = std.mem.replace(mut s.layout.macros, [])
+            assert found(s, "macro").is_empty() && nothing_words(s, OpenList { of: .Action(.Zone), typed: "Macro" }) == "Make a macro first, under Macros."
+            s.layout.macros = move had
+        }
+    }
+}
+
+test "scripts say in the list that they are off, and can be chosen all the same" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            for is_on in [false, true] {
+                s.settings.scripts = is_on
+                for e in s.entries(.Action(.Zone), "scripts") { assert e.is_head || e.detail == (if is_on { "" } else { "Allow scripts is off" }) }
+                for e in s.entries(.Action(.Zone)) { assert e.detail.is_empty() || e.label.starts_with("Run ") || e.detail == MACRO }
+            }
+            s.settings.scripts = false
+            choose(mut s, .Zone, "Run AppleScript")
+            assert s.message == "" && s.action_of(.Zone) == .Some(.Applescript("beep"))
+        }
+    }
+}
+
+test "no line is chosen for a function of config.blood" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            let was = s.layout.clone()
+            s.give_button(.Callback("hello"))
+            assert checked(s).is_empty()
+            send(mut s, .Menu { of: .Action(.Zone) })
+            assert s.list is .Some(o) && o.mark is .None && o.way == 0.0
+            s.layout = was
+        }
+    }
+}
+
+test "the name of a long macro stays in its row and in its list, in the narrowest window" {
+    provide { std.sys.Host } {
+        on_action { mut s =>
+            type_in(mut s, .MacroName, "Everything that I need for a very long day at the desk")
+            let name = s.layout.macros[s.r#macro].name.clone()
+            assert s.message == "" && name.len() > 50
+            send(mut s, .SetAction { of: .Zone, to: .Macro(name) })
+            assert s.message == ""
+            for width in [820.0f32, 920.0] {
+                let w = ui.Scene.open<Msg>(1024, width, 460.0)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+                let (field, page) = (w.rect_of(chooser("kind")) ?? ui.Rect.zero(), w.rect_of(content()) ?? ui.Rect.zero())
+                assert field.w > 300.0 && field.x > page.x + 100.0 && field.x + field.w <= page.x + page.w
+                s.open_list(.Action(.Zone), .Some(Anchor.new(field, ui.Size { w: width, h: 460.0 })), ui.NO_KEY)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+                let list = w.rect_of(panel()) ?? ui.Rect.zero()
+                assert is_in(list, ui.Size { w: width, h: 460.0 }) && list.h > 400.0 && s.list is .Some(o) && o.mark is .Some(i) && w.rect_of(row(i)) is .Some(r) && r.x + r.w <= list.x + list.w
+                s.list = .None
+            }
+        }
+    }
+}
