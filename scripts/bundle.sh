@@ -1,11 +1,12 @@
 #!/bin/sh
-# bundle.sh [PROGRAM [APP]]: makes Bloodpad.app around the built program, signed for this Mac only (ad hoc), and checks the result.
+# bundle.sh [PROGRAM [APP]]: makes Bloodpad.app around the built program, signs it, and checks the result.
 # Default: build/Bloodpad into build/Bloodpad.app.
+#
+# It is signed ad hoc: that names no one, and macOS asks for the permissions again after each new build. With a certificate in the environment
+# (see signing.sh) it is signed with that one, or not at all.
 set -eu
 
 NAME=Bloodpad
-# macOS ties permissions to this name, so it can't change after the first release. install.sh and uninstall.sh have it too.
-BUNDLE_ID=dev.bloodpad.bloodpad
 MIN_MACOS=15.0
 
 say() { printf '%s\n' "$*"; }
@@ -16,6 +17,8 @@ program=${1-$root/build/$NAME}
 app=${2-$root/build/$NAME.app}
 version=$(cat "$root/scripts/version.txt")
 blood=$root/.toolchain/blood-0.0.23
+# shellcheck source=signing.sh
+. "$root/scripts/signing.sh"
 
 # The old app at that place gets deleted, so it has to be one of ours.
 case "$app" in *.app) ;; *) fail "$app has to end in .app. Nothing was changed." ;; esac
@@ -25,6 +28,10 @@ if [ -e "$app" ] || [ -L "$app" ]; then
     fi
 fi
 
+if [ "$SIGN_IDENTITY$SIGN_KEYCHAIN" ]; then
+    problem=$(signing_problem)
+    [ -z "$problem" ] || fail "$problem Nothing was changed."
+fi
 [ -f "$program" ] || fail "$program is missing. Build it first (scripts/release.sh does both)."
 printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || fail "scripts/version.txt must hold a version like 0.1.0."
 [ "$(lipo -archs "$program")" = arm64 ] || fail "$program is not an Apple silicon program."
@@ -86,11 +93,19 @@ cp "$blood/UNICODE-LICENSE.txt" "$licences/UNICODE-LICENSE.txt"
 if [ -f "$root/LICENSE" ]; then cp "$root/LICENSE" "$licences/Bloodpad-LICENSE.txt"; else say "bundle: warning: Bloodpad has no LICENSE file" >&2; fi
 
 xattr -cr "$new"
-codesign --force --sign - "$new"
+if [ "$SIGN_IDENTITY" ]; then
+    # No timestamp: that would ask a server of Apple.
+    codesign --force --timestamp=none --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_IDENTITY" "$new" \
+        || fail "Signing with the certificate $SIGN_IDENTITY failed. Nothing was changed."
+    is_signed_with "$new" "$SIGN_IDENTITY" || fail "The signature doesn't name the certificate $SIGN_IDENTITY. Nothing was changed."
+else
+    codesign --force --sign - "$new"
+fi
 codesign --verify --deep --strict "$new"
 [ "$(codesign -dv "$new" 2>&1 | sed -n 's/^Identifier=//p')" = "$BUNDLE_ID" ] || fail "The signature has the wrong name."
 
 # Only a finished app replaces the last one, which was checked at the start.
 rm -rf "$app"
 mv "$new" "$app"
-say "$app ($version)"
+if [ "$SIGN_IDENTITY" ]; then signed="signed with the certificate $SIGN_IDENTITY"; else signed="signed ad hoc"; fi
+say "$app ($version), $signed"

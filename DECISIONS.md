@@ -29,6 +29,7 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 | Blocking clicks and scrolling is off by default, and called experimental | An error there would be felt in every app, and one case is still open (see [Known limits](#known-limits)) |
 | The Dock icon is only there while a window is open | Bloodpad works in the background, but an open window has to be easy to find again. A switch keeps the icon there |
 | No Developer ID and no notarization | There is no paid developer account. The README says what that means |
+| Releases from 0.3.0 on are signed with one self-made certificate | macOS then ties the permissions to the name and the certificate, not to one build, so they should outlive an update. It is not Apple's check: macOS still blocks a download from a browser at first. If the key is lost, the next release needs a new certificate, and everybody has to allow both permissions again. If it is stolen, somebody else can sign an app that macOS takes for Bloodpad, with its permissions, and nobody can revoke the certificate. So the key is not in the repository, and `scripts/release.sh` packs no release without it |
 | A pad file is a small `layout.toml` with one pad | Everybody can read it before using it, and Bloodpad needs no second format |
 | A pad from a file that types, presses Return, opens files or runs scripts needs one more confirmation | A list of dangerous keys always has a gap: in a terminal, even the up arrow and Return run a command |
 | Bloodpad pauses while a file dialog is open | The dialog stops the main loop, and no pad should open in that time |
@@ -95,8 +96,11 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 ### Permissions
 
 - A running app doesn't notice that it got Input Monitoring. It has to be started again, so the welcome window has a Reopen button.
-- Without a Developer ID, macOS ties the permissions to the hash of one build. After an update they look on but don't count, so the install script
-  removes the old entries with `tccutil reset`.
+- macOS ties the permissions to the designated requirement in the app's signature. Signed ad hoc, as up to 0.2.0 and in builds from source, that is the
+  hash of one build. After an update they look on but don't count, so the install script removes the old entries with `tccutil reset`.
+- Signed with a certificate, the requirement names `dev.bloodpad.bloodpad` and the certificate, the same in every release. If the new app fulfils the one
+  of the old app, the install script leaves the permissions alone. On macOS 27.2.1 both permissions stayed through an update from one signed
+  build to another.
 - The permission that `AXIsProcessTrusted` checks has three names in System Settings: Accessibility up to macOS 26, Device Control and Data Access in 27.0 to
   27.2, and System & App Protection Override from 27.3 on, where apps are added with +. This page calls it Accessibility. Sources:
   [Apple Support 149699](https://support.apple.com/en-us/149699) and the strings of macOS 27.2.1. The names are in `platform/access.blood`, and in both scripts,

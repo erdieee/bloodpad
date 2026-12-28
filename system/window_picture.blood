@@ -61,8 +61,8 @@ pub layer Shots.Live: Shots needs { AppKit, Ax, Cf, Elements, Events } {
 
 /// `kCGWindowListOptionOnScreenOnly`
 priv const ON_SCREEN_ONLY: u32 = 1
-/// What macOS calls the owners of the windows of its screenshot tool. The first is the program that the shortcut starts, by the log and the
-/// contents of macOS 27.2.1. The others are its app, by its two names in English. A LIVE TEST HAS TO CONFIRM THIS on each new macOS: if neither the
+/// What macOS calls the owners of the windows of its screenshot tool. The first is the program that the shortcut starts, tried on
+/// macOS 27.2.1. The others are its app, by its two names in English. A new macOS may change this: if neither the
 /// name nor the program is right, the action takes no picture, and its message names the program that opened instead.
 priv const TOOL_NAMES: [str; 3] = ["screencapture", "screencaptureui", "Screenshot"]
 /// The same two by their programs, because macOS translates the name of the app.

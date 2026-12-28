@@ -1,6 +1,7 @@
 #!/bin/sh
-# Installs Bloodpad, or updates it. No sudo, and no files outside the Applications folder. If it replaces another build, or finds no
-# Bloodpad there, it also removes old entries of Bloodpad from the lists of its two permissions, so that macOS asks again.
+# Installs Bloodpad, or updates it. No sudo, and no files outside the Applications folder. An update that is signed with the same certificate
+# should keep the two permissions. If it replaces a build that is signed in another way, or finds no Bloodpad there, it also removes old entries of
+# Bloodpad from the lists of these permissions, so that macOS asks again.
 #
 #   sh install.sh                    download the latest release, check it, install it
 #   sh install.sh --zip FILE.zip     the same without a download; SHA256SUMS.txt of the release must be next to the zip
@@ -101,15 +102,29 @@ check_sum() {
         || fail "The checksum of the zip is not in $(basename "$2"). The file is damaged, or not from this release. Nothing was changed."
 }
 
-# What macOS ties the two permissions to. Without a Developer ID it is different for every build.
+# What macOS ties the two permissions of $1 to, if that is Bloodpad's name and one certificate: they count for every app that fulfils it.
+# Prints nothing for an app signed ad hoc, which is tied to its one build, and for anything else.
+tie() {
+    codesign -d -r- "$1" 2>/dev/null \
+        | sed -n "s/^designated => \(identifier \"$BUNDLE_ID\" and certificate leaf = H\"[0-9a-f]\{40\}\"\)\$/\1/p"
+}
+
+# Different for every build.
 identity() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
 
-# Permissions given to another build don't count for this one, but System Settings goes on showing them as on. Without them macOS asks again.
+# Permissions given to an app that is signed in another way don't count for this one, but System Settings goes on showing them as on. Without
+# them macOS asks again.
 # Only for Bloodpad: the entries of other apps stay.
 forget_permissions() {
     forgotten=0
     for permission in ListenEvent Accessibility; do forget "$permission" || forgotten=1; done
     return "$forgotten"
+}
+
+# Uses $control, the name of the second permission.
+repair_hint() {
+    say "If it is in the lists of Input Monitoring and $control but doesn't work, remove it there with the minus button,"
+    say "add it again with the plus button, and click Reopen Bloodpad in its welcome window."
 }
 
 # tccutil fails while macOS is still registering the app that was just put in place, so this tries for a few seconds.
@@ -233,7 +248,18 @@ main() {
 
     quit_running
 
-    if [ -e "$app" ]; then say "Replacing version $(plist "$app" CFBundleShortVersionString) with $version"; fi
+    keeps=''
+    if [ -e "$app" ]; then
+        say "Replacing version $(plist "$app" CFBundleShortVersionString) with $version"
+        # Read now, while the old app is still in its place.
+        old_tie=$(tie "$app")
+        if [ -n "$old_tie" ] && codesign --verify --deep --strict -R="$old_tie" "$new" 2>/dev/null; then keeps=1; fi
+    fi
+    if [ -n "$(tie "$new")" ]; then
+        why="because it is signed in another way than the one before. Later updates should keep them."
+    else
+        why="because without a certificate macOS ties them to one build."
+    fi
     mkdir "$stage/old"
     # From here until the old permissions are gone Ctrl-C has to wait: the next run couldn't tell that they are still there.
     # If the second step of the swap fails, `tidy` puts the old app back.
@@ -251,15 +277,18 @@ main() {
     if [ -d "$stage/old/$APP" ]; then
         control=$(control_name "$(sw_vers -productVersion)")
         if [ "$(identity "$stage/old/$APP")" = "$(identity "$app")" ]; then
-            say "It is the same build as before, so the permissions stay."
+            say "It is the same build as before, so the permissions should stay."
+            repair_hint
+        elif [ "$keeps" ]; then
+            say "It is signed with the same certificate as before, so the permissions should stay."
+            repair_hint
         elif forget_permissions; then
-            say "Bloodpad needs Input Monitoring and $control again, because macOS ties them to one version."
+            say "Bloodpad needs Input Monitoring and $control again, $why"
             say "The old entries are removed."
             say "Allow both in the welcome window, then click Reopen Bloodpad there."
         else
-            say "Bloodpad needs Input Monitoring and $control again."
-            say "If it is in those lists but doesn't work, remove it there with the minus button, add it again with the plus button,"
-            say "and click Reopen Bloodpad in its welcome window."
+            say "Bloodpad needs Input Monitoring and $control again, $why"
+            repair_hint
         fi
     elif [ -z "${BLOODPAD_DIR:-}" ]; then
         forget_permissions || true # of a Bloodpad that was deleted earlier

@@ -313,9 +313,9 @@ shows you all of it first, but it can't know what is good for you.
 - While you hold the key, the pointer stands still, but clicks and two-finger scrolling can still reach the window under it. Blocking them is an
   experimental switch under **General**, **Advanced**, off by default.
 - Not everything has been tried by hand yet, for example learning a new shape, and the ready-made pads for the browser and for video editing. Those two pads follow the shortcuts that the apps document. If something doesn't work for you, please [open an issue](../../issues).
-- After an update, Bloodpad needs the two permissions again, because macOS ties them to one version. The install script removes the old entries. If you
-  updated by hand, and Bloodpad is in the list but doesn't work, remove it there with the minus button and add it again with the plus button. Then
-  click **Reopen Bloodpad** in the welcome window.
+- The update to 0.3.0 asks for the two permissions once more. Later updates should keep them: since 0.3.0 every release is signed with the same certificate,
+  and macOS ties the permissions to that. The install script removes old entries that no longer count. If you updated by hand, and Bloodpad is in the list
+  but doesn't work, remove it there with the minus button and add it again with the plus button. Then click **Reopen Bloodpad** in the welcome window.
 - Volume needs an output that macOS can control. Many external displays only have their own buttons. Brightness is that of the built-in display.
 
 ## Remove it
@@ -341,6 +341,8 @@ sh scripts/setup-dev.sh                              # gets the Blood compiler, 
 "$BLOOD_BIN" build app --release -o build/Bloodpad
 sh scripts/bundle.sh                                 # makes build/Bloodpad.app
 ```
+
+An app that you build yourself is not signed with the certificate of the releases, so macOS asks for the two permissions again after each new build.
 
 `"$BLOOD_BIN" test` runs the tests, and `build/Bloodpad --demo` shows the app with a pretend trackpad that does nothing to your Mac.
 [How Bloodpad is built](docs/architecture.md) explains the parts, and [Decisions](DECISIONS.md) says why it works

@@ -1,7 +1,8 @@
 #!/bin/sh
 # release.sh [--dirty]: tests, builds and packs a release into build/release/. Publishes nothing.
-# --dirty: only for trying things out. Goes on although changes aren't committed, the repository's name or the licence is missing, or the
-# version was released already.
+# A release is signed with the certificate that is named in signing.sh, which also says how to hand it over.
+# --dirty: only for trying things out. Goes on although changes aren't committed, the repository's name or the licence is missing, the
+# version was released already, or the certificate is another one. Without any certificate it signs ad hoc.
 set -eu
 
 say() { printf '%s\n' "$*"; }
@@ -18,6 +19,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 changes=$(git status --porcelain) || fail "This has to run in the git repository."
 version=$(cat scripts/version.txt)
+# shellcheck source=signing.sh
+. "$root/scripts/signing.sh"
 
 problems=0
 problem() { say "- $*" >&2; problems=$((problems + 1)); }
@@ -28,9 +31,18 @@ case "$(sed -n 's/^REPO=\([^ ]*\).*/\1/p' scripts/install.sh)" in
 esac
 [ -s LICENSE ] || problem "There is no LICENSE file."
 if git rev-parse --quiet --verify "refs/tags/v$version" >/dev/null; then problem "Tag v$version exists already. Raise scripts/version.txt."; fi
+if [ -z "$SIGN_IDENTITY$SIGN_KEYCHAIN" ]; then
+    problem "There is no certificate to sign with: BLOODPAD_SIGN_IDENTITY and BLOODPAD_SIGN_KEYCHAIN are not set."
+else
+    # Now, not after the long tests. bundle.sh looks once more, as a keychain can lock itself.
+    unable=$(signing_problem)
+    [ -z "$unable" ] || fail "$unable"
+    [ "$SIGN_IDENTITY" = "$RELEASE_CERTIFICATE" ] || problem "BLOODPAD_SIGN_IDENTITY is not the certificate of the releases, $RELEASE_CERTIFICATE."
+fi
 if [ "$problems" -gt 0 ]; then
     [ "$dirty" ] || fail "Not ready for a release, see above. --dirty goes on anyway, to try things out."
     say "Going on because of --dirty. Don't publish this one."
+    [ "$SIGN_IDENTITY" ] || say "Signing: ad hoc, without a certificate. macOS will ask for the permissions again after an update to this one."
 fi
 
 # Every package of the workspace, so that a new one can't be forgotten.
@@ -78,9 +90,14 @@ ditto -c -k --norsrc --noextattr --noacl --noqtn --keepParent "$work/Bloodpad.ap
 
 # The way users get it: the real install script, into an empty folder.
 BLOODPAD_DIR=$work/try sh scripts/install.sh --zip "$work/out/$zip" --no-open >/dev/null </dev/null || fail "The packed app can't be installed."
+[ "$dirty" ] || SIGN_IDENTITY=$RELEASE_CERTIFICATE
+if [ "$SIGN_IDENTITY" ]; then
+    is_signed_with "$work/try/Bloodpad.app" "$SIGN_IDENTITY" || fail "The packed app is not signed with the certificate $SIGN_IDENTITY."
+fi
 
 rm -rf "$out"
 mv "$work/out" "$out"
+if [ "$SIGN_IDENTITY" ]; then say "Signed with the certificate $SIGN_IDENTITY"; else say "Signed ad hoc: not for publishing"; fi
 say "Ready, not published:"
 say "  $out/$zip"
 say "  $out/SHA256SUMS.txt"
