@@ -15,6 +15,11 @@ test "opening a folder writes only what is missing" {
         std.sys.Fs.symlink("/nowhere/at/all", std.path.join(f.path, SETTINGS_TOML))?
         let _ = Folder.open(f.path)?
         assert f.read(LAYOUT_TOML)? == "mine" && std.sys.Fs.stat(std.path.join(f.path, SETTINGS_TOML))?.kind is .Symlink
+        // Neither is the default layout of an older version changed.
+        let old = default_layout_text().replace("rect = [0.2, 0.2, 0.6, 0.6]", "rect = [0.2, 0.2, 0.6, 0.8]").replace("mac = \"screenshot_window\" }", "media = \"mute\" }")
+        std.sys.write_text(std.path.join(f.path, LAYOUT_TOML), old)?
+        assert Folder.open(f.path)?.load().layout == read_layout(old, LAYOUT_TOML)?.layout && f.read(LAYOUT_TOML)? == old && old != default_layout_text()
+        std.sys.write_text(std.path.join(f.path, LAYOUT_TOML), "mine")?
         f.add_config_blood()?
         assert f.read(CONFIG_BLOOD)? == default_blood_text()
         // Nothing usable in it, and still there is a layout.

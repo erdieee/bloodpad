@@ -17,7 +17,7 @@ RED, CREAM = (0xE0, 0x21, 0x3A), (0xFF, 0xF1, 0xE6)
 WIDE, TALL = 1500, 640
 PAD = (330, 60, 1170, 577)
 # As the app writes them, see `label` in app/words.blood.
-LABELS = {"play_pause": "Play / pause", "undo_redo": "Undo / redo"}
+LABELS = {"play_pause": "Play / pause", "undo_redo": "Undo / redo", "screenshot_window": "Window shot"}
 
 
 def mix(a, b, t):
@@ -112,14 +112,14 @@ def layout_picture(path):
             p.words(tx, my - 15, z["controls"].capitalize(), 30, TEXT, 650, anchor)
             p.words(tx, my + 21, "Slide up or down", 21, MUTED, 400, anchor)
         else:
-            p.words(mx, b + 48, "Draw here", 30, TEXT, 650)
-            left, right, up, down = mx - 120, mx + 120, my - 62, my + 98
-            p.stroke([(left + 42 * math.cos(i * math.pi / 40), up + 42 * math.sin(i * math.pi / 40)) for i in range(81)], RED, 7)
-            p.stroke([(right - 46, up + 4), (right - 16, up + 38), (right + 46, up - 40)], RED, 7)
-            p.stroke([(left - 40, down - 40), (left + 40, down - 40), (left + 40, down + 40), (left - 40, down + 40), (left - 40, down - 40)], RED, 7)
-            p.stroke([(right, down - 40), (right + 48, down + 40), (right - 48, down + 40), (right, down - 40)], RED, 7)
+            p.words(mx, b + 33, "Draw here", 28, TEXT, 650)
+            left, right, up, down = mx - 120, mx + 120, b + 98, b + 216
+            p.stroke([(left + 34 * math.cos(i * math.pi / 40), up + 34 * math.sin(i * math.pi / 40)) for i in range(81)], RED, 6)
+            p.stroke([(right - 37, up + 3), (right - 13, up + 31), (right + 37, up - 32)], RED, 6)
+            p.stroke([(left - 32, down - 32), (left + 32, down - 32), (left + 32, down + 32), (left - 32, down + 32), (left - 32, down - 32)], RED, 6)
+            p.stroke([(right, down - 32), (right + 38, down + 32), (right - 38, down + 32), (right, down - 32)], RED, 6)
             for x, y, text in ((left, up, "Opens Safari"), (right, up, "New note"), (left, down, "Side by side"), (right, down, "Copy to note")):
-                p.words(x, y + 66, text, 20, MUTED, 400)
+                p.words(x, y + 54, text, 20, MUTED, 400)
     image.resize((WIDE, TALL), Image.LANCZOS).save(path)
 
 

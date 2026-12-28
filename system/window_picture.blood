@@ -1,0 +1,314 @@
+/// Takes a picture of the window that is used now, the way a person does: the Mac's shortcut for a picture of an area, Space to choose a window
+/// instead, and a click on it. So macOS takes the picture, and Bloodpad needs no permission to record the screen.
+///
+/// Nothing is pressed or clicked before the Mac's screenshot tool is really there: Space and the click would go to the app in front.
+namespace bloodpad.system
+
+/// Who a window belongs to, as far as it matters here.
+@derive(Copy, Eq, std.Show)
+pub enum Owner {
+    Other
+    /// The tool that lets the user choose what to take a picture of.
+    Tool
+    /// The app that shows the finished picture in a corner, and the bar.
+    ToolApp
+}
+
+/// A window on the screen. Its title is never asked for: that would need the permission to record the screen.
+@derive(Copy, Eq, std.Show)
+pub struct Shown { pid: i32, layer: i64, frame: bloodpad.core.Rect, owner: Owner = .Other }
+
+@derive(Copy, Eq, std.Show)
+pub struct Focused { frame: bloodpad.core.Rect, is_minimised: bool = false }
+
+/// The parts of the code below that are macOS. Keys are pressed through `Switches`.
+pub shareable service Shots {
+    /// The process id of the app in front.
+    fn front() -> i32 fails { bloodpad.actions.Trouble }
+    fn own() -> i32
+    /// The window of this app that has the keyboard.
+    fn focused(pid: i32) -> Focused fails { bloodpad.actions.Trouble }
+    /// All windows on the screen, from front to back. `None` if macOS doesn't say.
+    fn shown() -> Option<Vec<Shown>>
+    /// The path of the program of a process, or "".
+    fn program(pid: i32) -> str
+    fn pointer() -> Option<Pair>
+    fn move_to(at: Pair) fails { bloodpad.actions.Trouble }
+    fn click(at: Pair) fails { bloodpad.actions.Trouble }
+    /// Like `move_to`, but nothing may keep it from happening.
+    fn put_back(at: Pair)
+}
+
+pub layer Shots.Live: Shots needs { AppKit, Ax, Cf, Elements, Events } {
+    fn front() -> i32 fails { bloodpad.actions.Trouble } { front_pid()? }
+    fn own() -> i32 { Ax.own_pid() }
+    fn focused(pid: i32) -> Focused fails { bloodpad.actions.Trouble } {
+        if !Ax.is_trusted() { fail bloodpad.actions.Trouble.refused(NEEDS_ACCESS) }
+        read_focused(pid)?
+    }
+    fn shown() -> Option<Vec<Shown>> {
+        let list = Ax.windows(ON_SCREEN_ONLY, 0)
+        if list == 0 { return .None }
+        defer Cf.release(list)
+        .Some(read_shown(list))
+    }
+    fn program(pid: i32) -> str { program_of(pid) }
+    fn pointer() -> Option<Pair> { pointer_now() }
+    fn move_to(at: Pair) fails { bloodpad.actions.Trouble } { move_mouse(at)? }
+    fn click(at: Pair) fails { bloodpad.actions.Trouble } { click_mouse(at)? }
+    fn put_back(at: Pair) { if (try move_mouse(at)) is .Err(_) { let _ = Events.warp(at) } }
+}
+
+/// `kCGWindowListOptionOnScreenOnly`
+priv const ON_SCREEN_ONLY: u32 = 1
+/// What macOS calls the owners of the windows of its screenshot tool. The first is the program that the shortcut starts, by the log and the
+/// contents of macOS 27.2.1. The others are its app, by its two names in English. A LIVE TEST HAS TO CONFIRM THIS on each new macOS: if neither the
+/// name nor the program is right, the action takes no picture, and its message names the program that opened instead.
+priv const TOOL_NAMES: [str; 3] = ["screencapture", "screencaptureui", "Screenshot"]
+/// The same two by their programs, because macOS translates the name of the app.
+priv const TOOL_PROGRAM: str = "/usr/sbin/screencapture"
+priv const TOOL_APP_PROGRAM: str = "/System/Library/CoreServices/screencaptureui.app/Contents/MacOS/screencaptureui"
+/// `PROC_PIDPATHINFO_MAXSIZE`
+priv const LONGEST_PATH: u64 = 4096
+
+priv const NO_WINDOW: str = "the app in front has no window, so no picture was taken"
+priv const OWN_WINDOW: str = "Bloodpad takes no picture of its own window: click another one first"
+priv const IN_DOCK: str = "this window is minimised, so no picture was taken"
+priv const NO_LIST: str = "macOS didn't say which windows are on the screen, so no picture was taken"
+priv const COVERED: str = "other windows cover this one, so no picture was taken"
+priv const NOT_OPEN: str = "the Mac's screenshot tool didn't open, so no picture was taken"
+priv const CLOSED: str = "the Mac's screenshot tool closed too early, so no picture was taken"
+priv const STILL_OPEN: str = "the Mac's screenshot tool didn't finish, so there may be no picture"
+priv const NO_POINTER: str = "macOS didn't say where the pointer is, so no picture was taken"
+
+/// How often the code below looks at the windows, and at `stop`.
+priv const LOOK_TOOL_MS: i64 = 20
+/// How long the tool may take to open, and to go after the click.
+priv const OPEN_NS: u64 = 1_200_000_000
+priv const DONE_NS: u64 = 1_500_000_000
+/// Between the tool's first window and Space or Esc: it has to take the keys by then, or they would go to the app in front.
+priv const READY_NS: u64 = 100_000_000
+/// After Space, and after the pointer moved, for the tool to follow.
+priv const FOLLOW_NS: u64 = 150_000_000
+
+/// kVK_Space and kVK_Escape, without modifier keys.
+priv const SPACE: bloodpad.actions.Stroke = bloodpad.actions.Stroke { code: 49, flags: 0 }
+priv const ESCAPE: bloodpad.actions.Stroke = bloodpad.actions.Stroke { code: 53, flags: 0 }
+
+priv fn read_focused(pid: i32) -> Focused needs { Ax, Cf, Elements } fails { bloodpad.actions.Trouble } {
+    let app = Ax.app(pid)
+    if app == 0 { fail bloodpad.actions.Trouble.failed("no app is in front") }
+    defer Cf.release(app)
+    let _ = Ax.set_timeout(app, ANSWER_S)
+    let window = try { get_value(app, "AXFocusedWindow")? } catch {
+        bloodpad.actions.Trouble { how, reason } => {
+            // Apps without a window say so in several ways.
+            if how is .Refused || reason == ax_trouble(NO_ANSWER).reason { fail bloodpad.actions.Trouble { how, reason } }
+            fail bloodpad.actions.Trouble.refused(NO_WINDOW)
+        }
+    }
+    defer Cf.release(window)
+    // Each element has a time limit of its own.
+    let _ = Ax.set_timeout(window, ANSWER_S)
+    Focused { is_minimised: is_on(window, "AXMinimized"), frame: read_frame(window)? }
+}
+
+/// What the array of `CGWindowListCopyWindowInfo` says. Only what needs no permission, so never `kCGWindowName`.
+priv fn read_shown(list: u64) -> Vec<Shown> needs { Ax, Cf } {
+    let out: Vec<Shown> = []
+    if Cf.type_of(list) != Cf.array_type() { return out }
+    for i in 0..Cf.count(list) {
+        let window = Cf.at(list, i)
+        let frame = Box4 {}
+        let bounds = value_in(window, "kCGWindowBounds")
+        if bounds == 0 || Cf.type_of(bounds) != Cf.dictionary_type() || !Ax.window_box(bounds, mut frame) { continue }
+        let (Option.Some(pid), Option.Some(layer)) = (whole_number(value_in(window, "kCGWindowOwnerPID")), whole_number(value_in(window, "kCGWindowLayer"))) else { continue }
+        let by_name = owner_of(value_in(window, "kCGWindowOwnerName"))
+        let owner = if by_name is .Other { owner_by(program_of(pid.to_i32())) } else { by_name }
+        out.push(Shown { pid: pid.to_i32(), layer, frame: bloodpad.core.Rect { x: frame.x, y: frame.y, w: frame.w, h: frame.h }, owner })
+    }
+    out
+}
+
+priv fn owner_of(name: u64) -> Owner needs { Cf } {
+    if name == 0 { return .Other }
+    for i in 0..TOOL_NAMES.len() {
+        let known = Cf.string(0, TOOL_NAMES[i], UTF8, false)
+        if known == 0 { continue }
+        let is_it = Cf.is_equal(name, known)
+        Cf.release(known)
+        if is_it { return if i == 0 { .Tool } else { .ToolApp } }
+    }
+    .Other
+}
+
+priv fn owner_by(program: str) -> Owner { if program == TOOL_PROGRAM { .Tool } else if program == TOOL_APP_PROGRAM { .ToolApp } else { .Other } }
+
+priv fn program_of(pid: i32) -> str needs { Ax } {
+    let out: Vec<u8> = Vec.filled(LONGEST_PATH, 0)
+    let n = Ax.program(pid, mut out, LONGEST_PATH.to_u32())
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(out[0..std.num.min(n.to_u64(), LONGEST_PATH)])
+}
+
+/// The first half. Nothing changes, and nothing is on the screen yet.
+priv fn find_front() -> bloodpad.actions.FrontWindow needs { Shots } fails { bloodpad.actions.Trouble } {
+    let pid = Shots.front()?
+    if pid == Shots.own() { fail bloodpad.actions.Trouble.refused(OWN_WINDOW) }
+    let window = Shots.focused(pid)?
+    if window.is_minimised { fail bloodpad.actions.Trouble.refused(IN_DOCK) }
+    if window.frame.w < 1.0 || window.frame.h < 1.0 { fail bloodpad.actions.Trouble.refused(NO_WINDOW) }
+    bloodpad.actions.FrontWindow { pid, frame: window.frame }
+}
+
+priv fn holds(r: bloodpad.core.Rect, p: Pair) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+
+/// Whether it covers a whole display, but for rounding.
+priv fn is_full_size(r: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>) -> bool {
+    screens.any({ s => r.x <= s.full.x + 1.0 && r.y <= s.full.y + 1.0 && r.x + r.w >= s.full.x + s.full.w - 1.0 && r.y + r.h >= s.full.y + s.full.h - 1.0 })
+}
+
+/// The Dock and others have a window as large as the display in front of everything, which can't be seen and lets clicks through. A normal
+/// window, on layer 0, always counts.
+priv fn is_in_the_way(w: Shown, p: Pair, screens: Vec<bloodpad.actions.Screen>) -> bool { holds(w.frame, p) && (w.layer == 0 || !is_full_size(w.frame, screens)) }
+
+/// Where to click, as parts of the width and height: the middle comes first.
+priv const SPOTS: [f64; 5] = [0.5, 0.3, 0.7, 0.1, 0.9]
+
+/// A point on a display where `window` is the one in front. `None` if there is none, or if the window isn't on the screen. The windows of the Dock
+/// don't say where it can be seen, so the places beside the Dock and the menu bar are taken, unless the window has none.
+priv fn clear_point(window: bloodpad.actions.FrontWindow, shown: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>) -> Option<Pair> {
+    let at = shown.find_index({ s => s.pid == window.pid && bloodpad.actions.is_same_place(s.frame, window.frame) })?
+    let above = shown[0..at].to_vec()
+    let on_display: Vec<Pair> = []
+    for down in SPOTS {
+        for across in SPOTS {
+            let p = Pair { x: (window.frame.x + window.frame.w * across).floor(), y: (window.frame.y + window.frame.h * down).floor() }
+            if screens.any({ s => holds(s.full, p) }) { on_display.push(p) }
+        }
+    }
+    let is_free = on_display.any({ p => screens.any({ s => holds(s.free, p) }) })
+    for p in on_display {
+        if is_free && !screens.any({ s => holds(s.free, p) }) { continue }
+        if !above.any({ w => is_in_the_way(w, p, screens) }) { return .Some(p) }
+    }
+    .None
+}
+
+/// Whether the tool lets the user choose now. Of its app only a window as large as a display counts: the small one with the last picture may be
+/// there, too. So does nothing that was there before, wherever it moves.
+priv fn has_tool(shown: Vec<Shown>, before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>) -> bool {
+    shown.any({ w => (w.owner is .Tool || (w.owner is .ToolApp && is_full_size(w.frame, screens))) && !before.any({ b => is_same_kind(b, w) }) })
+}
+
+/// Another window that opened since, above all normal ones and as large as a display. It may be the tool under a name that is not known here.
+priv fn overlay_in(shown: Vec<Shown>, before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>) -> Option<Shown> {
+    let i = shown.find_index({ w => w.layer != 0 && is_full_size(w.frame, screens) && !before.any({ b => is_same_kind(b, w) }) })?
+    .Some(shown[i])
+}
+
+priv fn is_same_kind(a: Shown, b: Shown) -> bool { a.pid == b.pid && a.layer == b.layer && has_size_of(a.frame, b.frame) }
+
+priv fn check_on(stop: bloodpad.actions.Stop) fails { bloodpad.actions.Trouble } { if stop.is_on() { fail bloodpad.actions.Trouble.failed("stopped") } }
+
+priv fn wait_on(ns: u64, stop: bloodpad.actions.Stop) needs { std.sys.Clock } fails { bloodpad.actions.Trouble } {
+    let from = std.sys.Clock.now()
+    loop {
+        check_on(stop)?
+        let gone = std.sys.Clock.now().saturating_sub(from)
+        if gone >= ns { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(((ns - gone + 999_999) / 1_000_000).to_i64(), LOOK_TOOL_MS)))
+    }
+}
+
+/// Looks until the tool is there, or until it is gone. False after `most_ns`. While macOS doesn't say, it is neither.
+priv fn wait_for_tool(is_there: bool, most_ns: u64, before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop) -> bool needs {
+    Shots, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    let from = std.sys.Clock.now()
+    loop {
+        check_on(stop)?
+        if Shots.shown() is .Some(now) && has_tool(now, before, screens) == is_there { return true }
+        if std.sys.Clock.now().saturating_sub(from) >= most_ns { return false }
+        std.sys.Clock.sleep(std.time.millis(LOOK_TOOL_MS))
+    }
+}
+
+/// How far the picture has come, for tidying up: when the shortcut was pressed, when the tool was first seen, and where the pointer was.
+@derive(Copy)
+priv struct Progress { pressed_at: u64, seen_at: Option<u64> = .None, pointer: Option<Pair> = .None }
+
+/// The second half: takes the picture. `screens` are all displays.
+priv fn take_window(window: bloodpad.actions.FrontWindow, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop) needs {
+    Cf, Shots, Switches, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    if screens.is_empty() { fail bloodpad.actions.Trouble.failed("macOS has not said yet where the displays are: try again") }
+    let .Some(before) = Shots.shown() else { fail bloodpad.actions.Trouble.failed(NO_LIST) }
+    let .Some(at) = clear_point(window, before, screens) else { fail bloodpad.actions.Trouble.refused(COVERED) }
+    let .Some(area) = shortcut_of(.ScreenshotArea) else { fail bloodpad.actions.Trouble.failed(NOT_OPEN) }
+    let stroke = stroke_now(area)?
+    check_on(stop)?
+    Switches.press(stroke)?
+    let so_far = Progress { pressed_at: std.sys.Clock.now() }
+    let done = try use_tool(at, before, screens, stop, mut so_far)
+    if done is .Err(_) { end_tool(before, screens, so_far) }
+    if so_far.pointer is .Some(p) { Shots.put_back(p) }
+    done?
+}
+
+/// Presses Esc, but only once something is there that takes it: otherwise it would go to the app in front. A tool that hasn't opened yet may still
+/// do so, and is waited for as long as it would have been without an error, also when the action has to stop.
+/// Once the tool itself was seen, no other window over everything is taken for it.
+priv fn end_tool(before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>, so_far: Progress) needs { Shots, Switches, std.sys.Clock } {
+    let seen_at = so_far.seen_at
+    loop {
+        let now = std.sys.Clock.now()
+        let is_late = now.saturating_sub(so_far.pressed_at) >= OPEN_NS
+        if Shots.shown() is .Some(shown) {
+            if has_tool(shown, before, screens) || (so_far.seen_at is .None && overlay_in(shown, before, screens) is .Some(_)) {
+                let since = seen_at ?? now
+                seen_at = .Some(since)
+                if now.saturating_sub(since) >= READY_NS {
+                    let _ = try Switches.press(ESCAPE)
+                    return
+                }
+                is_late = false
+            } else if seen_at is .Some(_) { return }
+        }
+        if is_late { return }
+        std.sys.Clock.sleep(std.time.millis(LOOK_TOOL_MS))
+    }
+}
+
+/// Everything between the shortcut and tidying up.
+priv fn use_tool(at: Pair, before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop, mut so_far: Progress) needs {
+    Shots, Switches, std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
+    if !wait_for_tool(true, OPEN_NS, before, screens, stop)? { fail bloodpad.actions.Trouble.failed(why_not_open(before, screens)) }
+    so_far.seen_at = .Some(std.sys.Clock.now())
+    wait_on(READY_NS, stop)?
+    need_tool(before, screens)?
+    check_on(stop)?
+    Switches.press(SPACE)?
+    wait_on(FOLLOW_NS, stop)?
+    let .Some(from) = Shots.pointer() else { fail bloodpad.actions.Trouble.failed(NO_POINTER) }
+    so_far.pointer = .Some(from)
+    Shots.move_to(at)?
+    wait_on(FOLLOW_NS, stop)?
+    need_tool(before, screens)?
+    check_on(stop)?
+    Shots.click(at)?
+    if !wait_for_tool(false, DONE_NS, before, screens, stop)? { fail bloodpad.actions.Trouble.failed(STILL_OPEN) }
+}
+
+/// Names what opened instead, so that it can be added to the names above.
+priv fn why_not_open(before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>) -> str needs { Shots } {
+    let .Some(now) = Shots.shown() else { return NOT_OPEN }
+    let .Some(other) = overlay_in(now, before, screens) else { return NOT_OPEN }
+    let name = Shots.program(other.pid)
+    "the Mac's screenshot tool wasn't recognised, so no picture was taken. This opened: ${if name.is_empty() { "a program without a name" } else { name }}"
+}
+
+priv fn need_tool(before: Vec<Shown>, screens: Vec<bloodpad.actions.Screen>) needs { Shots } fails { bloodpad.actions.Trouble } {
+    if !(Shots.shown() is .Some(now) && has_tool(now, before, screens)) { fail bloodpad.actions.Trouble.failed(CLOSED) }
+}

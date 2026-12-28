@@ -152,6 +152,48 @@ test "keep awake is off again when it was stopped or took too long, also in a ma
     }
 }
 
+test "a picture of a window needs the window before the pad closes, and has more time" {
+    let f = fake()
+    set_world(f, { mut w => w.logs_pad = true })
+    let one = Screen { full: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, free: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 } }
+    let all = "find_window; hide; picture 7 3.0 on 1"
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_desk(Desk { keys: KeyMap.us(), screens: [one] })
+            r.set_macros([new_macro("m", 5000, [.Run(.Mac(.ScreenshotWindow)), .Run(.Keys("a"))])])
+            assert r.submit(.Mac(.ScreenshotWindow)) && ended(r) == "mac screenshot_window: ok" && asked(f) == "$all; coming"
+            assert r.submit(.Macro("m")) && ended(r) == "macro \"m\": ok" && asked(f) == "$all; coming; press 0 0"
+            // Popups stay away for all of its time. The other pictures keep theirs.
+            assert f.with_mutex({ mut w => w.quiet_ns }) > limit_of(.Mac(.ScreenshotWindow), Options {}) && f.with_mutex({ mut w => w.pad_off })
+            assert r.submit(.Mac(.Screenshot)) && ended(r) == "mac screenshot: ok" && asked(f) == "hide; mac screenshot; coming" && f.with_mutex({ mut w => w.quiet_ns == 3 * SECOND && !w.pad_off })
+            // Without a window, the pad stays open.
+            set_world(f, { mut w => w.broken = "find_window" })
+            assert r.submit(.Mac(.ScreenshotWindow)) && ended(r) == "mac screenshot_window: failed, find_window is broken" && asked(f) == "find_window"
+            set_world(f, { mut w =>
+                w.broken = ""
+                w.pad_trouble = "it is stuck"
+            })
+            assert r.submit(.Mac(.ScreenshotWindow)) && ended(r) == "mac screenshot_window: refused, it is stuck" && asked(f) == "find_window; hide"
+            set_world(f, { mut w =>
+                w.pad_trouble = ""
+                w.broken = "picture"
+            })
+            assert r.submit(.Mac(.ScreenshotWindow)) && ended(r) == "mac screenshot_window: failed, picture is broken" && asked(f) == "$all; no picture"
+            // Off, and then the time limit of the macro.
+            set_world(f, { mut w =>
+                w.broken = ""
+                w.picture_ms = 3000
+            })
+            assert r.submit(.Mac(.ScreenshotWindow)) && saw(f, "picture")
+            r.cancel_all()
+            assert ended(r) == "mac screenshot_window: failed, cancelled" && saw(f, "no picture") && asked(f) == "$all; ended; no picture"
+            r.set_macros([new_macro("m", 300, [.Run(.Mac(.ScreenshotWindow))])])
+            assert r.submit(.Macro("m")) && ended(r).starts_with("macro \"m\": timed_out") && saw(f, "no picture") && asked(f) == "$all; ended; no picture"
+        })
+    }
+    f.release_mutex()
+}
+
 test "a macro gives the state of its last step that has one" {
     let f = fake()
     set_world(f, { mut w => w.state = .Some("Microphone off") })

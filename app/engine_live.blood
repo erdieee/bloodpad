@@ -46,7 +46,7 @@ priv fn has_panicked(c: bloodpad.platform.Control) -> bool { c.lease.count(.Barr
 /// One run, from start to end. Says why it ended. A panic counts more than any error that came with it.
 priv fn run_once(w: Works) -> Health needs {
     bloodpad.core.Pointer, bloodpad.platform.Access, bloodpad.platform.Blocker, bloodpad.platform.Cursor, bloodpad.platform.Gate, bloodpad.platform.Haptics,
-    bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad, std.tasks.Tasks,
+    bloodpad.platform.Keyboard, bloodpad.platform.Machine, bloodpad.platform.Trackpad, std.sys.Clock, std.tasks.Tasks,
 } {
     let (limits, blocks) = w.wanted.with { mut x => (x.settings.limits(), x.settings.blocks_input) }
     let c = bloodpad.platform.Control.new(limits)
@@ -72,11 +72,14 @@ priv fn run_once(w: Works) -> Health needs {
     }
 }
 
+/// How long a hold key may hold the pointer while an action uses it.
+priv const PAD_OFF_NAP_NS: u64 = 5 * MS
+
 /// The part of a run that belongs to the app: passes on new limits, answers actions that want the pad closed, and says when it is over. True if it
 /// told of a panic.
 /// `control` is what this macOS calls the permission for blocking.
 priv fn mind(w: Works, c: bloodpad.platform.Control, remote: bloodpad.session.Remote, closes_before: u64, blocks: bool, control: str) -> bool needs {
-    bloodpad.core.Pointer, bloodpad.platform.Machine, bloodpad.platform.Trackpad,
+    bloodpad.core.Pointer, bloodpad.platform.Machine, bloodpad.platform.Trackpad, std.sys.Clock,
 } {
     w.tell(.Health(.Running))
     let told = false
@@ -85,9 +88,10 @@ priv fn mind(w: Works, c: bloodpad.platform.Control, remote: bloodpad.session.Re
     let closed = closes_before
     while c.is_running() && !w.is_stopping() && !w.again.load(.SeqCst) && !has_panicked(c) {
         // The touch task was drawing all the time: it is done in a moment.
-        w.nap(if picture.is_behind { MS } else { 250 * MS })
+        w.nap(if picture.is_behind { MS } else if w.is_pad_off(std.sys.Clock.now()) { PAD_OFF_NAP_NS } else { 250 * MS })
         let (asked, closes) = w.questions()
-        if closes != closed {
+        // While the pad is off, each new press of a hold key is given up, too.
+        if closes != closed || w.is_pad_off(std.sys.Clock.now()) {
             closed = closes
             // At once, and then the session hears of it, as when a freeze ends by itself: it closes the layer, and opens none before the keys were up.
             c.release()

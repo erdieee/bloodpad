@@ -683,8 +683,8 @@ test "New pad never takes the left Ctrl key by itself" {
 }
 
 test "every action for the Mac can be picked, with its name and a picture of its own" {
-    let names = ["Lock the screen", "Turn the display off", "Dark mode on/off", "Keep the Mac awake on/off", "Screenshot of the whole screen", "Screenshot of an area", "Screenshot and recording bar", "Next desktop", "Previous desktop", "Microphone on/off", "Next sound output"]
-    let keys = ["lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop", "microphone", "sound_output"]
+    let names = ["Lock the screen", "Turn the display off", "Dark mode on/off", "Keep the Mac awake on/off", "Screenshot of the whole screen", "Screenshot of the window", "Screenshot of an area", "Screenshot and recording bar", "Next desktop", "Previous desktop", "Microphone on/off", "Next sound output"]
+    let keys = ["lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_window", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop", "microphone", "sound_output"]
     assert names.len() == MAC.len()
     provide { std.sys.Host } {
         with_state { mut s =>

@@ -60,6 +60,8 @@ priv fn use_mac(key: bloodpad.core.MacKey, awake: Shared<Awake>) -> Option<str> 
         .KeepAwake => return .Some(switch_awake(awake)?)
         .Microphone => return .Some(switch_microphone()?)
         .SoundOutput => return .Some(next_output()?)
+        // It needs a window: `System.find_window` and `System.picture_window`.
+        .ScreenshotWindow => fail bloodpad.actions.Trouble.failed(NO_WINDOW)
         // Those have a shortcut.
         .Screenshot | .ScreenshotArea | .ScreenshotBar | .NextDesktop | .PreviousDesktop => {}
     }

@@ -9,8 +9,8 @@ const USAGE: str = """
            system-check windows PLACE [PLACE ..]
     facts only reads. The others wait 3 seconds first, so that you can go to another app and hold a key.
     KIND is open_app, open_url, open_file, keys, text, media, mac, window, shortcut, applescript or shell.
-    mac takes lock_screen, display_off, dark_mode, keep_awake, screenshot, screenshot_area, screenshot_bar, next_desktop, previous_desktop,
-    microphone or sound_output. keep_awake ends together with system-check.
+    mac takes lock_screen, display_off, dark_mode, keep_awake, screenshot, screenshot_window, screenshot_area, screenshot_bar, next_desktop,
+    previous_desktop, microphone or sound_output. keep_awake ends together with system-check.
     --scripts at the end allows applescript and shell.
     PLACE is a name such as first_third, larger or restore, or one of your own in percent: x,y,width,height such as 0,0,60,100.
     Several are done one after the other with the window in front, one each second.

@@ -169,7 +169,8 @@ test "the page before saving says when others need a newer Bloodpad, and uses th
         on_state { mut s =>
             let line = "Others need Bloodpad 0.3.0 or later for this pad."
             send(mut s, .ShowSaving)
-            assert s.parcel is .Some(_) && !page_text(s).contains("Others need")
+            // The default pad has screenshots.
+            assert s.parcel is .Some(_) && page_text(s).contains(line)
             let mac = "{ mac = \"lock_screen\" }"
             for (action, more, is_new) in [
                 (mac, "", true), ("{ macro = \"m\" }", "[macro.m]\nsteps = [{ if_app = \"a.b\", mac = \"lock_screen\" }]\n", true), ("{ window = \"app_expose\" }", "", false),
@@ -761,7 +762,7 @@ test "the page names every action for the Mac, and asks for no switch" {
     provide { std.sys.Host } {
         on_state { mut s =>
             let text = HEAD.clone()
-            let keys = ["lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop", "microphone", "sound_output"]
+            let keys = ["lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_window", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop", "microphone", "sound_output"]
             for i in 0..keys.len() { text.push(button_text("b$i", "{ mac = \"${keys[i]}\" }")) }
             s.show_opened(std.bytes.of_str(text), "x.toml")
             assert s.message == ""

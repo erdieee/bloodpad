@@ -27,6 +27,13 @@ pub shareable extern service Events {
     fn flags(event: u64) -> u64 = "CGEventGetFlags"
     fn set_number(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField"
     fn number(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField"
+    /// `kind` is a CGEventType, `at` in the coordinates of the displays from their top, and button 0 the left one.
+    fn mouse(source: u64, kind: u32, move at: Pair, button: u32) -> u64 = "CGEventCreateMouseEvent"
+    /// Tells where the pointer is now, through `location`.
+    fn empty(source: u64) -> u64 = "CGEventCreate"
+    fn location(event: u64) -> Pair = "CGEventGetLocation"
+    /// Puts the pointer there without an event. Needs no permission.
+    fn warp(move at: Pair) -> i32 = "CGWarpMouseCursorPosition"
     fn post(tap: u32, event: u64) = "CGEventPost"
     fn retain(object: u64) -> u64 = "CFRetain"
     fn release(object: u64) = "CFRelease"
@@ -163,6 +170,41 @@ priv fn turn_wheel(pixels: i32) needs { Events } fails { bloodpad.actions.Troubl
     if event == 0 { fail bloodpad.actions.Trouble.failed("macOS could not make the event") }
     Events.post(SESSION_TAP, event)
     Events.release(event)
+}
+
+/// `kCGEventLeftMouseDown`, `kCGEventLeftMouseUp` and `kCGEventMouseMoved`
+priv const LEFT_DOWN: u32 = 1
+priv const LEFT_UP: u32 = 2
+priv const MOVED: u32 = 5
+
+/// Not posted yet. The caller releases it. Held keys don't count for it, so it is never a click with Ctrl or Option.
+priv fn mouse_event(kind: u32, at: Pair) -> u64 needs { Events } {
+    let source = new_source()
+    if source == 0 { return 0 }
+    defer Events.release(source)
+    marked(Events.mouse(source, kind, at, 0), 0)
+}
+
+priv fn move_mouse(at: Pair) needs { Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    let event = mouse_event(MOVED, at)
+    if event == 0 { fail bloodpad.actions.Trouble.failed("macOS could not make the event") }
+    Events.post(SESSION_TAP, event)
+    Events.release(event)
+}
+
+priv fn click_mouse(at: Pair) needs { Events } fails { bloodpad.actions.Trouble } {
+    check_posting()?
+    post_both(SESSION_TAP, mouse_event(LEFT_DOWN, at), mouse_event(LEFT_UP, at))?
+}
+
+/// Where the pointer is.
+priv fn pointer_now() -> Option<Pair> needs { Events } {
+    // This event is created here and never posted.
+    let event = Events.empty(0)
+    if event == 0 { return .None }
+    defer Events.release(event)
+    .Some(Events.location(event))
 }
 
 /// `NSEventTypeSystemDefined`, and the subtype of media keys, NX_SUBTYPE_AUX_CONTROL_BUTTONS.

@@ -23,6 +23,14 @@ priv layer WatchingSystem(move r: Shared<Mutex<Rig>>): bloodpad.actions.System n
             _ => .None,
         }
     }
+    fn find_window() -> bloodpad.actions.FrontWindow { bloodpad.actions.FrontWindow { pid: 0, frame: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } } }
+    fn picture_window(window: bloodpad.actions.FrontWindow, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop) {
+        note_seen(r, bloodpad.actions.name_of(.Mac(.ScreenshotWindow)))
+        for _ in 0..1000u64 {
+            if stop.is_on() || !r.with_mutex({ mut x => x.mac_hangs }) { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
     fn is_awake() -> bool { r.with_mutex { mut x => x.awake } }
     fn end_awake() { r.with_mutex { mut x => x.awake = false } }
     fn scroll(pixels: i32) {}
@@ -39,7 +47,7 @@ priv fn note_seen(r: Shared<Mutex<Rig>>, what: str) {
 }
 
 @derive(Copy)
-priv enum PadCase { Closes(bool), Display, KeyNeverUp, Unsure, MacFails, Sleeps, Ends(bool), Awake, AwakeRace(bool), Says, PictureThenLock, Lesson }
+priv enum PadCase { Closes(bool), Display, KeyNeverUp, Unsure, MacFails, Sleeps, Ends(bool), Awake, AwakeRace(bool), Says, PictureThenLock, Lesson, PadOff, PadOffExpires }
 
 /// The app with an open pad and its map on the screen.
 priv fn with_open_pad(case: PadCase) needs {
@@ -85,6 +93,8 @@ priv fn with_open_pad(case: PadCase) needs {
                     .Says => check_says(w, mut s, mut l, r),
                     .PictureThenLock => check_picture_then_lock(w, mut s, mut l, r),
                     .Lesson => check_lesson(w, mut s, mut l, r),
+                    .PadOff => check_pad_off(w, mut s, mut l, r),
+                    .PadOffExpires => check_pad_off_expires(w, mut s, mut l, r),
                 }
             }
             Link.close(move l)
@@ -151,7 +161,7 @@ test "the pointer is free and the screen clear before the screen goes away or a 
 
 priv fn check_closes(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>, in_macro: bool) needs { Desktop, std.sys.Clock, std.sys.Fs } {
     let all = ""
-    for key in [bloodpad.core.MacKey.LockScreen, .Screenshot, .ScreenshotArea, .ScreenshotBar] {
+    for key in [bloodpad.core.MacKey.LockScreen, .Screenshot, .ScreenshotWindow, .ScreenshotArea, .ScreenshotBar] {
         let n = s.outcomes.len()
         w.runner.set_macros([bloodpad.core.Macro { name: "m", timeout_ms: 5000, steps: [.Run(.Mac(key))] }])
         act(w, if in_macro { .Macro("m") } else { .Mac(key) })
@@ -405,6 +415,57 @@ priv fn check_picture_then_lock(w: Works, mut s: State, mut l: Link, r: Shared<M
     assert waited >= 950 * MS && s.overlay.card == .Some(.Note("Microphone off")) && seen(r).contains("mac lock_screen, free") && s.outcomes[0].how is .Ok
 }
 
+test "a hold key that is pressed while a window is photographed opens no pad and holds no pointer, and the next press does" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for case in [PadCase.PadOff, .PadOffExpires] { with_open_pad(case) }
+    }
+}
+
+/// Lets go of the key and presses it again. True if there is no pad and no freeze afterwards. The engine needs a few ms to give one up.
+priv fn opens_nothing(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    hold_key(r, false)
+    let _ = run_main(w, mut s, mut l, r, 60, { _ => false })
+    hold_key(r, true)
+    let _ = run_main(w, mut s, mut l, r, 60, { _ => false })
+    !run_main(w, mut s, mut l, r, 250, { s => is_frozen(r) || s.live.layer is .Some(_) })
+}
+
+priv fn check_pad_off(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    r.with_mutex { mut x => x.mac_hangs = true }
+    act(w, .Mac(.ScreenshotWindow))
+    assert run_main(w, mut s, mut l, r, 1000, { _ => seen(r) == "mac screenshot_window, free, clear" })
+    for _ in 0..3u64 { assert opens_nothing(w, mut s, mut l, r) }
+    assert s.outcomes.is_empty()
+    r.with_mutex { mut x => x.mac_hangs = false }
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > 0 }) && s.outcomes[0].how is .Ok && !w.is_pad_off(std.sys.Clock.now())
+    // The key that is still down opens nothing, and the next press does.
+    assert stays_closed(w, mut s, mut l, r)
+    // Off ends it, too.
+    let n = s.outcomes.len()
+    r.with_mutex { mut x => x.mac_hangs = true }
+    act(w, .Mac(.ScreenshotWindow))
+    assert run_main(w, mut s, mut l, r, 1000, { _ => seen(r).count("screenshot_window") == 2 }) && opens_nothing(w, mut s, mut l, r)
+    w.runner.cancel_all()
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > n && !w.is_pad_off(std.sys.Clock.now()) }) && stays_closed(w, mut s, mut l, r)
+    // The other pictures don't use the pointer: a new press opens the pad while they are still taken.
+    act(w, .Mac(.ScreenshotArea))
+    assert run_main(w, mut s, mut l, r, 1000, { _ => seen(r).ends_with("mac screenshot_area, free, clear") }) && !w.is_pad_off(std.sys.Clock.now())
+    assert stays_closed(w, mut s, mut l, r) && r.with_mutex({ mut x => x.mac_hangs })
+    r.with_mutex { mut x => x.mac_hangs = false }
+}
+
+priv fn check_pad_off_expires(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let closer = w.new_closer()
+    let stop = bloodpad.actions.Stop.new()
+    let from = std.sys.Clock.now()
+    // Nobody ever says that it is over.
+    let is_closed = try { closer.close_pad(false, stop, true, 1200 * MS)? } is .Ok(q) && q.pad_off >= from + 1200 * MS
+    Closer.close(move closer)
+    assert is_closed && !is_frozen(r) && opens_nothing(w, mut s, mut l, r) && w.is_pad_off(std.sys.Clock.now())
+    assert run_main(w, mut s, mut l, r, 1500, { _ => !w.is_pad_off(std.sys.Clock.now()) }) && std.sys.Clock.now() - from >= 1200 * MS
+    assert stays_closed(w, mut s, mut l, r)
+}
+
 /// What a worker gets for a picture. Without `is_hidden`, the main thread is busy.
 priv fn close_for_picture(w: Works, closer: Closer, is_hidden: bool) -> Option<bloodpad.actions.Quiet> needs { std.sys.Clock, std.tasks.Tasks } {
     let stop = bloodpad.actions.Stop.new()
@@ -452,6 +513,34 @@ test "a picture ends only the quiet time that it asked for itself" {
         }
     }
     assert looks == [true, true, true, true, true, true]
+}
+
+test "the time without a pad belongs to one picture, and a picture that is refused has none" {
+    let looks: Vec<bool> = []
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let w = Works.new(s, "/nowhere", "/nowhere", bloodpad.config.Surroundings.read())
+            let closer = w.new_closer()
+            let stop = bloodpad.actions.Stop.new()
+            // The main thread hides no popups, so this is refused after a while.
+            looks.push((try { closer.close_pad(true, stop, true)? }) is .Err(_) && !w.is_pad_off(std.sys.Clock.now()))
+            // An older picture that ends late leaves the time of the newer one alone.
+            let one = (try { closer.close_pad(false, stop, true)? }).ok() ?? bloodpad.actions.Quiet {}
+            let two = (try { closer.close_pad(false, stop, true)? }).ok() ?? bloodpad.actions.Quiet {}
+            closer.end_picture(one, false)
+            looks.push(w.is_pad_off(std.sys.Clock.now()))
+            closer.end_picture(two, true)
+            looks.push(!w.is_pad_off(std.sys.Clock.now()))
+            // What doesn't use the pointer asks for nothing.
+            looks.push((try { closer.close_pad(false, stop)? }) is .Ok(q) && q.pad_off == 0 && !w.is_pad_off(std.sys.Clock.now()))
+            // Stopped before the pad was closed.
+            stop.set(true)
+            looks.push((try { closer.close_pad(false, stop, true)? }) is .Err(_) && !w.is_pad_off(std.sys.Clock.now()))
+            Closer.close(move closer)
+            w.close()
+        }
+    }
+    assert looks == [true, true, true, true, true]
 }
 
 test "a pad that is open counts as hands that are there" {

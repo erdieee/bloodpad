@@ -280,7 +280,7 @@ test "when no worker comes back, what waits is reported" {
 }
 
 test "each action for the Mac asks for the right one, in order with the keys" {
-    let all: [bloodpad.core.MacKey; 11] = [.LockScreen, .DisplayOff, .DarkMode, .KeepAwake, .Screenshot, .ScreenshotArea, .ScreenshotBar, .NextDesktop, .PreviousDesktop, .Microphone, .SoundOutput]
+    let all: [bloodpad.core.MacKey; 12] = [.LockScreen, .DisplayOff, .DarkMode, .KeepAwake, .Screenshot, .ScreenshotWindow, .ScreenshotArea, .ScreenshotBar, .NextDesktop, .PreviousDesktop, .Microphone, .SoundOutput]
     let f = fake()
     provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
         assert with_runner(f, Options {}, { r =>
@@ -291,12 +291,11 @@ test "each action for the Mac asks for the right one, in order with the keys" {
             assert r.submit(.Mac(.Screenshot)) && ended(r) == "mac screenshot: failed, mac is broken"
         })
     }
-    assert asked(f) == "mac lock_screen; mac display_off; mac dark_mode; mac keep_awake; mac screenshot; mac screenshot_area; mac screenshot_bar; mac next_desktop; mac previous_desktop; mac microphone; mac sound_output; mac dark_mode; press 0 0; mac screenshot"
-    // Only the display waits for the hands, so it has more time, and nothing waits for it.
+    assert asked(f) == "mac lock_screen; mac display_off; mac dark_mode; mac keep_awake; mac screenshot; find_window; picture 7 3.0 on 0; mac screenshot_area; mac screenshot_bar; mac next_desktop; mac previous_desktop; mac microphone; mac sound_output; mac dark_mode; press 0 0; mac screenshot"
+    // Only the display waits for the hands, so it has more time, and nothing waits for it. A picture of a window has several steps.
     for key in all {
-        if key is .DisplayOff { assert lane_of(.Mac(key)) is .Free && limit_of(.Mac(key), Options {}) == 8 * SECOND } else {
-            assert lane_of(.Mac(key)) is .Input && limit_of(.Mac(key), Options {}) == 2 * SECOND
-        }
+        assert lane_of(.Mac(key)) == (if key is .DisplayOff { .Free } else { .Input })
+        assert limit_of(.Mac(key), Options {}) == (if key is .DisplayOff | .ScreenshotWindow { 8 * SECOND } else { 2 * SECOND })
     }
     f.release_mutex()
 }

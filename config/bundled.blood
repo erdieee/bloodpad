@@ -31,7 +31,9 @@ hold = "left_option"
 #    |    previous    |   play_pause   |      next      |
 #    +------------+---+----------------+---+------------+
 #    | brightness |      draw a shape      |   volume   |
-#    +------------+------------------------+------------+
+#    |            +------------+-----------+            |
+#    |            | screenshot |  window   |            |
+#    +------------+------------+-----------+------------+
 #
 # The sliders go on up to the top edge, under the outer buttons: there, a tap is for the button and a slide
 # for the slider. Of two buttons in one place the last one written counts, and of two sliders too.
@@ -78,7 +80,19 @@ action = { media = "next" }
 # Middle: draw a shape.
 [layer.media.zone.draw_here]
 kind = "draw"
-rect = [0.2, 0.2, 0.6, 0.8]
+rect = [0.2, 0.2, 0.6, 0.6]
+
+# Bottom row: a picture of the whole screen, or only of the window in front.
+
+[layer.media.zone.screenshot]
+kind = "button"
+rect = [0.2, 0.82, 0.3, 0.18]
+action = { mac = "screenshot" }
+
+[layer.media.zone.screenshot_window]
+kind = "button"
+rect = [0.5, 0.82, 0.3, 0.18]
+action = { mac = "screenshot_window" }
 
 # What each shape does. An action is one of:
 #   { open_app = "Safari" }        { open_url = "https://..." }     { open_file = "~/notes.txt" }
@@ -88,8 +102,8 @@ rect = [0.2, 0.2, 0.6, 0.8]
 # applescript and shell do nothing until you turn scripts on in the settings (scripts = true in settings.toml).
 #
 # mac can be:
-#   lock_screen, display_off, dark_mode (on or off), keep_awake (on or off), screenshot (the whole screen), screenshot_area,
-#   screenshot_bar, next_desktop, previous_desktop, microphone (on or off) or sound_output (the next one).
+#   lock_screen, display_off, dark_mode (on or off), keep_awake (on or off), screenshot (the whole screen), screenshot_window,
+#   screenshot_area, screenshot_bar, next_desktop, previous_desktop, microphone (on or off) or sound_output (the next one).
 #
 # window can be:
 #   left_half, centre_half, right_half, top_half, bottom_half, top_left, top_right, bottom_left, bottom_right,
@@ -235,7 +249,9 @@ fn layout(mut pad: Pad) {
         media.button_with("play_pause", rect(0.33, 0.0, 0.34, 0.18), .{ press: .Light }) { ctx => ctx.media("play_pause") }
         media.button("next", rect(0.67, 0.0, 0.33, 0.18)) { ctx => ctx.media("next") }
 
-        media.draw_area(rect(0.2, 0.2, 0.6, 0.8))
+        media.draw_area(rect(0.2, 0.2, 0.6, 0.6))
+        media.button("screenshot", rect(0.2, 0.82, 0.3, 0.18)) { ctx => ctx.mac("screenshot") }
+        media.button("screenshot_window", rect(0.5, 0.82, 0.3, 0.18)) { ctx => ctx.mac("screenshot_window") }
         media.shape("circle") { ctx => ctx.open_app("Safari") }
         media.shape("check") { ctx => ctx.run_macro("new_note") }
         media.shape("square") { ctx => ctx.run_macro("side_by_side") }
@@ -599,7 +615,8 @@ pub enum MediaKey { Previous, PlayPause, Next, Mute, VolumeUp, VolumeDown }
 @derive(Copy, Eq, std.Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum MacKey {
-    LockScreen, DisplayOff, DarkMode, KeepAwake, Screenshot, ScreenshotArea, ScreenshotBar, NextDesktop, PreviousDesktop, Microphone, SoundOutput,
+    LockScreen, DisplayOff, DarkMode, KeepAwake, Screenshot, ScreenshotWindow, ScreenshotArea, ScreenshotBar, NextDesktop, PreviousDesktop, Microphone,
+    SoundOutput,
 }
 
 /// One thing Bloodpad can do. `Callback` only comes from config.blood.

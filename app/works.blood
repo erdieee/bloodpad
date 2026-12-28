@@ -465,7 +465,9 @@ pub layer ConfigCalls(move files: Shared<bloodpad.config.Live>, move front: Shar
     defer release_orders(move orders)
     let closer: Closer = move closes
     defer Closer.close(move closer)
-    fn close_pad(for_picture: bool, stop: bloodpad.actions.Stop) -> bloodpad.actions.Quiet fails { bloodpad.actions.Trouble } { closer.close_pad(for_picture, stop)? }
+    fn close_pad(for_picture: bool, uses_pointer: bool, longest_ns: u64, stop: bloodpad.actions.Stop) -> bloodpad.actions.Quiet fails { bloodpad.actions.Trouble } {
+        closer.close_pad(for_picture, stop, uses_pointer, longest_ns)?
+    }
     fn end_picture(quiet: bloodpad.actions.Quiet, is_coming: bool) { closer.end_picture(quiet, is_coming) }
     fn hands() -> bloodpad.actions.Hands { closer.hands() }
     fn call(id: str) fails { bloodpad.actions.Trouble } {

@@ -22,7 +22,8 @@ pub enum MediaKey { Previous, PlayPause, Next, Mute, VolumeUp, VolumeDown }
 @derive(Copy, Eq, std.Show, std.Json)
 @std.Json(rename_all: "snake_case")
 pub enum MacKey {
-    LockScreen, DisplayOff, DarkMode, KeepAwake, Screenshot, ScreenshotArea, ScreenshotBar, NextDesktop, PreviousDesktop, Microphone, SoundOutput,
+    LockScreen, DisplayOff, DarkMode, KeepAwake, Screenshot, ScreenshotWindow, ScreenshotArea, ScreenshotBar, NextDesktop, PreviousDesktop, Microphone,
+    SoundOutput,
 }
 
 /// One thing Bloodpad can do. `Callback` only comes from config.blood.

@@ -7,7 +7,7 @@ priv const FILE_CHOICES: [(str, bloodpad.core.Action, str); 3] = [
     ("Apps and files", .OpenUrl("https://www.apple.com"), "url link address internet browser web page"),
     ("Apps and files", .OpenFile("~/Downloads"), "document finder"),
 ]
-priv const CHOICES: [(str, bloodpad.core.Action, str); 22] = [
+priv const CHOICES: [(str, bloodpad.core.Action, str); 23] = [
     ("Mac", .Mac(.LockScreen), "password"),
     ("Mac", .Mac(.DisplayOff), "sleep screen monitor"),
     ("Mac", .Mac(.DarkMode), "light appearance night"),
@@ -26,6 +26,7 @@ priv const CHOICES: [(str, bloodpad.core.Action, str); 22] = [
     ("Sound and music", .Mac(.Microphone), "mute mic call"),
     ("Sound and music", .Mac(.SoundOutput), "headphones speakers airpods audio device"),
     ("Screenshots", .Mac(.Screenshot), "capture picture photo"),
+    ("Screenshots", .Mac(.ScreenshotWindow), "capture picture photo active front"),
     ("Screenshots", .Mac(.ScreenshotArea), "capture picture photo part selection"),
     ("Screenshots", .Mac(.ScreenshotBar), "capture picture photo video record"),
     ("Keys and text", .Keys("cmd+c"), "shortcut keyboard hotkey"),

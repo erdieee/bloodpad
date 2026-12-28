@@ -1,0 +1,499 @@
+/// The picture of a window, on a pretend Mac whose clock only moves here. Nothing is pressed or clicked, and the pointer is never touched: events are
+/// made but not posted.
+namespace bloodpad.system
+
+priv const APP: i32 = 7
+priv const OWN_PID: i32 = 1
+priv const TOOL_PID: i32 = 40
+priv const TOOL_APP: i32 = 41
+/// A program that nobody knows.
+priv const STRANGER: i32 = 9
+priv const EVERYTHING: bloodpad.core.Rect = bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1500.0, h: 1000.0 }
+priv const AT: bloodpad.core.Rect = bloodpad.core.Rect { x: 100.0, y: 100.0, w: 600.0, h: 400.0 }
+/// Where the pointer is at first.
+priv const HOME: Pair = Pair { x: 900.0, y: 50.0 }
+priv const MS: u64 = 1_000_000
+
+priv struct Scene2 {
+    /// What was pressed, moved and clicked, in order, each with its time in ms.
+    log: Vec<(str, u64)> = [],
+    now: u64 = 0,
+    front: i32 = APP,
+    window: Option<Focused> = .Some(Focused { frame: AT }),
+    /// From front to back, without the tool.
+    shown: Vec<Shown> = [Shown { pid: APP, layer: 0, frame: AT }],
+    pointer: Pair = HOME,
+    /// The window of the tool, how long after the shortcut it opens, and how long after the click it goes.
+    tool: Shown = Shown { pid: TOOL_PID, layer: 2000, frame: EVERYTHING, owner: .Tool },
+    opens_ms: u64 = 200,
+    goes_ms: u64 = 300,
+    /// When it opens and goes.
+    opens_at: u64 = std.u64.MAX,
+    goes_at: u64 = std.u64.MAX,
+    settings: str = "",
+    /// A window of another app over everything opens then.
+    covered_at: u64 = std.u64.MAX,
+    /// The step that macOS refuses: the beginning of what `log` would have.
+    broken: str = "",
+    /// macOS doesn't say which windows there are, from this time on.
+    blind_at: u64 = std.u64.MAX,
+    /// What is on the screen once the pad has closed, if that is something else.
+    later: Option<Vec<Shown>> = .None,
+    /// Off or the time limit comes then.
+    stop_at: u64 = std.u64.MAX,
+    /// Space, Esc and clicks that went to the app in front, because the tool wasn't there or didn't take keys yet.
+    strays: u64 = 0,
+}
+
+priv fn drop_scene(move s: Shared<Mutex<Scene2>>) { Shared.release_mutex(move s) }
+
+priv fn drop_stop(move s: Shared<bloodpad.actions.Stop>) { Shared.release(move s) }
+
+/// After this it takes keys.
+priv const WAKES_NS: u64 = 80 * MS
+
+priv fn takes_keys(m: Scene2) -> bool { is_open(m) && m.now >= m.opens_at.saturating_add(WAKES_NS) }
+
+priv fn is_open(m: Scene2) -> bool { m.now >= m.opens_at && m.now < m.goes_at }
+
+/// Writes it down, or refuses it.
+priv fn step(s: Shared<Mutex<Scene2>>, what: str) fails { bloodpad.actions.Trouble } {
+    let fits = s.with_mutex({ mut m =>
+        if !m.broken.is_empty() && what.starts_with(m.broken) { false } else {
+            m.log.push((what.clone(), m.now / MS))
+            true
+        }
+    })
+    if !fits { fail bloodpad.actions.Trouble.failed("macOS said no") }
+}
+
+priv fn place_words(at: Pair) -> str { "${at.x.to_i64()},${at.y.to_i64()}" }
+
+/// Its time is the only one there is. It also turns `stop` on.
+priv layer Clock.Set(move from: Shared<Mutex<Scene2>>, move off: Shared<bloodpad.actions.Stop>): std.sys.Clock {
+    let s: Shared<Mutex<Scene2>> = move from
+    defer drop_scene(move s)
+    let stop: Shared<bloodpad.actions.Stop> = move off
+    defer drop_stop(move stop)
+    fn now() -> u64 { s.with_mutex({ mut m => m.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(t: std.time.Duration) {
+        let ends = s.with_mutex({ mut m =>
+            m.now += t.ns.to_u64()
+            m.now >= m.stop_at
+        })
+        if ends { stop.with { x => x.set(true) } }
+    }
+}
+
+priv layer Shots.Fake(move from: Shared<Mutex<Scene2>>): Shots {
+    let s: Shared<Mutex<Scene2>> = move from
+    defer drop_scene(move s)
+    fn front() -> i32 { s.with_mutex({ mut m => m.front }) }
+    fn own() -> i32 { OWN_PID }
+    fn focused(pid: i32) -> Focused fails { bloodpad.actions.Trouble } {
+        let .Some(w) = s.with_mutex({ mut m => if pid == m.front { m.window } else { Option<Focused>.None } }) else { fail bloodpad.actions.Trouble.refused(NO_WINDOW) }
+        w
+    }
+    fn shown() -> Option<Vec<Shown>> {
+        s.with_mutex({ mut m =>
+            if m.now >= m.blind_at { Option<Vec<Shown>>.None } else {
+                let out: Vec<Shown> = if is_open(m) { [m.tool] } else { [] }
+                if m.now >= m.covered_at { out.push(Shown { pid: STRANGER, layer: 25, frame: EVERYTHING }) }
+                for w in m.shown { out.push(w) }
+                .Some(out)
+            }
+        })
+    }
+    fn program(pid: i32) -> str { if pid == STRANGER { "/usr/libexec/newshot" } else { "" } }
+    fn pointer() -> Option<Pair> { s.with_mutex({ mut m => if m.broken == "pointer" { Option<Pair>.None } else { .Some(m.pointer) } }) }
+    fn move_to(at: Pair) fails { bloodpad.actions.Trouble } {
+        step(s, "move ${place_words(at)}")?
+        s.with_mutex({ mut m => m.pointer = at })
+    }
+    fn click(at: Pair) fails { bloodpad.actions.Trouble } {
+        step(s, "click ${place_words(at)}")?
+        s.with_mutex({ mut m => if takes_keys(m) { m.goes_at = m.now.saturating_add(m.goes_ms.saturating_mul(MS)) } else { m.strays += 1 } })
+    }
+    fn put_back(at: Pair) {
+        s.with_mutex({ mut m =>
+            m.log.push(("back ${place_words(at)}", m.now / MS))
+            m.pointer = at
+        })
+    }
+}
+
+priv layer Switches.Set(move from: Shared<Mutex<Scene2>>): Switches needs { Plists } {
+    let s: Shared<Mutex<Scene2>> = move from
+    defer drop_scene(move s)
+    fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble } {
+        step(s, "press ${stroke.code} ${stroke.flags}")?
+        s.with_mutex({ mut m =>
+            if stroke != SPACE && stroke != ESCAPE { m.opens_at = m.now.saturating_add(m.opens_ms.saturating_mul(MS)) } else if !takes_keys(m) {
+                m.strays += 1
+            } else if stroke == ESCAPE { m.goes_at = m.now }
+        })
+    }
+    fn find(library: std.ffi.CStr, name: std.ffi.CStr) -> u64 { 0 }
+    fn lock(f: u64) -> i32 { 1 }
+    fn is_dark(f: u64) -> bool { false }
+    fn set_dark(f: u64, dark: bool) {}
+    fn shortcuts() -> u64 { plist(s.with_mutex({ mut m => m.settings.clone() })) }
+    fn hold() -> u32 { 0 }
+    fn let_go(id: u32) {}
+}
+
+priv fn laptop() -> Vec<bloodpad.actions.Screen> { [bloodpad.actions.Screen { full: EVERYTHING, free: EVERYTHING }] }
+
+/// How one picture went: the reason if there is none, what was done, each with its time, and the pretend Mac afterwards.
+priv struct Take { reason: str, how: bloodpad.actions.How, log: Vec<(str, u64)>, mac: Scene2 }
+
+priv fn Take.did(t: Take) -> str { std.text.join([what.clone() for (what, _) in t.log], "; ") }
+
+/// Both halves of the action.
+priv fn take(m: Scene2, screens: Vec<bloodpad.actions.Screen>) -> Take needs { Cf, Plists } {
+    let s = Shared.new_mutex(m.clone())
+    let stop = Shared.new(bloodpad.actions.Stop.new())
+    if m.stop_at == 0 { stop.with { x => x.set(true) } }
+    let done = provide { Clock.Set(s.share(), stop.share()), Shots.Fake(s.share()), Switches.Set(s.share()) } { stop.with { x => try both_halves(s, screens, x) } }
+    let after = s.with_mutex { mut m => m.clone() }
+    drop_scene(move s)
+    Shared.release(move stop)
+    let (reason, how) = match done {
+        .Ok(_) => ("", bloodpad.actions.How.Ok),
+        .Err(t) => (t.reason.clone(), t.how),
+    }
+    Take { reason, how, log: after.log.clone(), mac: after }
+}
+
+priv fn both_halves(s: Shared<Mutex<Scene2>>, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop) needs { Cf, Shots, Switches, std.sys.Clock } fails {
+    bloodpad.actions.Trouble,
+} {
+    let window = find_front()?
+    s.with_mutex { mut m => if m.later is .Some(now) { m.shown = now.clone() } }
+    take_window(window, screens, stop)?
+}
+
+/// Whatever happened: the pointer is where it was, and no key or click went to the app in front.
+priv fn is_harmless(t: Take) -> bool { t.mac.pointer.x == HOME.x && t.mac.pointer.y == HOME.y && t.mac.strays == 0 }
+
+/// And the tool is gone.
+priv fn is_tidy(t: Take) -> bool { is_harmless(t) && !is_open(t.mac) }
+
+priv const OPENS: str = "press 21 1179648"
+priv const ALL: str = "press 21 1179648; press 49 0; move 400,300; click 400,300; back 900,50"
+
+test "a picture of a window is the shortcut, Space, and a click on the window, and then the pointer goes back" {
+    provide { Cf, Plists } {
+        let t = take(Scene2 {}, laptop())
+        assert t.reason == "" && t.how == .Ok && t.did() == ALL && is_tidy(t)
+        let at = [ms for (_, ms) in t.log]
+        // The tool is there after 200 ms. Each step waits for the one before, and nothing takes much longer than it has to.
+        assert at[0] == 0 && at[1] >= 300 && at[1] < 345 && at[2] - at[1] == 150 && at[3] - at[2] == 150 && at[4] - at[3] >= 300 && at[4] - at[3] < 325
+        // Space and Esc have no modifier keys.
+        assert SPACE.flags == 0 && ESCAPE.flags == 0
+    }
+}
+
+test "the user's own shortcut is pressed, and one that is turned off is refused as ever" {
+    provide { Cf, Plists } {
+        let own = take(Scene2 { settings: for_all(entry("<true/>", [whole(53), whole(23), whole(786432)])) }, laptop())
+        assert own.reason == "" && own.did() == ALL.replace(OPENS, "press 23 786432")
+        let off = take(Scene2 { settings: for_all("<dict><key>enabled</key><false/></dict>") }, laptop())
+        assert off.how == .Refused && off.reason == "this shortcut is turned off: turn it on in System Settings, Keyboard, Keyboard Shortcuts, Screenshots" && off.log.is_empty()
+    }
+}
+
+test "without a window that can be seen, nothing is pressed" {
+    provide { Cf, Plists } {
+        for (m, reason) in [
+            (Scene2 { window: .None }, NO_WINDOW), (Scene2 { window: .Some(Focused { frame: AT, is_minimised: true }) }, IN_DOCK),
+            (Scene2 { window: .Some(Focused { frame: bloodpad.core.Rect { w: 0.0, ..AT } }) }, NO_WINDOW), (Scene2 { front: OWN_PID }, OWN_WINDOW),
+            // It isn't on this desktop, or it is another window of the same app, or of another app in the same place.
+            (Scene2 { shown: [] }, COVERED), (Scene2 { shown: [Shown { pid: APP, layer: 0, frame: bloodpad.core.Rect { x: 110.0, ..AT } }] }, COVERED),
+            (Scene2 { shown: [Shown { pid: 8, layer: 0, frame: AT }] }, COVERED),
+            // Another one lies over all of it.
+            (Scene2 { shown: [Shown { pid: 8, layer: 0, frame: AT }, Shown { pid: APP, layer: 0, frame: AT }] }, COVERED),
+            (Scene2 { shown: [Shown { pid: 8, layer: 0, frame: EVERYTHING }, Shown { pid: APP, layer: 0, frame: AT }] }, COVERED),
+        ] {
+            let t = take(m, laptop())
+            assert t.reason == reason && t.how == .Refused && t.log.is_empty() && is_tidy(t)
+        }
+        let (early, blind) = (take(Scene2 {}, []), take(Scene2 { blind_at: 0 }, laptop()))
+        assert early.reason.contains("where the displays are") && early.how == .Failed && early.log.is_empty()
+        assert blind.reason == NO_LIST && blind.how == .Failed && blind.log.is_empty()
+        // It moved or was covered while the pad closed.
+        let moved = take(Scene2 { later: .Some([Shown { pid: APP, layer: 0, frame: bloodpad.core.Rect { x: 400.0, ..AT } }]) }, laptop())
+        let hidden = take(Scene2 { later: .Some([Shown { pid: 8, layer: 0, frame: EVERYTHING }, Shown { pid: APP, layer: 0, frame: AT }]) }, laptop())
+        assert moved.reason == COVERED && moved.log.is_empty() && hidden.reason == COVERED && hidden.log.is_empty()
+    }
+}
+
+priv fn click_of(t: Take) -> str { std.text.join([what.clone() for (what, _) in t.log if what.starts_with("click")], "; ") }
+
+/// A window of another app.
+priv fn over(layer: i64, x: f64, y: f64, w: f64, h: f64) -> Shown { Shown { pid: 8, layer, frame: bloodpad.core.Rect { x, y, w, h } } }
+
+test "a click goes where the window really is the one in front" {
+    let own = Shown { pid: APP, layer: 0, frame: AT }
+    provide { Cf, Plists } {
+        for (above, want) in [
+            // Only the middle, then the whole middle row, then all but the lower right corner.
+            (over(0, 390.0, 290.0, 20.0, 20.0), "click 280,300"), (over(0, 0.0, 290.0, 1500.0, 20.0), "click 400,220"), (over(3, 0.0, 0.0, 1500.0, 450.0), "click 400,460"),
+            // A palette counts like any other window. What is as large as the display lets clicks through, unless it is a normal window.
+            (over(3, 390.0, 290.0, 20.0, 20.0), "click 280,300"), (over(20, 0.0, 0.0, 1500.0, 1000.0), "click 400,300"), (over(24, 0.0, 0.0, 1500.0, 33.0), "click 400,300"),
+        ] {
+            let t = take(Scene2 { shown: [above, own] }, laptop())
+            assert t.reason == "" && click_of(t) == want && is_tidy(t)
+            // What lies below doesn't matter.
+            assert click_of(take(Scene2 { shown: [own, above] }, laptop())) == "click 400,300"
+        }
+        // The window has a sheet or a second window of its own app over it.
+        let sheet = take(Scene2 { shown: [Shown { pid: APP, layer: 0, frame: bloodpad.core.Rect { x: 300.0, y: 100.0, w: 200.0, h: 250.0 } }, own] }, laptop())
+        assert click_of(sheet) == "click 280,300"
+        // Rounding is no difference, and the middle may be on no display.
+        assert click_of(take(Scene2 { shown: [Shown { frame: bloodpad.core.Rect { x: 100.5, ..AT }, ..own }] }, laptop())) == "click 400,300"
+        let edge = bloodpad.core.Rect { x: 1250.0, ..AT }
+        assert click_of(take(Scene2 { window: .Some(Focused { frame: edge }), shown: [Shown { frame: edge, ..own }] }, laptop())) == "click 1430,300"
+        let gone = bloodpad.core.Rect { x: 1600.0, ..AT }
+        assert take(Scene2 { window: .Some(Focused { frame: gone }), shown: [Shown { frame: gone, ..own }] }, laptop()).reason == COVERED
+        // The Dock can't be seen in the list, so the places beside it come first, and the others are for a window that has none.
+        let dock: Vec<bloodpad.actions.Screen> = [bloodpad.actions.Screen { full: EVERYTHING, free: bloodpad.core.Rect { x: 0.0, y: 33.0, w: 1500.0, h: 867.0 } }]
+        let low = bloodpad.core.Rect { x: 100.0, y: 700.0, w: 600.0, h: 400.0 }
+        let mine = Shown { frame: low, ..own }
+        assert click_of(take(Scene2 { window: .Some(Focused { frame: low }), shown: [mine] }, dock)) == "click 400,820"
+        assert take(Scene2 { window: .Some(Focused { frame: low }), shown: [over(0, 0.0, 700.0, 1500.0, 200.0), mine] }, dock).reason == COVERED
+        let under = bloodpad.core.Rect { x: 100.0, y: 900.0, w: 600.0, h: 80.0 }
+        assert click_of(take(Scene2 { window: .Some(Focused { frame: under }), shown: [Shown { frame: under, ..own }] }, dock)) == "click 400,940"
+        // On a display left of the main one.
+        let left = bloodpad.core.Rect { x: -900.0, ..AT }
+        let two = laptop()
+        two.push(bloodpad.actions.Screen { full: bloodpad.core.Rect { x: -1500.0, ..EVERYTHING }, free: EVERYTHING })
+        assert click_of(take(Scene2 { window: .Some(Focused { frame: left }), shown: [Shown { frame: left, ..own }] }, two)) == "click -600,300"
+    }
+}
+
+test "when the tool never opens there is no Space, no click and no Esc" {
+    let never = std.u64.MAX
+    let corner = bloodpad.core.Rect { x: 1200.0, y: 850.0, w: 250.0, h: 130.0 }
+    let own = Shown { pid: APP, layer: 0, frame: AT }
+    provide { Cf, Plists } {
+        for m in [
+            Scene2 { opens_ms: never },
+            // The small picture that is left from the last time is not the tool, whether it is new, there already, or moves.
+            Scene2 { tool: Shown { pid: TOOL_APP, layer: 25, frame: corner, owner: .ToolApp } },
+            Scene2 { opens_ms: never, shown: [Shown { pid: TOOL_APP, layer: 25, frame: EVERYTHING, owner: .ToolApp }, own] },
+            // Neither is a tool that was there before.
+            Scene2 { shown: [Shown { pid: TOOL_PID, layer: 2000, frame: EVERYTHING, owner: .Tool }, own] },
+            Scene2 { tool: Shown { pid: TOOL_PID, layer: 25, frame: bloodpad.core.Rect { x: 20.0, ..corner }, owner: .Tool }, shown: [Shown { pid: TOOL_PID, layer: 25, frame: corner, owner: .Tool }, own] },
+            // Another app that opens just then.
+            Scene2 { tool: Shown { pid: STRANGER, layer: 0, frame: EVERYTHING } }, Scene2 { tool: Shown { pid: STRANGER, layer: 25, frame: corner } }, Scene2 { blind_at: 1 },
+        ] {
+            let t = take(m, laptop())
+            assert t.reason == NOT_OPEN && t.how == .Failed && t.did() == OPENS && is_harmless(t)
+            assert t.mac.now >= 1200 * MS && t.mac.now < 1250 * MS
+        }
+        // One that covers the display under a name that is not known: it is ended, and the message names it.
+        for (pid, words) in [(STRANGER, "This opened: /usr/libexec/newshot"), (10, "This opened: a program without a name")] {
+            let t = take(Scene2 { tool: Shown { pid, layer: 2000, frame: EVERYTHING } }, laptop())
+            assert t.reason.ends_with(words) && t.how == .Failed && t.did() == "$OPENS; press 53 0" && is_tidy(t)
+        }
+        // By its app, it has to be as large as the display.
+        assert take(Scene2 { tool: Shown { pid: TOOL_APP, layer: 25, frame: EVERYTHING, owner: .ToolApp } }, laptop()).did() == ALL
+        // One that is slow is waited for.
+        assert take(Scene2 { opens_ms: 1150 }, laptop()).did() == ALL
+    }
+}
+
+test "a tool that closes too early gets no click, and Esc doesn't go to the app in front" {
+    provide { Cf, Plists } {
+        // Before Space, and before the click: the user pressed Esc.
+        for (goes_at, did) in [(250 * MS, OPENS), (400 * MS, "$OPENS; press 49 0; move 400,300; back 900,50")] {
+            let t = take(Scene2 { goes_at }, laptop())
+            assert t.reason == CLOSED && t.did() == did && is_tidy(t)
+        }
+        // Another app covers the display just then. That is not the tool.
+        let covered = take(Scene2 { goes_at: 250 * MS, covered_at: 210 * MS }, laptop())
+        assert covered.reason == CLOSED && covered.did() == OPENS && is_tidy(covered)
+        // macOS doesn't say whether it is gone: no Esc without knowing who gets it.
+        let blind = take(Scene2 { blind_at: 400 * MS }, laptop())
+        assert blind.reason == CLOSED && blind.did() == "$OPENS; press 49 0; move 400,300; back 900,50" && is_harmless(blind) && blind.mac.now < 1250 * MS
+    }
+}
+
+test "a tool that doesn't go after the click is ended, and that is an error" {
+    provide { Cf, Plists } {
+        let t = take(Scene2 { goes_ms: std.u64.MAX }, laptop())
+        assert t.reason == STILL_OPEN && t.how == .Failed && t.did() == ALL.replace("back", "press 53 0; back") && is_tidy(t)
+        let waited = t.log[4].1 - t.log[3].1
+        assert waited >= 1500 && waited < 1550
+        assert take(Scene2 { goes_ms: 1450 }, laptop()).reason == ""
+    }
+}
+
+test "when macOS refuses a step, the tool is ended and the pointer goes back" {
+    provide { Cf, Plists } {
+        for (broken, did) in [
+            ("press 21", ""), ("press 49", "$OPENS; press 53 0"), ("move", "$OPENS; press 49 0; press 53 0; back 900,50"),
+            ("click", "$OPENS; press 49 0; move 400,300; press 53 0; back 900,50"),
+        ] {
+            let t = take(Scene2 { broken: broken.clone() }, laptop())
+            assert t.reason == "macOS said no" && t.did() == did && is_tidy(t)
+        }
+        let lost = take(Scene2 { broken: "pointer" }, laptop())
+        assert lost.reason == NO_POINTER && lost.did() == "$OPENS; press 49 0; press 53 0" && is_tidy(lost)
+        // Even Esc is refused. The pointer goes back all the same.
+        let stuck = take(Scene2 { broken: "press 53", goes_ms: std.u64.MAX }, laptop())
+        assert stuck.reason == STILL_OPEN && stuck.did() == ALL
+    }
+}
+
+test "Off and the time limit end it at any moment: nothing more is pressed, the tool goes, and the pointer is back" {
+    provide { Cf, Plists } {
+        let whole = take(Scene2 {}, laptop())
+        let end = whole.log[4].1
+        // What may have been done by then, without tidying up.
+        let steps = whole.log.clone()
+        for ms in 0..(end + 100) {
+            if ms % 7 != 0 { continue }
+            let t = take(Scene2 { stop_at: ms * MS }, laptop())
+            if t.reason == "" {
+                assert ms + 40 > end && t.did() == ALL
+                continue
+            }
+            assert t.reason == "stopped" && is_tidy(t)
+            let done = [what.clone() for (what, _) in t.log]
+            let own = [what.clone() for what in done if what != "press 53 0" && !what.starts_with("back")]
+            assert own == [steps[i].0.clone() for i in 0..own.len()]
+            // Everything was done before the stop, at most one look later. Only a tool that is just opening gets its Esc once it takes keys.
+            for (_, at) in t.log { assert at <= std.num.max(ms, 320) + 20 }
+            let has_moved = done.any({ x => x.starts_with("move") })
+            assert done.any({ x => x.starts_with("back") }) == has_moved
+            // Esc comes before that, unless the tool went by itself in the last moment.
+            assert own.is_empty() || done[own.len()] == "press 53 0" || (own.len() == 4 && ms + 20 >= end)
+        }
+        // It opens long after the stop, but in the time that it has anyway.
+        let late = take(Scene2 { stop_at: 100 * MS, opens_ms: 1150 }, laptop())
+        assert late.reason == "stopped" && late.did() == "$OPENS; press 53 0" && is_tidy(late) && late.log[1].1 >= 1250 && late.log[1].1 < 1300
+        // The same, but under a name that is not known.
+        let other = take(Scene2 { stop_at: 100 * MS, tool: Shown { pid: STRANGER, layer: 2000, frame: EVERYTHING } }, laptop())
+        assert other.reason == "stopped" && other.did() == "$OPENS; press 53 0" && is_tidy(other)
+        // It never opens, or macOS doesn't say.
+        for m in [Scene2 { stop_at: 100 * MS, opens_ms: std.u64.MAX }, Scene2 { stop_at: 100 * MS, blind_at: 50 * MS }] {
+            let t = take(m, laptop())
+            assert t.reason == "stopped" && t.did() == OPENS && is_harmless(t) && t.mac.now >= 1200 * MS && t.mac.now < 1250 * MS
+        }
+        // Before anything, nothing is pressed at all.
+        let early = take(Scene2 { stop_at: 0 }, laptop())
+        assert early.reason == "stopped" && early.log.is_empty()
+    }
+}
+
+test "the time limit of the action is longer than its slowest way" {
+    // Four answers of the app, the pad that closes in 0.65 s, and the waits, each of which may end one look later.
+    let look = LOOK_TOOL_MS.to_u64() * MS
+    let slowest = 4 * ANSWER_NS + 650 * MS + OPEN_NS + READY_NS + 2 * FOLLOW_NS + DONE_NS + 5 * look
+    // Without a tool, tidying up looks for it once more, and gives one that comes in the last moment time to take Esc.
+    assert OPEN_NS + READY_NS + 3 * look < OPEN_NS + READY_NS + 2 * FOLLOW_NS + DONE_NS
+    assert slowest + 1000 * MS < bloodpad.actions.WINDOW_PICTURE_NS && bloodpad.actions.WINDOW_PICTURE_NS <= 8000 * MS
+}
+
+test "the events of the pointer have our mark, no keys, and the place" {
+    provide { AppKit, EventReader, Events } {
+        for (kind, held) in [(MOVED, 5u64), (LEFT_DOWN, 1), (LEFT_UP, 2)] {
+            let event = mouse_event(kind, Pair { x: 321.0, y: 45.0 })
+            // `NSEventType` has the numbers of `CGEventType`. Field 3 is `kCGMouseEventButtonNumber`, and 45 the state of the source.
+            assert event != 0 && kind_of(event) == held && Events.flags(event) == 0 && Events.number(event, USER_DATA) == EVENT_MARK
+            assert Events.number(event, 3) == 0 && Events.number(event, 45) != 0 && Events.number(event, 45) != 1
+            let at = Events.location(event)
+            assert at.x == 321.0 && at.y == 45.0
+            Events.release(event)
+        }
+        for stroke in [SPACE, ESCAPE] {
+            let (down, up) = key_events(stroke)
+            for event in [down, up] {
+                assert Events.flags(event) == 0 && Events.number(event, USER_DATA) == EVENT_MARK && Events.number(event, 9) == stroke.code.to_i64()
+                Events.release(event)
+            }
+        }
+    }
+}
+
+priv fn a_window(pid: str, layer: i64, name: str, box: str) -> str {
+    "<dict><key>kCGWindowOwnerPID</key>$pid<key>kCGWindowLayer</key><integer>$layer</integer>$name<key>kCGWindowBounds</key>$box</dict>"
+}
+
+priv fn owned_by(name: str) -> str { "<key>kCGWindowOwnerName</key><string>$name</string>" }
+
+test "the list of windows is read without titles, and what makes no sense is left out" {
+    let bounds = "<dict><key>X</key><real>1.5</real><key>Y</key><integer>-2</integer><key>Width</key><integer>30</integer><key>Height</key><integer>40</integer></dict>"
+    let all: Vec<str> = [
+        a_window("<integer>5</integer>", 0, owned_by("Safari"), bounds), a_window("<integer>6</integer>", 2000, owned_by("screencapture"), bounds),
+        a_window("<integer>7</integer>", 25, owned_by("screencaptureui"), bounds), a_window("<integer>8</integer>", 25, owned_by("Screenshot"), bounds),
+        a_window("<integer>9</integer>", -5, "", bounds), a_window("<string>x</string>", 0, "", bounds), a_window("<integer>9</integer>", 0, "", "<string>x</string>"), "<string>x</string>",
+    ]
+    provide { Ax, Cf, Plists } {
+        let list = plist("<array>${std.text.join(all, "")}</array>")
+        let got = read_shown(list)
+        Cf.release(list)
+        let frame = bloodpad.core.Rect { x: 1.5, y: -2.0, w: 30.0, h: 40.0 }
+        assert got == [
+            Shown { pid: 5, layer: 0, frame }, Shown { pid: 6, layer: 2000, frame, owner: .Tool }, Shown { pid: 7, layer: 25, frame, owner: .ToolApp },
+            Shown { pid: 8, layer: 25, frame, owner: .ToolApp }, Shown { pid: 9, layer: -5, frame },
+        ]
+        let odd = plist("<dict/>")
+        assert read_shown(odd).is_empty()
+        Cf.release(odd)
+    }
+}
+
+test "the tool is known by its program, too, because macOS translates the name of its app" {
+    provide { Ax } {
+        assert owner_by("/usr/sbin/screencapture") is .Tool && owner_by("/System/Library/CoreServices/screencaptureui.app/Contents/MacOS/screencaptureui") is .ToolApp
+        for other in ["", "/usr/sbin/screencapture2", "/tmp/usr/sbin/screencapture", "/Applications/Screenshot.app/Contents/MacOS/Screenshot"] { assert owner_by(other) is .Other }
+        // Reads only which program this test is, and one that can't be there.
+        assert program_of(Ax.own_pid()).starts_with("/") && program_of(-1) == ""
+    }
+}
+
+/// An app that answers with these errors, or with a window at 10,20 of 300 by 200.
+priv layer Elements.App(window_error: i32, frame_error: i32, minimised: bool): Elements needs { Ax, Cf, Plists } {
+    fn ask(call: Call) -> Answer {
+        if is_called(call, "AXFocusedWindow") { return if window_error == 0 { Answer { error: 0, value: Cf.retain(call.element) } } else { Answer { error: window_error } } }
+        if frame_error != 0 { return Answer { error: frame_error } }
+        if is_called(call, "AXPosition") { return Answer { error: 0, value: Ax.new_pair(POINT, Pair { x: 10.0, y: 20.0 }) } }
+        if is_called(call, "AXSize") { return Answer { error: 0, value: Ax.new_pair(SIZE, Pair { x: 300.0, y: 200.0 }) } }
+        if is_called(call, "AXMinimized") && minimised { return Answer { error: 0, value: true_object() } }
+        Answer { error: -25205 }
+    }
+}
+
+priv fn is_called(call: Call, name: str) -> bool needs { Cf } {
+    let key = Cf.string(0, name, UTF8, false)
+    defer Cf.release(key)
+    Cf.is_equal(call.name, key)
+}
+
+priv fn true_object() -> u64 needs { Cf, Plists } {
+    let list = plist("<array><true/></array>")
+    defer Cf.release(list)
+    Cf.retain(Cf.at(list, 0))
+}
+
+priv fn asked_app(window_error: i32, frame_error: i32, minimised: bool) -> Result<Focused, bloodpad.actions.Trouble> needs { Ax, Cf, Plists } {
+    provide { Elements.App(window_error, frame_error, minimised) } { try read_focused(OWN_PID) }
+}
+
+test "what an app says about its window, or doesn't" {
+    provide { Ax, Cf, Plists } {
+        let frame = bloodpad.core.Rect { x: 10.0, y: 20.0, w: 300.0, h: 200.0 }
+        assert asked_app(0, 0, false) is .Ok(w) && w == Focused { frame }
+        assert asked_app(0, 0, true) is .Ok(w) && w == Focused { frame, is_minimised: true }
+        // kAXErrorNoValue and kAXErrorAttributeUnsupported
+        for error in [-25212i32, -25205] { assert asked_app(error, 0, false) is .Err(t) && t.reason == NO_WINDOW && t.how == .Refused }
+        assert asked_app(-25204, 0, false) is .Err(t) && t.reason == "the app did not answer"
+        assert asked_app(-25211, 0, false) is .Err(t) && t.reason == NEEDS_ACCESS
+        assert asked_app(0, -25204, false) is .Err(t) && t.reason == "the app did not answer"
+    }
+}

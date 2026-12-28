@@ -26,9 +26,9 @@ priv const CONTROLS: [str; 5] = ["volume", "brightness", "scroll", "zoom", "keys
 /// In percent.
 priv const OWN_PLACE: [str; 4] = ["x", "y", "width", "height"]
 priv const MEDIA: [str; 6] = ["previous", "play_pause", "next", "mute", "volume_up", "volume_down"]
-priv const MAC: [str; 11] = [
-    "lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_area", "screenshot_bar", "next_desktop", "previous_desktop",
-    "microphone", "sound_output",
+priv const MAC: [str; 12] = [
+    "lock_screen", "display_off", "dark_mode", "keep_awake", "screenshot", "screenshot_window", "screenshot_area", "screenshot_bar", "next_desktop",
+    "previous_desktop", "microphone", "sound_output",
 ]
 
 priv fn has(list: [str], name: str) -> bool {

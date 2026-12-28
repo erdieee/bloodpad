@@ -121,9 +121,9 @@ test "every ready-made pad and the default one come back as they were" {
     let text = pad_text(l, "media")?
     let p = pad_of(text)?
     assert p.layer == l.layers[0] && p.macros == l.macros
-    // The apps stay at home, and nothing but the first line is a comment.
-    assert text.starts_with("# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n\nversion = 1\n\n[layer.media]\n")
-    assert !text.contains("safari") && text.count("#") == 1
+    // The apps stay at home, and nothing but the first two lines is a comment.
+    assert text.starts_with("# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n# It needs Bloodpad 0.3.0 or later.\n\nversion = 1\n\n[layer.media]\n")
+    assert !text.contains("safari") && text.count("#") == 2
 }
 
 test "a pad with every action and every setting comes back as it was" {
@@ -221,7 +221,7 @@ test "the contents list everything the pad can do" {
 test "the contents are in order, with the steps of a macro in place" {
     let l = layout_of(default_layout_text())?
     let items = pad_of(pad_text(l, "media")?)?.contents()
-    assert [i.place.clone() for i in items].view_of()[..7].to_vec() == ["brightness", "volume", "previous", "play_pause", "next", "circle", "check"]
+    assert [i.place.clone() for i in items].view_of()[..9].to_vec() == ["brightness", "volume", "previous", "play_pause", "next", "screenshot", "screenshot_window", "circle", "check"]
     let note = [i.clone() for i in items if i.place == "check"]
     assert note == [
         PadItem { place: "check", way: .Draw, deed: .OpenApp, value: "Notes", in_macro: "new_note", step: 1 },
@@ -459,7 +459,7 @@ test "a pad file says that it needs a newer Bloodpad, only when it has an action
     let mac = bloodpad.core.Action.Mac(.LockScreen)
     for (action, step, is_new) in [
         (mac.clone(), bloodpad.core.Step.Wait(5), true), (runs("m"), .Run(mac.clone()), true), (runs("m"), .IfApp { app: "a.b", action: mac.clone() }, true),
-        (.Window("app_expose"), .Wait(5), false), (runs("m"), .Run(.Media(.Next)), false),
+        (.Mac(.ScreenshotWindow), .Wait(5), true), (runs("m"), .Run(.Mac(.ScreenshotWindow)), true), (.Window("app_expose"), .Wait(5), false), (runs("m"), .Run(.Media(.Next)), false),
     ] {
         let l = layout_with([button("a", action)], if action is .Macro(_) { [steps("m", [.Wait(5), step.clone()])] } else { [] })
         let text = pad_text(l, "p")?

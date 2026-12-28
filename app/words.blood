@@ -15,6 +15,7 @@ pub fn label(name: str) -> str {
     match name {
         "play_pause" => "Play / pause",
         "undo_redo" => "Undo / redo",
+        "screenshot_window" => "Window shot",
         _ => pretty(name),
     }
 }
@@ -46,13 +47,13 @@ pub const PRESSES: [bloodpad.core.Press; 3] = [.Any, .Light, .Firm]
 pub const PRESS_NAMES: [str; 3] = ["Any", "Light tap", "Firm press"]
 pub const MEDIA: [bloodpad.core.MediaKey; 6] = [.PlayPause, .Previous, .Next, .Mute, .VolumeUp, .VolumeDown]
 pub const MEDIA_NAMES: [str; 6] = ["Play or pause", "Previous track", "Next track", "Mute", "Volume up", "Volume down"]
-pub const MAC: [bloodpad.core.MacKey; 11] = [
-    .LockScreen, .DisplayOff, .DarkMode, .KeepAwake, .Screenshot, .ScreenshotArea, .ScreenshotBar, .NextDesktop, .PreviousDesktop, .Microphone,
-    .SoundOutput,
+pub const MAC: [bloodpad.core.MacKey; 12] = [
+    .LockScreen, .DisplayOff, .DarkMode, .KeepAwake, .Screenshot, .ScreenshotWindow, .ScreenshotArea, .ScreenshotBar, .NextDesktop, .PreviousDesktop,
+    .Microphone, .SoundOutput,
 ]
-pub const MAC_NAMES: [str; 11] = [
+pub const MAC_NAMES: [str; 12] = [
     "Lock the screen", "Turn the display off", "Dark mode on/off", "Keep the Mac awake on/off", "Screenshot of the whole screen",
-    "Screenshot of an area", "Screenshot and recording bar", "Next desktop", "Previous desktop", "Microphone on/off",
+    "Screenshot of the window", "Screenshot of an area", "Screenshot and recording bar", "Next desktop", "Previous desktop", "Microphone on/off",
     "Next sound output",
 ]
 

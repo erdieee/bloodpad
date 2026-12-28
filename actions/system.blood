@@ -68,6 +68,17 @@ pub struct Screen {
     pub free: bloodpad.core.Rect,
 }
 
+/// The window that is used now, for a picture of it.
+@derive(Copy, Eq, std.Show)
+pub struct FrontWindow {
+    /// The process id of its app.
+    pub pid: i32,
+    pub frame: bloodpad.core.Rect,
+}
+
+/// How long `MacKey.ScreenshotWindow` may take: to ask the app, to close the pad, and for the Mac's own way to take the picture.
+pub const WINDOW_PICTURE_NS: u64 = 8 * SECOND
+
 /// What only the main thread may ask macOS for. `bloodpad.system` reads it, and `Runner.set_desk` takes it.
 pub struct Desk { pub keys: KeyMap, pub screens: Vec<Screen> }
 
@@ -79,6 +90,11 @@ pub shareable service System {
     fn media(key: bloodpad.core.MediaKey) fails { Trouble }
     /// Gives the new state, such as "Microphone off", if there is one to show.
     fn mac(key: bloodpad.core.MacKey) -> Option<str> fails { Trouble }
+    /// The first half of `MacKey.ScreenshotWindow`, which never comes to `mac`. It only reads, so the pad may still be open.
+    fn find_window() -> FrontWindow fails { Trouble } { fail Trouble.refused("no picture of a window can be taken") }
+    /// The second half: takes the picture. The pointer goes to the window for a moment, and is back when this ends, however it ends.
+    /// Ends soon when `stop` is on.
+    fn picture_window(window: FrontWindow, screens: Vec<Screen>, stop: Stop) fails { Trouble } { fail Trouble.refused("no picture of a window can be taken") }
     /// Whether `MacKey.KeepAwake` is on. Neither this nor `end_awake` waits for a running action.
     fn is_awake() -> bool { false }
     /// Turns it off. Does nothing if it isn't on.
@@ -103,9 +119,9 @@ pub shareable service System {
     fn run(program: Program, stop: Stop) -> Ended fails { Trouble }
 }
 
-/// The time without popups that one picture asked for, and the one that was there before.
+/// The time without popups that one picture asked for, and the one that was there before. And the time without a pad, or 0.
 @derive(Copy, Eq, std.Show)
-pub struct Quiet { pub until: u64 = 0, pub before: u64 = 0 }
+pub struct Quiet { pub until: u64 = 0, pub before: u64 = 0, pub pad_off: u64 = 0 }
 
 /// What the hands do now, as far as the app knows.
 @derive(Copy, Eq, std.Show)
@@ -122,7 +138,9 @@ pub shareable service Callbacks {
     fn call(id: str) fails { Trouble }
     /// Closes the open pad as if another key had been pressed: the pointer is free, and no pad opens before all hold keys were up. Fails if that
     /// can't be confirmed soon, or for a picture if a popup may still be on the screen. Then nothing may be done.
-    fn close_pad(for_picture: bool, stop: Stop) -> Quiet fails { Trouble } { Quiet {} }
+    /// `longest_ns` is how long popups stay away at most, if `end_picture` never comes. If the picture `uses_pointer`, no pad opens in that time, either:
+    /// it would hold the pointer.
+    fn close_pad(for_picture: bool, uses_pointer: bool, longest_ns: u64, stop: Stop) -> Quiet fails { Trouble } { Quiet {} }
     /// After `close_pad` for a picture, with what that gave: whether macOS will take one. Popups may come back, at once or a moment later.
     fn end_picture(quiet: Quiet, is_coming: bool) {}
     fn hands() -> Hands { Hands {} }

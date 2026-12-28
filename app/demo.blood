@@ -39,6 +39,8 @@ priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.Syste
             if x.awake { "The Mac stays awake" } else { "The Mac may sleep again" }
         }))
     }
+    fn find_window() -> bloodpad.actions.FrontWindow { bloodpad.actions.FrontWindow { pid: 0, frame: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } } }
+    fn picture_window(window: bloodpad.actions.FrontWindow, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop) { count(p) }
     fn is_awake() -> bool { p.with_mutex { mut x => x.awake } }
     fn end_awake() { p.with_mutex { mut x => x.awake = false } }
     fn scroll(pixels: i32) { count(p) }

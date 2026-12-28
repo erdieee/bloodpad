@@ -20,12 +20,15 @@ pub struct Closing {
     priv hidden: Atomic<u64>,
     /// No popups before this time.
     priv quiet_until: Atomic<u64>,
+    /// No pad before this time: an action uses the pointer.
+    priv pad_off_until: Atomic<u64>,
 }
 
 pub fn Closing.new() -> Shared<Closing> {
     Shared.new(Closing {
         asked: Atomic.new<u64>(0), answered: Atomic.new<u64>(0), closes: Atomic.new<u64>(0), is_running: Atomic.new<bool>(false), is_open: Atomic.new<bool>(false),
         is_busy: Atomic.new<bool>(false), sleeps: Atomic.new<u64>(0), hides: Atomic.new<u64>(0), hidden: Atomic.new<u64>(0), quiet_until: Atomic.new<u64>(0),
+        pad_off_until: Atomic.new<u64>(0),
     })
 }
 
@@ -33,8 +36,6 @@ pub fn Closing.new() -> Shared<Closing> {
 priv const CLOSE_NS: u64 = 600 * MS
 /// Three frames at 60 Hz: a hidden window may still be in the one that is on the screen.
 priv const FRAMES_MS: i64 = 50
-/// How long popups stay away if the action never says that it is over. More than it may take.
-priv const PICTURE_NS: u64 = 3000 * MS
 /// macOS takes the picture a moment after its shortcut was pressed.
 priv const AFTER_PICTURE_NS: u64 = 1000 * MS
 
@@ -84,6 +85,9 @@ fn Works.hides(w: Works) -> u64 { w.closing.with { x => x.hides.load(.SeqCst) } 
 fn Works.tell_hidden(w: Works, hides: u64) { w.closing.with { x => x.hidden.store(hides, .SeqCst) } }
 fn Works.is_quiet(w: Works, now: u64) -> bool { w.closing.with { x => now < x.quiet_until.load(.SeqCst) } }
 
+/// Whether the run has to keep the pad closed. That ends by itself, whatever the action does.
+fn Works.is_pad_off(w: Works, now: u64) -> bool { w.closing.with { x => now < x.pad_off_until.load(.SeqCst) } }
+
 /// The worker's end.
 pub struct Closer { priv shared: Shared<Closing>, priv engine: std.sync.Sink<u8>, priv main: std.sync.Sink<u8> }
 
@@ -124,12 +128,31 @@ priv fn Closer.end_quiet(c: Closer, quiet: bloodpad.actions.Quiet, until: u64) {
     let _ = c.shared.with { x => x.quiet_until.compare_exchange(quiet.until, until, .SeqCst, .SeqCst).1 }
 }
 
-/// For `Callbacks.close_pad`. The popups count only for a picture: the screen may be locked under one.
-pub fn Closer.close_pad(c: Closer, for_picture: bool, stop: bloodpad.actions.Stop) -> bloodpad.actions.Quiet needs { std.sys.Clock } fails {
-    bloodpad.actions.Trouble,
-} {
+/// No pad until then. The number tells whose time it is.
+priv fn Closer.begin_pad_off(c: Closer, until: u64) -> u64 {
+    c.shared.with { x =>
+        let own = until
+        loop {
+            let before = x.pad_off_until.load(.SeqCst)
+            own = std.num.max(until, before + 1)
+            if x.pad_off_until.compare_exchange(before, own, .SeqCst, .SeqCst).1 { break }
+        }
+        own
+    }
+}
+
+/// Only its own time, as with the popups.
+priv fn Closer.end_pad_off(c: Closer, own: u64) { if own != 0 { let _ = c.shared.with { x => x.pad_off_until.compare_exchange(own, 0, .SeqCst, .SeqCst).1 } } }
+
+/// For `Callbacks.close_pad`. The popups count only for a picture: the screen may be locked under one. They stay away for `longest_ns` if nobody says
+/// that the picture is over, and so does the pad if the picture `uses_pointer`.
+pub fn Closer.close_pad(c: Closer, for_picture: bool, stop: bloodpad.actions.Stop, uses_pointer: bool = false, longest_ns: u64 = 3_000_000_000) -> bloodpad.actions.Quiet needs {
+    std.sys.Clock,
+} fails { bloodpad.actions.Trouble } {
     let from = std.sys.Clock.now()
-    let quiet = if for_picture { c.begin_quiet(from + PICTURE_NS) } else { bloodpad.actions.Quiet {} }
+    let quiet = if for_picture { c.begin_quiet(from + longest_ns) } else { bloodpad.actions.Quiet {} }
+    // Before the question, which wakes the run.
+    if uses_pointer { quiet.pad_off = c.begin_pad_off(from + longest_ns) }
     let _ = c.shared.with { x => x.closes.fetch_add(1, .SeqCst) }
     // 0 is always done already.
     let hides = if for_picture { c.shared.with { x => x.hides.fetch_add(1, .SeqCst) + 1 } } else { 0 }
@@ -145,6 +168,7 @@ pub fn Closer.close_pad(c: Closer, for_picture: bool, stop: bloodpad.actions.Sto
         if !(closed && hidden) { std.sys.Clock.sleep(std.time.millis(2)) }
     }
     let is_stopped = stop.is_on()
+    if is_stopped || !(closed && hidden) { c.end_pad_off(quiet.pad_off) }
     if for_picture && (is_stopped || !(closed && hidden)) { c.end_quiet(quiet, quiet.before) }
     if is_stopped { fail bloodpad.actions.Trouble.failed("stopped") }
     if !closed { fail bloodpad.actions.Trouble.refused("the pad didn't close, so nothing was done") }
@@ -154,6 +178,7 @@ pub fn Closer.close_pad(c: Closer, for_picture: bool, stop: bloodpad.actions.Sto
 }
 
 pub fn Closer.end_picture(c: Closer, quiet: bloodpad.actions.Quiet, is_coming: bool) needs { std.sys.Clock } {
+    c.end_pad_off(quiet.pad_off)
     // One more than the time from before, so that the end of that picture doesn't shorten this one's.
     c.end_quiet(quiet, if is_coming { std.num.max(std.sys.Clock.now() + AFTER_PICTURE_NS, quiet.before + 1) } else { quiet.before })
 }

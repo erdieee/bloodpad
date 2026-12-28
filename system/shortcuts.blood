@@ -22,6 +22,8 @@ priv fn shortcut_of(key: bloodpad.core.MacKey) -> Option<MacShortcut> {
         .ScreenshotBar => .Some(MacShortcut { id: "184", usual: bloodpad.actions.Stroke { code: 23, flags: shot }, page: "Screenshots" })
         .PreviousDesktop => .Some(MacShortcut { id: "79", usual: bloodpad.actions.Stroke { code: LEFT_ARROW, flags: turn }, page: "Mission Control" })
         .NextDesktop => .Some(MacShortcut { id: "81", usual: bloodpad.actions.Stroke { code: RIGHT_ARROW, flags: turn }, page: "Mission Control" })
+        // It begins like the one for an area: `take_window`.
+        .ScreenshotWindow => .None
         .LockScreen | .DisplayOff | .DarkMode | .KeepAwake | .Microphone | .SoundOutput => .None
     }
 }

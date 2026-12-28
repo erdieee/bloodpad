@@ -14,7 +14,9 @@ fn layout(mut pad: Pad) {
         media.button_with("play_pause", rect(0.33, 0.0, 0.34, 0.18), .{ press: .Light }) { ctx => ctx.media("play_pause") }
         media.button("next", rect(0.67, 0.0, 0.33, 0.18)) { ctx => ctx.media("next") }
 
-        media.draw_area(rect(0.2, 0.2, 0.6, 0.8))
+        media.draw_area(rect(0.2, 0.2, 0.6, 0.6))
+        media.button("screenshot", rect(0.2, 0.82, 0.3, 0.18)) { ctx => ctx.mac("screenshot") }
+        media.button("screenshot_window", rect(0.5, 0.82, 0.3, 0.18)) { ctx => ctx.mac("screenshot_window") }
         media.shape("circle") { ctx => ctx.open_app("Safari") }
         media.shape("check") { ctx => ctx.run_macro("new_note") }
         media.shape("square") { ctx => ctx.run_macro("side_by_side") }

@@ -35,6 +35,9 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 | One list with search for all actions, instead of a menu for the kind and one for the rest | Nobody has to know that "Mute" is a media key before finding it |
 | Mission Control, App Exposé and Show Desktop stay window places in the files, though the list has them under Mac | Layouts from before 0.3.0 go on working, and there is one way to write each |
 | Screenshots and desktops press the user's own shortcuts from System Settings | `screencapture` would need the permission to record the screen. A shortcut that is turned off there is refused, with the reason |
+| A picture of one window is the shortcut for an area, Space, and a click on the window. Space and the click only come once the screenshot tool of macOS has a window on the screen | It is the only way without the permission to record the screen. Without the tool, the app in front would get the space and the click. For the same reason, Esc after an error only comes while the tool is there |
+| While a window is photographed, a hold key opens no pad, for at most 9 s | The pad would hold the pointer or pull it away before the click |
+| That picture is refused when other windows cover every place where Bloodpad would click | macOS photographs the window under the pointer, and that would be another one |
 | The microphone is only turned off with a real mute, and refused if it has none | Level 0 is not silence: on the built-in microphone it is only -12 dB, and somebody may rely on "off" |
 | Actions for the Mac need no switch such as **Allow scripts**, and no further confirmation in a pad from a file | They run no code and type no text. The page before adding a pad names each of them |
 | Before a lock, display off or a screenshot the pad closes, and if that can't be confirmed, nothing is done | The pointer must not be held on a locked Mac, and Bloodpad's popups don't belong in a picture |
@@ -80,6 +83,14 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 - For a window of Bloodpad itself, `AXUIElementSetAttributeValue` runs AppKit on the calling thread, and AppKit stops the app when that isn't the main
   thread. So the main thread makes every Accessibility call on an own window (`system/own_windows.blood`).
 - An overlay that is kept hidden shows about 1 ms after a request, and after 10 ms if it is opened each time.
+
+### Screenshots
+
+- The shortcut for an area starts the program `screencapture`, which lets the user choose and ends after the picture. The app `screencaptureui` then shows
+  the small picture in the corner for about 5 s. That is from the log of macOS 27.2.1. Bloodpad knows the tool by these names
+  or their paths, because macOS translates the name of the app (`system/window_picture.blood`).
+- `CGWindowListCopyWindowInfo` gives the owner, layer and place of each window without a permission. Only the titles need one, and Bloodpad never reads them.
+- The Dock has a window on layer 20 that is as large as the display and can't be seen.
 
 ### Permissions
 

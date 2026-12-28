@@ -26,6 +26,7 @@ priv fn limit_of(action: bloodpad.core.Action, options: Options) -> u64 {
         .Media(_) => 2 * SECOND
         // To close the pad, to wait for the hands, and for macOS.
         .Mac(.DisplayOff) => 8 * SECOND
+        .Mac(.ScreenshotWindow) => WINDOW_PICTURE_NS
         .Mac(_) => 2 * SECOND
         .Callback(_) => 2 * SECOND
         .Window(_) | .WindowAt { .. } => 5 * SECOND
@@ -195,14 +196,23 @@ priv const HANDS_AWAY_NS: u64 = 300_000_000
 /// After this the display is turned off all the same, if the hands were never seen away: the key-up may have been missed.
 priv const LONGEST_HANDS_NS: u64 = 5 * SECOND
 
+/// How long popups stay away for a picture, if nobody ever says that it is over. More than it may take.
+priv const PICTURE_NS: u64 = 3 * SECOND
+
 /// An action that takes the screen away or takes a picture of it first closes the pad.
-priv fn use_mac(key: bloodpad.core.MacKey, stop: Stop) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
-    let is_picture = key is .Screenshot | .ScreenshotArea | .ScreenshotBar
-    let quiet = if is_picture || key is .LockScreen | .DisplayOff { Callbacks.close_pad(is_picture, stop)? } else { Quiet {} }
+priv fn use_mac(key: bloodpad.core.MacKey, screens: Vec<Screen>, stop: Stop) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+    // Without a window there is no picture, and then the pad can stay open.
+    let window: Option<FrontWindow> = if key is .ScreenshotWindow { .Some(System.find_window()?) } else { .None }
+    let is_picture = key is .Screenshot | .ScreenshotWindow | .ScreenshotArea | .ScreenshotBar
+    let longest = if window is .Some(_) { WINDOW_PICTURE_NS + SECOND } else { PICTURE_NS }
+    let quiet = if is_picture || key is .LockScreen | .DisplayOff { Callbacks.close_pad(is_picture, window is .Some(_), longest, stop)? } else { Quiet {} }
     let done = try {
         if key is .DisplayOff { wait_for_hands(stop)? }
         check_stop(stop)?
-        System.mac(key)?
+        if window is .Some(w) {
+            System.picture_window(w, screens, stop)?
+            Option<str>.None
+        } else { System.mac(key)? }
     }
     if is_picture { Callbacks.end_picture(quiet, done is .Ok(_)) }
     // Off or the time limit came meanwhile.
@@ -229,7 +239,7 @@ priv fn wait_for_hands(stop: Stop) needs { Callbacks, std.sys.Clock } fails { Tr
         if hands.sleeps != sleeps { fail Trouble.failed("the Mac slept in the meantime, so the display was left on") }
         if hands.is_busy && now.saturating_sub(from) >= LONGEST_HANDS_NS {
             if was_away { fail Trouble.failed("the trackpad was used again, so the display was left on") }
-            let _ = Callbacks.close_pad(false, stop)?
+            let _ = Callbacks.close_pad(false, false, PICTURE_NS, stop)?
             return
         }
         if !hands.is_busy { was_away = true }

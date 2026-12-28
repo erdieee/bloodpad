@@ -18,6 +18,8 @@ Package {
             "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
             // only the tests: what a finished event says
             "data1", "eventWithCGEvent:", "subtype", "type",
+            // the pointer, for the picture of a window
+            "CGEventCreate", "CGEventCreateMouseEvent", "CGEventGetLocation", "CGWarpMouseCursorPosition",
             // volume and brightness
             "AudioObjectGetPropertyData", "AudioObjectGetPropertyDataSize", "AudioObjectIsPropertySettable", "AudioObjectSetPropertyData",
             "CGDisplayIsBuiltin", "CGGetOnlineDisplayList",
@@ -26,6 +28,7 @@ Package {
             "AXUIElementPerformAction",
             "AXUIElementSetAttributeValue", "AXUIElementSetMessagingTimeout", "AXValueCreate", "AXValueGetValue",
             "CFBooleanGetTypeID", "CFBooleanGetValue", "CFEqual", "CFGetTypeID", "CFStringCreateWithBytes", "getpgid", "getpid",
+            "CGRectMakeWithDictionaryRepresentation", "CGWindowListCopyWindowInfo", "proc_pidpath",
             // the main thread, for Bloodpad's own windows
             "bp_system_open_letter", "_dispatch_main_q", "dispatch_async_f",
             // the user's shortcuts, and keeping the Mac awake

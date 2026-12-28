@@ -140,7 +140,7 @@ priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) -> Op
             }
         }
         .Media(key) => System.media(key)?
-        .Mac(key) => return use_mac(key, stop)?
+        .Mac(key) => return use_mac(key, screens, stop)?
         .Arrange(place) => System.place(place, screens)?
         .Start { first, second, problem, script } => {
             if script && !allows_scripts(r) { fail Trouble.refused(SCRIPTS_OFF) }

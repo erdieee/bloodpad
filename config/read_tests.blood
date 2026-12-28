@@ -12,12 +12,28 @@ test "the default layout reads into the model" {
     let l = r.layout
     assert r.hints.is_empty() && l.problems().is_empty()
     assert l.layers.len() == 1 && l.layers[0].hold == [bloodpad.core.Modifier.LeftOption]
-    assert l.layers[0].zones.len() == 6 && l.layers[0].shapes.len() == 4
+    assert l.layers[0].zones.len() == 8 && l.layers[0].shapes.len() == 4
     assert l.layers[0].zones[1].name == "volume" && l.layers[0].zones[1].step == 0.02
     assert l.layers[0].shapes[0].shape == "circle" && l.layers[0].shapes[0].action == bloodpad.core.Action.OpenApp("Safari")
     assert l.macros.len() == 3 && l.macros[0].steps.len() == 3 && l.apps[0].layers[0].remove == ["next"]
     assert l.unknown_shapes(bloodpad.core.ShapeSet.new([]).names().view_of()).is_empty()
     assert std.json.decode<bloodpad.core.Layout>(std.json.encode(l))? == l
+}
+
+test "the default layout has both screenshots, and no two zones for the same touch" {
+    let l = read_layout(default_layout_text(), LAYOUT_TOML)?.layout
+    let zones = l.layers[0].zones.clone()
+    for (name, key) in [("screenshot", bloodpad.core.MacKey.Screenshot), ("screenshot_window", .ScreenshotWindow)] {
+        assert zones.find_index({ z => z.name == name }) is .Some(i) && zones[i].kind is .Button && zones[i].action == .Some(.Mac(key))
+    }
+    // The outer buttons of the top row lie over the sliders on purpose: a tap and a slide are two things.
+    for i in 0..zones.len() {
+        for k in 0..i {
+            let (a, b) = (zones[i].rect, zones[k].rect)
+            let share = a.x + 0.001 < b.x + b.w && b.x + 0.001 < a.x + a.w && a.y + 0.001 < b.y + b.h && b.y + 0.001 < a.y + a.h
+            assert !share || (zones[i].kind is .Button && zones[k].kind is .Slider && zones[i].rect.y == 0.0)
+        }
+    }
 }
 
 test "the macros of the default layout touch no other app than they mean" {
@@ -60,7 +76,7 @@ test "each mistake gets its line and a plain reason" {
     for (from, to, want) in [
         ("hold = \"left_option\"", "hold = \"left_option", "no closing quote"),
         ("kind = \"draw\"", "kind \"draw\"", "should be an ="),
-        ("0.6, 0.8]", "0.6 0.8]", "needs a comma"),
+        ("0.6, 0.6]", "0.6 0.6]", "needs a comma"),
         ("controls = \"volume\"", "controls = volume", "needs quotes around it"),
         ("fine = true", "fine = True", "small letters"),
         ("[macro.new_note]", "[macro.new_note", "needs a ] at its end"),
@@ -90,7 +106,7 @@ test "each mistake gets its line and a plain reason" {
     }
     assert first_reason(text.replace(rect, "")).contains("rect")
     assert first_reason(text.replace("hold = \"left_option\"", "")).contains("hold")
-    assert first_reason(text.replace("0.6, 0.8]", "0.6, 0.8")).starts_with("layout.toml:")
+    assert first_reason(text.replace("0.6, 0.6]", "0.6, 0.6")).starts_with("layout.toml:")
     assert first_reason("").starts_with("layout.toml") && first_reason("[[[[").starts_with("layout.toml")
 }
 
@@ -192,6 +208,16 @@ test "the default top row takes taps from corner to corner, and slides still go 
             }
         }
     }
+    // The bottom row, and the drawing area above it. It ends where the row begins, and the sliders go down to the edge.
+    for (name, xs) in [("screenshot", [0.21f64, 0.35, 0.49]), ("screenshot_window", [0.51, 0.65, 0.79])] {
+        for x in xs {
+            for y in [0.83f64, 0.9, 0.99] {
+                let at = bloodpad.core.Point { x, y }
+                let got = outcome(at, at)?
+                assert got.contains(" press $name ") && !got.contains(" slide ") && !got.contains(" stroke ")
+            }
+        }
+    }
     for (name, x) in [("brightness", 0.03f64), ("volume", 0.95)] {
         let got = outcome(bloodpad.core.Point { x, y: 0.05 }, bloodpad.core.Point { x, y: 0.5 })?
         assert got.contains(" slide $name ") && !got.contains(" press ")
@@ -207,7 +233,7 @@ test "window places are checked, also in what config.blood gives" {
     assert (try check_foreign([], l)) is .Err(e) && e.problems[0].reason.contains("\"nowhere\"")
     let sliders = read_layout(rich_text(), LAYOUT_TOML)?.layout
     check_foreign([], sliders)?
-    sliders.layers[0].zones[6].down = .Some("lefft")
+    sliders.layers[0].zones[8].down = .Some("lefft")
     assert (try check_foreign([], sliders)) is .Err(e) && e.problems[0].reason.contains("zone.seek.down: there is no key called \"lefft\"")
 }
 
@@ -243,7 +269,7 @@ test "a slider that presses keys, a double tap and a long press" {
     let zones = r.layout.layers[0].zones.clone()
     let next = zones[4].clone()
     assert next.name == "next" && next.double == .Some(.Keys("cmd+t")) && next.long == .Some(.Macro("new_note"))
-    let seek = zones[6].clone()
+    let seek = zones[8].clone()
     assert seek.controls == .Some(.Keys) && seek.up == .Some("right") && seek.down == .Some("left") && seek.step == 0.05 && !seek.fine
     assert std.json.decode<bloodpad.core.Layout>(std.json.encode(r.layout))? == r.layout
     // An app changes any of it.

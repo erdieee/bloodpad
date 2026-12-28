@@ -16,6 +16,12 @@ pub shareable extern service Ax {
     fn own_pid() -> i32 = "getpid"
     /// Not of the Accessibility API: -1 if there is no such process any more.
     fn process_group(pid: i32) -> i32 = "getpgid"
+    /// Neither are these two. An array with a dictionary for each window, from front to back. The caller releases it. Without the permission to
+    /// record the screen, only the titles are missing.
+    fn windows(options: u32, beside: u32) -> u64 = "CGWindowListCopyWindowInfo"
+    fn window_box(bounds: u64, mut out: Box4) -> bool = "CGRectMakeWithDictionaryRepresentation"
+    /// Which program a process runs. Needs no permission, either. The number of bytes, or 0 if there is no such process.
+    fn program(pid: i32, @ptr mut out: [u8], room: u32) -> i32 = "proc_pidpath"
 }
 
 pub shareable extern service Cf {

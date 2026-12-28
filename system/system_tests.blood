@@ -272,9 +272,9 @@ test "the command line" {
     assert parse_args(["do", "window", "first_third"]) == .Some(.Do { action: .Window("first_third"), scripts: false })
     assert parse_args(["windows", "larger", "0,0,60,100", "restore"]) == .Some(.Windows([.Window("larger"), .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 }, .Window("restore")]))
     assert parse_args(["do", "keys", "cmd+c"]) == .Some(.Do { action: .Keys("cmd+c"), scripts: false })
-    let mac: [(str, bloodpad.core.MacKey); 11] = [
+    let mac: [(str, bloodpad.core.MacKey); 12] = [
         ("lock_screen", .LockScreen), ("display_off", .DisplayOff), ("dark_mode", .DarkMode), ("keep_awake", .KeepAwake), ("screenshot", .Screenshot),
-        ("screenshot_area", .ScreenshotArea), ("screenshot_bar", .ScreenshotBar), ("next_desktop", .NextDesktop),
+        ("screenshot_window", .ScreenshotWindow), ("screenshot_area", .ScreenshotArea), ("screenshot_bar", .ScreenshotBar), ("next_desktop", .NextDesktop),
         ("previous_desktop", .PreviousDesktop), ("microphone", .Microphone), ("sound_output", .SoundOutput),
     ]
     for (name, key) in mac { assert USAGE.contains(name) && parse_args(["do", "mac", name.clone()]) == .Some(.Do { action: .Mac(key), scripts: false }) }

@@ -199,6 +199,7 @@ An action is one of these. Several things at once need a [macro](#macros).
 | `dark_mode` | Turns dark mode on or off |
 | `keep_awake` | Keeps the Mac awake. Using this action again lets it sleep as before |
 | `screenshot` | Takes a picture of the whole screen |
+| `screenshot_window` | Takes a picture of the window in front, with the Mac's own window screenshot. The pointer jumps to the window for a moment and comes back |
 | `screenshot_area` | Lets you choose a part of the screen and takes a picture of it |
 | `screenshot_bar` | Opens the bar of macOS for screenshots and recordings |
 | `next_desktop` | Goes to the desktop on the right |

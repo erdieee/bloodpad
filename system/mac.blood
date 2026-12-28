@@ -16,6 +16,12 @@ pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, 
     fn type_text(chunk: str) fails { bloodpad.actions.Trouble } { type_chunk(chunk)? }
     fn media(key: bloodpad.core.MediaKey) fails { bloodpad.actions.Trouble } { press_media(key)? }
     fn mac(key: bloodpad.core.MacKey) -> Option<str> fails { bloodpad.actions.Trouble } { provide { Sound.Live } { use_mac(key, awake)? } }
+    fn find_window() -> bloodpad.actions.FrontWindow fails { bloodpad.actions.Trouble } {
+        provide { Threads.Live } { provide { Elements.Live(silent_until.share()) } { provide { Shots.Live } { find_front()? } } }
+    }
+    fn picture_window(window: bloodpad.actions.FrontWindow, screens: Vec<bloodpad.actions.Screen>, stop: bloodpad.actions.Stop) fails { bloodpad.actions.Trouble } {
+        provide { Threads.Live } { provide { Elements.Live(silent_until.share()) } { provide { Shots.Live } { take_window(window, screens, stop)? } } }
+    }
     fn is_awake() -> bool { awake.with({ a => a.id.load(.SeqCst) }) != 0 }
     fn end_awake() { end_awake_now(awake) }
     fn scroll(pixels: i32) fails { bloodpad.actions.Trouble } { turn_wheel(pixels)? }

@@ -26,6 +26,12 @@ priv struct World {
     logs_pad: bool = false,
     pad_trouble: str = "",
     hands: Hands = Hands {},
+    /// How long popups were to stay away at most, for the last picture.
+    quiet_ns: u64 = 0,
+    /// Whether no pad was to open during the last picture.
+    pad_off: bool = false,
+    /// How long a picture of a window takes. It looks at `stop`, and `log` has when it was stopped.
+    picture_ms: u64 = 0,
     /// The Mac is kept awake.
     awake: bool = false,
     /// What an action for the Mac says.
@@ -75,6 +81,20 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
         let state: Option<str> = .None
         set_world(f, { mut w => state = w.state.clone() })
         state
+    }
+    fn find_window() -> FrontWindow fails { Trouble } {
+        note_call(f, "find_window")?
+        FrontWindow { pid: 7, frame: bloodpad.core.Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 } }
+    }
+    fn picture_window(window: FrontWindow, screens: Vec<Screen>, stop: Stop) fails { Trouble } {
+        note_call(f, "picture ${window.pid} ${window.frame.w} on ${screens.len()}")?
+        for _ in 0..f.with_mutex({ mut w => w.picture_ms }) {
+            if stop.is_on() {
+                set_world(f, { mut w => w.log.push("ended") })
+                fail Trouble.failed("stopped")
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
     }
     fn is_awake() -> bool { f.with_mutex { mut w => w.awake } }
     fn end_awake() { set_world(f, { mut w => w.awake = false }) }
@@ -152,7 +172,11 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
 
 priv layer FakeCallbacks(move f: Shared<Mutex<World>>): Callbacks needs { std.sys.Clock } {
     fn call(id: str) fails { Trouble } { note_call(f, "call $id")? }
-    fn close_pad(for_picture: bool, stop: Stop) -> Quiet fails { Trouble } {
+    fn close_pad(for_picture: bool, uses_pointer: bool, longest_ns: u64, stop: Stop) -> Quiet fails { Trouble } {
+        set_world(f, { mut w =>
+            if for_picture { w.quiet_ns = longest_ns }
+            w.pad_off = uses_pointer
+        })
         if !f.with_mutex({ mut w => w.logs_pad }) { return Quiet {} }
         note_call(f, if for_picture { "hide" } else { "close" })?
         let why = f.with_mutex { mut w => w.pad_trouble.clone() }

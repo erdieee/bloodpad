@@ -102,7 +102,7 @@ If nothing changes, click **Reopen Bloodpad** in the welcome window. Closing the
 Hold the **left ⌥ (Option) key**. The pointer stands still, and the trackpad does this:
 
 <p align="center">
-  <img src="docs/images/layout.png" width="760" alt="The default layout. Left edge: brightness. Right edge: volume. Top row, up to both corners: previous, play or pause, next. In the middle you draw: a circle opens Safari, a check mark makes a new note, a square puts Safari and Notes side by side, a triangle copies the selected text to a new note.">
+  <img src="docs/images/layout.png" width="760" alt="The default layout. Left edge: brightness. Right edge: volume. Top row, up to both corners: previous, play or pause, next. Bottom row: a screenshot, and a screenshot of the window in front. In the middle you draw: a circle opens Safari, a check mark makes a new note, a square puts Safari and Notes side by side, a triangle copies the selected text to a new note.">
 </p>
 
 Hold the key for a moment without touching anything, and a small map shows the zones on your screen. If you don't want to see anything there, turn off
@@ -172,6 +172,8 @@ previous desktop, turn the microphone off or on, and switch to the next speaker 
 - **Microphone on/off** is for the microphone chosen in **System Settings > Sound**. If that one can't be muted, Bloodpad says so and does nothing. An app
   that uses another microphone goes on recording.
 - **Screenshots and desktops** press the Mac's own shortcuts, also if you changed them. This needs the second permission.
+- **Screenshot of the window** uses the Mac's own window screenshot: the pointer jumps to the window in front for a moment and comes back. It needs no
+  further permission.
 
 ### Ready-made pads
 

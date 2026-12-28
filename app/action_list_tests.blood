@@ -34,7 +34,7 @@ test "every line of the list of actions writes its line of the layout" {
         ("Show desktop", "{ window = \"show_desktop\" }"), ("Next desktop", "{ mac = \"next_desktop\" }"), ("Previous desktop", "{ mac = \"previous_desktop\" }"),
         ("Play or pause", "{ media = \"play_pause\" }"), ("Previous track", "{ media = \"previous\" }"), ("Next track", "{ media = \"next\" }"), ("Mute", "{ media = \"mute\" }"),
         ("Volume up", "{ media = \"volume_up\" }"), ("Volume down", "{ media = \"volume_down\" }"), ("Microphone on/off", "{ mac = \"microphone\" }"), ("Next sound output", "{ mac = \"sound_output\" }"),
-        ("Screenshot of the whole screen", "{ mac = \"screenshot\" }"), ("Screenshot of an area", "{ mac = \"screenshot_area\" }"), ("Screenshot and recording bar", "{ mac = \"screenshot_bar\" }"),
+        ("Screenshot of the whole screen", "{ mac = \"screenshot\" }"), ("Screenshot of the window", "{ mac = \"screenshot_window\" }"), ("Screenshot of an area", "{ mac = \"screenshot_area\" }"), ("Screenshot and recording bar", "{ mac = \"screenshot_bar\" }"),
         ("Press keys", "{ keys = \"cmd+c\" }"), ("Type text", "{ text = \"Hello\" }"), ("Run a Shortcut", "{ shortcut = \"My Shortcut\" }"),
         ("Run AppleScript", "{ applescript = \"beep\" }"), ("Run a shell command", "{ shell = \"say hi\" }"),
     ]
@@ -68,9 +68,9 @@ test "search finds an action by its name, its group and other plain words" {
             for (typed, want) in [
                 ("mute", "Microphone on/off"), ("mute", "Mute"), ("mic", "Microphone on/off"), ("sleep", "Turn the display off"), ("dark", "Dark mode on/off"), ("headphones", "Next sound output"),
                 ("caffeine", "Keep the Mac awake on/off"), ("browser", "Open a website"), ("all windows", "Windows of this app"), ("SCRIPTS", "Run a shell command"), (" apps  and file ", "Open an app"),
-                ("expose", "Windows of this app"), ("App Exposé", "Windows of this app"), ("maximize", "Full size"), ("macro", pretty(s.layout.macros[0].name)), ("more places", "More places…"),
+                ("active window", "Screenshot of the window"), ("window photo", "Screenshot of the window"), ("expose", "Windows of this app"), ("App Exposé", "Windows of this app"), ("maximize", "Full size"), ("macro", pretty(s.layout.macros[0].name)), ("more places", "More places…"),
             ] { assert found(s, typed).contains(want) }
-            for typed in ["screenshot", "capture"] { assert found(s, typed) == ["Screenshot of the whole screen", "Screenshot of an area", "Screenshot and recording bar"] && titles(s, .Zone, typed) == ["Screenshots"] }
+            for typed in ["screenshot", "capture"] { assert found(s, typed) == ["Screenshot of the whole screen", "Screenshot of the window", "Screenshot of an area", "Screenshot and recording bar"] && titles(s, .Zone, typed) == ["Screenshots"] }
             // Typing finds every place, once.
             assert !found(s, "").contains("Last two thirds") && found(s, "last two") == ["Last two thirds"] && titles(s, .Zone, "last two") == ["Windows"]
             for p in bloodpad.core.WINDOW_PLACES { assert [n.clone() for n in found(s, p.label) if n == p.label].len() == 1 }

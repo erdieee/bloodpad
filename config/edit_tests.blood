@@ -72,7 +72,7 @@ test "deleting a zone keeps every comment that isn't its own" {
     // An app that changed the zone is cleaned up too.
     let less = delete_zone(delete_zone(before, at("next"))?, at("play_pause"))?
     assert less.contains("remove = []") && !less.contains("cmd+shift+t\" }\n\n\n# ---") && less.contains("# Macros: several actions")
-    assert layout_of(less)?.layers[0].zones.len() == 4
+    assert layout_of(less)?.layers[0].zones.len() == 6
 }
 
 test "changing a zone changes only the settings that differ" {
@@ -191,7 +191,7 @@ test "numbers with many digits are rounded, and never over the edge" {
     let zone = some_zone("third")
     zone.rect = bloodpad.core.Rect { x: 0.33335, y: 1.0 / 3.0, w: 0.66665, h: 2.0 / 3.0 }
     let after = add_zone(default_layout_text(), "media", zone)?
-    let r = layout_of(after)?.layers[0].zones[6].rect
+    let r = layout_of(after)?.layers[0].zones[8].rect
     assert r.x + r.w <= 1.000001 && r.y + r.h <= 1.000001 && (r.x - 0.33335).abs() < 0.0001
 }
 
