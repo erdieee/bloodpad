@@ -2,18 +2,22 @@ namespace bloodpad.system
 
 /// The real macOS. It asks for no permission: without one, an action is refused with a reason.
 ///
-/// Permissions: keys, text, media keys, scroll, zoom and windows need Accessibility, and so do the volume and brightness
+/// Permissions: keys, text, media keys, scroll, zoom, screenshots, desktops and windows need Accessibility, and so do the volume and brightness
 /// keys; without it the sliders set the level, and macOS shows no bar. An AppleScript or a shortcut may make macOS ask
 /// whether Bloodpad may control another app. Everything else needs none.
-pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, Switches, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let moves: Shared<Mutex<Moves>> = Shared.new_mutex(Moves {})
     defer end_moves(move moves)
     let silent_until: Shared<Atomic<u64>> = Shared.new_atomic<u64>(0)
     defer drop_number(move silent_until)
+    let awake: Shared<Awake> = new_awake()
+    defer close_awake(move awake)
     fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble } { press_key(stroke)? }
     fn type_text(chunk: str) fails { bloodpad.actions.Trouble } { type_chunk(chunk)? }
     fn media(key: bloodpad.core.MediaKey) fails { bloodpad.actions.Trouble } { press_media(key)? }
-    fn mac(key: bloodpad.core.MacKey) fails { bloodpad.actions.Trouble } { fail bloodpad.actions.Trouble.refused("this action isn't built yet") }
+    fn mac(key: bloodpad.core.MacKey) -> Option<str> fails { bloodpad.actions.Trouble } { provide { Sound.Live } { use_mac(key, awake)? } }
+    fn is_awake() -> bool { awake.with({ a => a.id.load(.SeqCst) }) != 0 }
+    fn end_awake() { end_awake_now(awake) }
     fn scroll(pixels: i32) fails { bloodpad.actions.Trouble } { turn_wheel(pixels)? }
     fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) fails { bloodpad.actions.Trouble } {
         provide { Threads.Live } { provide { Elements.Live(silent_until.share()) } { provide { Windows.Live } { arrange(place, screens, moves)? } } }

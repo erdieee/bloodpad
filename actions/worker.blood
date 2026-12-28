@@ -10,6 +10,8 @@ priv fn lane_of(action: bloodpad.core.Action) -> Lane {
     match action {
         .Keys(_) | .Text(_) => .Input
         .Media(_) => .Input
+        // It waits for the hands, and nothing else has to wait for that.
+        .Mac(.DisplayOff) => .Free
         .Mac(_) => .Input
         .Window(_) | .WindowAt { .. } => .Input
         .OpenApp(_) | .OpenUrl(_) | .OpenFile(_) => .Open
@@ -22,6 +24,8 @@ priv fn limit_of(action: bloodpad.core.Action, options: Options) -> u64 {
     match action {
         .Keys(_) => 2 * SECOND
         .Media(_) => 2 * SECOND
+        // To close the pad, to wait for the hands, and for macOS.
+        .Mac(.DisplayOff) => 8 * SECOND
         .Mac(_) => 2 * SECOND
         .Callback(_) => 2 * SECOND
         .Window(_) | .WindowAt { .. } => 5 * SECOND
@@ -112,16 +116,20 @@ priv fn work_for(action: bloodpad.core.Action, b: Board, now: u64) -> Work {
 priv fn Runner.perform(r: Runner, me: u64, job: Job) needs { Callbacks, System, std.sys.Clock } {
     let name = name_of(job.action)
     let outcome = try {
-        let left_out: Vec<LeftOut> = []
-        if job.action is .Macro(m) { left_out = r.run_macro(me, m)? } else { r.run_action(me, job.action)? }
-        Outcome { action: name, how: .Ok, reason: "", left_out }
+        if job.action is .Macro(m) {
+            let (left_out, state) = r.run_macro(me, m)?
+            Outcome { action: name, how: .Ok, reason: "", left_out, state }
+        } else {
+            Outcome { action: name, how: .Ok, reason: "", state: r.run_action(me, job.action)? }
+        }
     } catch {
         Trouble { how, reason } => Outcome { action: name, how, reason }
     }
-    let _ = finish(r, me, .Some(move outcome))
+    // It was stopped, or took too long, just as it was done.
+    if !finish(r, me, .Some(move outcome)) && job.action is .Mac(.KeepAwake) { System.end_awake() }
 }
 
-priv fn Runner.run_action(r: Runner, me: u64, action: bloodpad.core.Action) needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+priv fn Runner.run_action(r: Runner, me: u64, action: bloodpad.core.Action) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
     let setup = r.setup()
     carry_out(r, plan_for(action, setup)?, setup.desk.screens, r.stops[me])?
 }
@@ -145,13 +153,14 @@ priv fn find_macro(r: Runner, name: str) -> Option<bloodpad.core.Macro> {
 
 /// All steps are checked before the first one runs, so a macro with a mistake does nothing at all. Once a step was left out because its app
 /// wasn't in front, so are all later ones for that app: they may count on it, such as pasting into a note that was never made.
-/// Gives the steps that were left out.
-priv fn Runner.run_macro(r: Runner, me: u64, name: str) -> Vec<LeftOut> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+/// Gives the steps that were left out, and the last new state of the Mac.
+priv fn Runner.run_macro(r: Runner, me: u64, name: str) -> (Vec<LeftOut>, Option<str>) needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
     let .Some(m) = find_macro(r, name) else { fail Trouble.failed("there is no macro called \"$name\"") }
     let setup = r.setup()
     let steps = plan_macro(m, setup)?
     let opened: Vec<str> = []
     let left_out: Vec<LeftOut> = []
+    let state: Option<str> = .None
     for i in 0..steps.len() {
         r.enter_step(me, i + 1, .None, std.u64.MAX)?
         if steps[i].wait_ms > 0 {
@@ -172,13 +181,63 @@ priv fn Runner.run_macro(r: Runner, me: u64, name: str) -> Vec<LeftOut> needs { 
                 left_out.push(LeftOut { app: app.clone(), opened: opened.clone() })
                 continue
             }
-            carry_out(r, plan, setup.desk.screens, r.stops[me])?
+            if carry_out(r, plan, setup.desk.screens, r.stops[me])? is .Some(new) { state = .Some(new.clone()) }
             if !steps[i].opens.is_empty() { opened.push(steps[i].opens.clone()) }
         } catch {
             Trouble { how, reason } => fail Trouble { how, reason: "step ${i + 1}: $reason" }
         }
     }
-    left_out
+    (left_out, state)
+}
+
+/// How long the hands have to be away before the display is turned off: letting go of a key, or a touch, would turn it on again.
+priv const HANDS_AWAY_NS: u64 = 300_000_000
+/// After this the display is turned off all the same, if the hands were never seen away: the key-up may have been missed.
+priv const LONGEST_HANDS_NS: u64 = 5 * SECOND
+
+/// An action that takes the screen away or takes a picture of it first closes the pad.
+priv fn use_mac(key: bloodpad.core.MacKey, stop: Stop) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+    let is_picture = key is .Screenshot | .ScreenshotArea | .ScreenshotBar
+    let quiet = if is_picture || key is .LockScreen | .DisplayOff { Callbacks.close_pad(is_picture, stop)? } else { Quiet {} }
+    let done = try {
+        if key is .DisplayOff { wait_for_hands(stop)? }
+        check_stop(stop)?
+        System.mac(key)?
+    }
+    if is_picture { Callbacks.end_picture(quiet, done is .Ok(_)) }
+    // Off or the time limit came meanwhile.
+    if key is .KeepAwake && stop.is_on() {
+        System.end_awake()
+        check_stop(stop)?
+    }
+    match move done {
+        .Ok(state) => state
+        .Err(Trouble { how, reason }) => fail Trouble { how, reason }
+    }
+}
+
+priv fn wait_for_hands(stop: Stop) needs { Callbacks, std.sys.Clock } fails { Trouble } {
+    let from = std.sys.Clock.now()
+    let away_since: Option<u64> = .None
+    let was_away = false
+    let sleeps = Callbacks.hands().sleeps
+    loop {
+        check_stop(stop)?
+        let hands = Callbacks.hands()
+        let now = std.sys.Clock.now()
+        // Whoever woke the Mac wants to see something.
+        if hands.sleeps != sleeps { fail Trouble.failed("the Mac slept in the meantime, so the display was left on") }
+        if hands.is_busy && now.saturating_sub(from) >= LONGEST_HANDS_NS {
+            if was_away { fail Trouble.failed("the trackpad was used again, so the display was left on") }
+            let _ = Callbacks.close_pad(false, stop)?
+            return
+        }
+        if !hands.is_busy { was_away = true }
+        if hands.is_busy { away_since = .None } else if away_since is .Some(since) {
+            if now.saturating_sub(since) >= HANDS_AWAY_NS { return }
+        } else { away_since = .Some(now) }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
 }
 
 /// Notes that the macro in slot `me` is at `step`. With a lane, it first waits until that has room.

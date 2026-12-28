@@ -156,18 +156,18 @@ priv fn run_here(app: Obj, path: str, cache: str, home: str, welcome: bool) -> E
     let s = State.open(move folder)
     s.welcome_open = welcome
     let w = Works.new(s, cache, home, bloodpad.config.Surroundings.read())
-    let (files, front, orders) = (w.live.share(), w.front_app.share(), w.orders.sink())
+    let (files, front, orders, closer) = (w.live.share(), w.front_app.share(), w.orders.sink(), w.new_closer())
     let reopens = provide {
         bloodpad.platform.AccessPrompt, bloodpad.platform.AccessSystem, bloodpad.platform.BlockShim, bloodpad.platform.CursorSystem, bloodpad.platform.KeyShim,
         bloodpad.platform.KeySystem, bloodpad.platform.Timer, bloodpad.platform.TouchShim, bloodpad.system.AppKit, bloodpad.system.Audio, bloodpad.system.Ax,
         bloodpad.system.Cf, bloodpad.system.Displays, bloodpad.system.Events, bloodpad.system.FileFacts, bloodpad.system.Hidden, bloodpad.system.Keyboard,
-        bloodpad.system.Loader, bloodpad.system.MainThread,
+        bloodpad.system.Loader, bloodpad.system.MainThread, bloodpad.system.Power, bloodpad.system.Prefs,
     } { provide {
         bloodpad.platform.Access.Live, bloodpad.platform.Actuators, bloodpad.platform.Blocker.Live, bloodpad.platform.Cursor.Live, bloodpad.platform.Gate.Live,
         bloodpad.platform.Haptics.Live, bloodpad.platform.Keyboard.Live, bloodpad.platform.Loader, bloodpad.platform.Machine.Live, bloodpad.platform.Trackpad.Live,
-        bloodpad.system.Mac,
+        bloodpad.system.Mac, bloodpad.system.Switches.Live,
     } { provide { bloodpad.core.Pointer.Warp } { provide { bloodpad.core.Pointer.Blocking } {
-        provide { Alarm.Live(app), Desktop.Live, ConfigCalls(move files, move front, move orders) } { provide { Engine.Live } {
+        provide { Alarm.Live(app), Desktop.Live, ConfigCalls(move files, move front, move orders, move closer) } { provide { Engine.Live } {
             run_all(w, app, move s)
         } }
     } } } }
@@ -197,9 +197,9 @@ priv fn run_demo(d: Demo) -> u8 needs {
     let mac = Shared.new_mutex(Pretend {})
     let idle = !d.is_playing()
     let (for_actions, for_windows) = (mac.share(), mac.share())
-    let (files, front, orders) = (w.live.share(), w.front_app.share(), w.orders.sink())
+    let (files, front, orders, closer) = (w.live.share(), w.front_app.share(), w.orders.sink(), w.new_closer())
     provide {
-        Alarm.Live(app), DemoSystem(move for_actions), DemoDesktop(move for_windows), DemoEngine(idle), ConfigCalls(move files, move front, move orders),
+        Alarm.Live(app), DemoSystem(move for_actions), DemoDesktop(move for_windows), DemoEngine(idle), ConfigCalls(move files, move front, move orders, move closer),
     } { let _ = run_all(w, app, move s) }
     Shared.release_mutex(move mac)
     w.close()

@@ -299,6 +299,8 @@ pub struct State {
     pub is_building: bool = false,
 
     pub is_on: bool = true,
+    /// An action keeps the Mac awake.
+    pub awake: bool = false,
     pub dark: bool = true,
     pub settings_open: bool = false,
     pub viewer_open: bool = false,

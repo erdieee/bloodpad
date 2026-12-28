@@ -32,6 +32,13 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 | A pad file is a small `layout.toml` with one pad | Everybody can read it before using it, and Bloodpad needs no second format |
 | A pad from a file that types, presses Return, opens files or runs scripts needs one more confirmation | A list of dangerous keys always has a gap: in a terminal, even the up arrow and Return run a command |
 | Bloodpad pauses while a file dialog is open | The dialog stops the main loop, and no pad should open in that time |
+| One list with search for all actions, instead of a menu for the kind and one for the rest | Nobody has to know that "Mute" is a media key before finding it |
+| Mission Control, App Exposé and Show Desktop stay window places in the files, though the list has them under Mac | Layouts from before 0.3.0 go on working, and there is one way to write each |
+| Screenshots and desktops press the user's own shortcuts from System Settings | `screencapture` would need the permission to record the screen. A shortcut that is turned off there is refused, with the reason |
+| The microphone is only turned off with a real mute, and refused if it has none | Level 0 is not silence: on the built-in microphone it is only -12 dB, and somebody may rely on "off" |
+| Actions for the Mac need no switch such as **Allow scripts**, and no further confirmation in a pad from a file | They run no code and type no text. The page before adding a pad names each of them |
+| Before a lock, display off or a screenshot the pad closes, and if that can't be confirmed, nothing is done | The pointer must not be held on a locked Mac, and Bloodpad's popups don't belong in a picture |
+| Locking and dark mode use private calls | The public ways are a keyboard shortcut, which depends on the keyboard layout, and an AppleScript, which needs the permission to control System Events |
 
 ## How macOS behaves
 
@@ -91,7 +98,8 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 
 - **Private macOS calls.** The trackpad and the haptic engine have no public interface. The layouts and types come from tests and from disassembling macOS
   27.2.1. Bloodpad compares the layout with what macOS says in every frame. It copies 96 bytes for each finger before that check, so a macOS with smaller
-  records could make it read too far.
+  records could make it read too far. Locking the screen (`SACLockScreenImmediate` in `login.framework`) and dark mode (`SLSGetAppearanceThemeLegacy` and
+  `SLSSetAppearanceThemeLegacy` in `SkyLight.framework`) are private too. If one of them is gone, the action fails and says so.
 - **WindowServer.** If it hangs, no program can move or free the pointer.
 - **A crash skips all cleanup.** A Blood trap ends the process at once, like `kill -9`. The freeze is built so that this is safe.
 - **A busy Mac.** With pretend hardware and a load of about 20, warps came up to 230 ms apart, and in some runs the pretend pointer moved during a freeze.

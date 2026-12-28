@@ -15,26 +15,48 @@ priv struct Rig {
     /// How often the trackpad was started: once for each run.
     runs: u64 = 0,
     macos: str = "",
+    /// The left Option key is down, and its events and the fingers of each frame that nobody has read yet.
+    held: bool = false,
+    keys: Vec<bool> = [],
+    frames: Vec<bool> = [],
+    frame: u32 = 0,
+    /// The touch task hangs, at most 3 s.
+    is_hung: bool = false,
+    asleep: u64 = 0,
+    /// The pointer, as macOS has it.
+    is_frozen: bool = false,
+    /// macOS doesn't let go of it.
+    is_stubborn: bool = false,
+    /// The main thread shows a popup.
+    is_shown: bool = false,
+    /// What each action for the Mac found, and how it ends.
+    seen: Vec<str> = [],
+    mac_hangs: bool = false,
+    mac_fails: bool = false,
+    awake: bool = false,
 }
 
 priv const PANIC_FLAGS: u64 = 0x1c_0000
+/// Of the left Option key.
+priv const HELD_FLAGS: u64 = 0x08_0020
+priv const HELD_CODE: u32 = 0x3a
 
-priv layer bloodpad.platform.Access.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Access {
+pub layer bloodpad.platform.Access.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Access {
     fn can_listen() -> bool { r.with_mutex { mut x => x.listen } }
     fn can_post() -> bool { false }
     fn can_block() -> bool { false }
     fn macos() -> str { r.with_mutex { mut x => x.macos.clone() } }
 }
 
-priv layer bloodpad.platform.Machine.Rigged: bloodpad.platform.Machine needs { bloodpad.platform.Timer } {
+pub layer bloodpad.platform.Machine.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Machine needs { bloodpad.platform.Timer } {
     fn now_ns() -> u64 { bloodpad.platform.Timer.now_ns() }
-    fn asleep_ns() -> u64 { 0 }
+    fn asleep_ns() -> u64 { r.with_mutex { mut x => x.asleep } }
     fn sleep_us(us: u32) { bloodpad.platform.nap(us.to_u64() * 1000) }
     fn exit_now(code: i32) {}
     fn thread() -> u64 { bloodpad.platform.Timer.thread() }
 }
 
-priv layer bloodpad.platform.Keyboard.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Keyboard needs { bloodpad.platform.Timer } {
+pub layer bloodpad.platform.Keyboard.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Keyboard needs { bloodpad.platform.Timer } {
     fn open() -> u64 { 5 }
     fn close(tap: u64) {}
     fn turn_on(tap: u64) -> bool { true }
@@ -43,8 +65,17 @@ priv layer bloodpad.platform.Keyboard.Rigged(move r: Shared<Mutex<Rig>>): bloodp
         bloodpad.platform.nap(2 * MS)
         !r.with_mutex({ mut x => x.is_broken && (x.is_noticed || !x.panics) })
     }
-    fn next(mut out: [u8]) -> i32 { 0 }
-    fn flags() -> u64 { if r.with_mutex({ mut x => x.panics }) { PANIC_FLAGS } else { 0 } }
+    fn next(mut out: [u8]) -> i32 {
+        let down = r.with_mutex { mut x => (try x.keys.remove(0)).ok() }
+        let .Some(down) = down else { return 0 }
+        let slot = std.bytes.Bytes.zeroed(bloodpad.platform.KEY_SLOT_BYTES)
+        slot.put_u64_le(0, bloodpad.platform.Timer.now_ns())
+        slot.put_u64_le(8, if down { HELD_FLAGS } else { 0 })
+        slot.put_u32_le(16, 12)
+        slot.put_u32_le(20, HELD_CODE)
+        copy_slot(slot, mut out)
+    }
+    fn flags() -> u64 { r.with_mutex { mut x => if x.panics { PANIC_FLAGS } else if x.held { HELD_FLAGS } else { 0 } } }
     fn is_esc_down() -> bool {
         r.with_mutex { mut x =>
             x.is_noticed = x.panics
@@ -55,7 +86,14 @@ priv layer bloodpad.platform.Keyboard.Rigged(move r: Shared<Mutex<Rig>>): bloodp
     fn key_downs() -> u32 { 0 }
 }
 
-priv layer bloodpad.platform.Trackpad.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Trackpad needs { bloodpad.platform.Timer } {
+priv fn copy_slot(slot: std.bytes.Bytes, mut out: [u8]) -> i32 {
+    if slot.len() != out.len() { return -1 }
+    let from = slot.view_of()
+    for i in 0..out.len() { out[i] = from[i] }
+    1
+}
+
+pub layer bloodpad.platform.Trackpad.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.platform.Trackpad needs { bloodpad.platform.Timer } {
     fn start() -> i32 {
         r.with_mutex { mut x => x.runs += 1 }
         0
@@ -73,14 +111,46 @@ priv layer bloodpad.platform.Trackpad.Rigged(move r: Shared<Mutex<Rig>>): bloodp
     fn is_running() -> bool { true }
     fn bell() -> u64 { 0 }
     fn ring() {}
-    fn wait(seen: u64, timeout_ns: u64) { bloodpad.platform.nap(2 * MS) }
-    fn next(mut out: [u8]) -> i32 { 0 }
+    fn wait(seen: u64, timeout_ns: u64) {
+        bloodpad.platform.nap(2 * MS)
+        for _ in 0..600u64 {
+            if !r.with_mutex({ mut x => x.is_hung }) { return }
+            bloodpad.platform.nap(5 * MS)
+        }
+    }
+    fn next(mut out: [u8]) -> i32 {
+        let (finger, frame) = r.with_mutex { mut x =>
+            let finger = (try x.frames.remove(0)).ok()
+            if finger is .Some(_) { x.frame += 1 }
+            (finger, x.frame)
+        }
+        let .Some(finger) = finger else { return 0 }
+        let slot = std.bytes.Bytes.zeroed(bloodpad.platform.SLOT_BYTES)
+        let time = (frame.to_f64() * 0.008).to_bits()
+        slot.put_u64_le(0, bloodpad.platform.Timer.now_ns())
+        slot.put_u64_le(8, time)
+        slot.put_u32_le(16, frame)
+        if finger {
+            let at = bloodpad.platform.SLOT_HEADER
+            slot.put_u32_le(20, 1)
+            slot.put_u32_le(24, bloodpad.platform.RECORD_BYTES.to_u32())
+            slot.put_u32_le(at + bloodpad.platform.FRAME_AT, frame)
+            slot.put_u64_le(at + bloodpad.platform.TIMESTAMP_AT, time)
+            slot.put_u32_le(at + bloodpad.platform.PATH_AT, 1)
+            slot.put_u32_le(at + bloodpad.platform.STATE_AT, 4)
+            for (place, value) in [
+                (bloodpad.platform.X_AT, 0.5f32), (bloodpad.platform.Y_AT, 0.5), (bloodpad.platform.SIZE_AT, 0.75), (bloodpad.platform.FORCE_AT, 60.0),
+                (bloodpad.platform.MAJOR_AT, 9.0), (bloodpad.platform.MINOR_AT, 7.0), (bloodpad.platform.DENSITY_AT, 1.5),
+            ] { slot.put_u32_le(at + place, value.to_bits()) }
+        }
+        copy_slot(slot, mut out)
+    }
     fn dropped() -> u64 { 0 }
 }
 
-priv layer bloodpad.platform.Cursor.Rigged: bloodpad.platform.Cursor { fn position() -> Option<(f64, f64)> { .Some((100.0, 100.0)) } }
+pub layer bloodpad.platform.Cursor.Rigged: bloodpad.platform.Cursor { fn position() -> Option<(f64, f64)> { .Some((100.0, 100.0)) } }
 
-priv layer bloodpad.platform.Haptics.Rigged: bloodpad.platform.Haptics {
+pub layer bloodpad.platform.Haptics.Rigged: bloodpad.platform.Haptics {
     fn find() -> Option<bloodpad.platform.HapticEngine> { .None }
     fn open(engine: bloodpad.platform.HapticEngine) -> i32 { 0 }
     fn tick(engine: bloodpad.platform.HapticEngine, id: u32) -> i32 { 0 }
@@ -88,7 +158,7 @@ priv layer bloodpad.platform.Haptics.Rigged: bloodpad.platform.Haptics {
     fn free(engine: bloodpad.platform.HapticEngine) {}
 }
 
-priv layer bloodpad.platform.Gate.Rigged: bloodpad.platform.Gate {
+pub layer bloodpad.platform.Gate.Rigged: bloodpad.platform.Gate {
     fn is_armed() -> bool { false }
     fn is_blocking() -> bool { false }
     fn set_blocking(on: bool) {}
@@ -99,7 +169,7 @@ priv layer bloodpad.platform.Gate.Rigged: bloodpad.platform.Gate {
     fn forget_owed() {}
 }
 
-priv layer bloodpad.platform.Blocker.Rigged: bloodpad.platform.Blocker {
+pub layer bloodpad.platform.Blocker.Rigged: bloodpad.platform.Blocker {
     fn open() -> bool { false }
     fn wait(timeout_ns: u64) -> bool { false }
     fn disarm() {}
@@ -107,9 +177,18 @@ priv layer bloodpad.platform.Blocker.Rigged: bloodpad.platform.Blocker {
     fn close() {}
 }
 
-priv layer bloodpad.core.Pointer.Rigged: bloodpad.core.Pointer {
-    fn hold(x: f64, y: f64) -> i32 { 0 }
-    fn free() -> i32 { 0 }
+pub layer bloodpad.core.Pointer.Rigged(move r: Shared<Mutex<Rig>>): bloodpad.core.Pointer {
+    fn hold(x: f64, y: f64) -> i32 {
+        r.with_mutex { mut x => x.is_frozen = true }
+        0
+    }
+    fn free() -> i32 {
+        r.with_mutex { mut x =>
+            if x.is_stubborn { return 1 }
+            x.is_frozen = false
+            0
+        }
+    }
 }
 
 @derive(Copy)
@@ -131,8 +210,8 @@ priv fn with_rig(case: Case) needs { bloodpad.platform.Timer, std.os.Libc, std.s
         let mac = Shared.new_mutex(Pretend {})
         let calls = Shared.new_mutex(Calls {})
         provide {
-            bloodpad.core.Pointer.Rigged, bloodpad.platform.Access.Rigged(r.share()), bloodpad.platform.Blocker.Rigged, bloodpad.platform.Cursor.Rigged,
-            bloodpad.platform.Gate.Rigged, bloodpad.platform.Haptics.Rigged, bloodpad.platform.Keyboard.Rigged(r.share()), bloodpad.platform.Machine.Rigged,
+            bloodpad.core.Pointer.Rigged(r.share()), bloodpad.platform.Access.Rigged(r.share()), bloodpad.platform.Blocker.Rigged, bloodpad.platform.Cursor.Rigged,
+            bloodpad.platform.Gate.Rigged, bloodpad.platform.Haptics.Rigged, bloodpad.platform.Keyboard.Rigged(r.share()), bloodpad.platform.Machine.Rigged(r.share()),
             bloodpad.platform.Trackpad.Rigged(r.share()), CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()),
             bloodpad.actions.Callbacks.None,
         } { provide { Engine.Live } {

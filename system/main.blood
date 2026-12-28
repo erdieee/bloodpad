@@ -8,7 +8,9 @@ const USAGE: str = """
            system-check slide keys STEPS UP DOWN
            system-check windows PLACE [PLACE ..]
     facts only reads. The others wait 3 seconds first, so that you can go to another app and hold a key.
-    KIND is open_app, open_url, open_file, keys, text, media, window, shortcut, applescript or shell.
+    KIND is open_app, open_url, open_file, keys, text, media, mac, window, shortcut, applescript or shell.
+    mac takes lock_screen, display_off, dark_mode, keep_awake, screenshot, screenshot_area, screenshot_bar, next_desktop, previous_desktop,
+    microphone or sound_output. keep_awake ends together with system-check.
     --scripts at the end allows applescript and shell.
     PLACE is a name such as first_third, larger or restore, or one of your own in percent: x,y,width,height such as 0,0,60,100.
     Several are done one after the other with the window in front, one each second.
@@ -92,6 +94,7 @@ priv fn action_of(kind: str, value: str) -> Option<bloodpad.core.Action> {
             "previous" => .Some(.Media(.Previous))
             _ => .None
         }
+        "mac" => if (try std.json.decode<bloodpad.core.MacKey>(std.json.encode(value))) is .Ok(key) { .Some(.Mac(key)) } else { .None }
         _ => .None
     }
 }
@@ -137,7 +140,7 @@ priv fn try_out(t: Try, home: str) -> str needs { bloodpad.actions.Callbacks, bl
             .Facts => ""
             .Do { action, .. } => {
                 let _ = r.submit(action.clone())
-                if r.next_outcome(70_000_000_000) is .Some(o) { "${o.action}: ${o.how} ${o.reason}" } else { "no answer" }
+                if r.next_outcome(70_000_000_000) is .Some(o) { "${o.action}: ${o.how} ${o.state ?? o.reason}" } else { "no answer" }
             }
             .Slide { control, steps, .. } => {
                 r.ask_level(control)
@@ -182,14 +185,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     // For the calls that only have an address.
     provide { std.Unsafe } {
-        provide { AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Keyboard, Loader, MainThread } {
+        provide { AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Keyboard, Loader, MainThread, Power, Prefs } {
             if t == .Facts {
                 for line in facts() { std.sys.Stdio.eprintln(line) }
                 return 0
             }
             std.sys.Stdio.eprintln("in 3 seconds")
             std.sys.Clock.sleep(std.time.millis(WAIT_MS))
-            provide { Mac, NoCallbacks, std.tasks.PoolTasks } { std.sys.Stdio.eprintln(try_out(t, std.sys.Env.var("HOME") ?? "")) }
+            provide { Mac, NoCallbacks, Switches.Live, std.tasks.PoolTasks } { std.sys.Stdio.eprintln(try_out(t, std.sys.Env.var("HOME") ?? "")) }
         }
     }
     0

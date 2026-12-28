@@ -19,8 +19,8 @@ Package {
             // only the tests: what a finished event says
             "data1", "eventWithCGEvent:", "subtype", "type",
             // volume and brightness
-            "AudioObjectGetPropertyData", "AudioObjectIsPropertySettable", "AudioObjectSetPropertyData", "CGDisplayIsBuiltin",
-            "CGGetOnlineDisplayList",
+            "AudioObjectGetPropertyData", "AudioObjectGetPropertyDataSize", "AudioObjectIsPropertySettable", "AudioObjectSetPropertyData",
+            "CGDisplayIsBuiltin", "CGGetOnlineDisplayList",
             // windows
             "AXIsProcessTrusted", "AXUIElementCopyAttributeValue", "AXUIElementCreateApplication", "AXUIElementGetPid",
             "AXUIElementPerformAction",
@@ -28,6 +28,11 @@ Package {
             "CFBooleanGetTypeID", "CFBooleanGetValue", "CFEqual", "CFGetTypeID", "CFStringCreateWithBytes", "getpgid", "getpid",
             // the main thread, for Bloodpad's own windows
             "bp_system_open_letter", "_dispatch_main_q", "dispatch_async_f",
+            // the user's shortcuts, and keeping the Mac awake
+            "CFArrayGetCount", "CFArrayGetTypeID", "CFArrayGetValueAtIndex", "CFDictionaryGetTypeID", "CFDictionaryGetValue", "CFNumberGetTypeID",
+            "CFNumberGetValue", "CFPreferencesAppSynchronize", "CFPreferencesCopyAppValue", "IOPMAssertionCreateWithName", "IOPMAssertionRelease",
+            // only the tests: a settings file
+            "CFDataCreate", "CFPropertyListCreateWithData",
             // files
             "CFURLCopyResourcePropertyForKey", "CFURLCreateFromFileSystemRepresentation", "getxattr",
             // keyboard layout
@@ -37,7 +42,7 @@ Package {
             "dlopen", "dlsym", "@indirect",
         ]
         macos: Link {
-            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreAudio", "CoreFoundation", "CoreGraphics"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreAudio", "CoreFoundation", "CoreGraphics", "IOKit"]
             libs: ["objc"]
         }
     }

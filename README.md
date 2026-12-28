@@ -23,7 +23,9 @@
 - **Tap, double tap, or press and hold** a button: three things in one place
 - **Draw** a circle, a check mark or your own shape to open an app, a website or a file
 - **Arrange windows**: 47 places and moves, or a place of your own
+- **Control the Mac itself**: lock the screen, turn the display off, dark mode, keep it awake, screenshots, desktops, microphone, sound output
 - **Press keyboard shortcuts**, type text, run Apple Shortcuts
+- **Choose from one list with search** what a tap, a double tap, press and hold or a shape does
 - **Do several things with one tap**, one after the other, with [macros](#macros-several-steps-with-one-tap)
 - **Give each app its own controls**
 - **Start with a ready-made pad** for music, windows, the browser or video editing
@@ -121,7 +123,8 @@ other keys, and choose what everything does.
   </picture>
 </p>
 
-A button can do three things: one for a tap, one for a double tap, and one for press and hold.
+A button can do three things: one for a tap, one for a double tap, and one for press and hold. You choose each from the same list. Shapes
+and the steps of a macro use it too. Type what it should do, such as mute, and press Return.
 
 <p align="center">
   <picture>
@@ -130,7 +133,7 @@ A button can do three things: one for a tap, one for a double tap, and one for p
   </picture>
 </p>
 
-To open an app, type the first letters of its name and pick it from the list.
+For **Open an app**, a second list has your apps. Type the first letters of the name.
 
 <p align="center">
   <picture>
@@ -151,6 +154,25 @@ where it was. The list shows a small picture of each place. **Own place…** tak
   </picture>
 </p>
 
+### The Mac itself
+
+A tap or a shape can also lock the screen, turn the display off, switch dark mode on or off, keep the Mac awake, take a screenshot, go to the next or
+previous desktop, turn the microphone off or on, and switch to the next speaker or headphones.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/actions-dark.png">
+    <img src="docs/images/actions-light.png" width="760" alt="The list of actions with its search field. Under Mac: lock the screen, turn the display off, dark mode, keep the Mac awake, Mission Control, desktops and more.">
+  </picture>
+</p>
+
+- **Lock, display off and screenshots** close the pad first, so that the pointer is free and the pad isn't in the picture. If that fails, nothing is done.
+- **Turn the display off** waits until you let go of the key and lift your fingers, because that would turn it on again. After 5 seconds it stops waiting.
+- **Keep the Mac awake** shows in the menu while it is on. Do the same action again to end it, or click that line. It also ends when you turn Bloodpad off or quit it.
+- **Microphone on/off** is for the microphone chosen in **System Settings > Sound**. If that one can't be muted, Bloodpad says so and does nothing. An app
+  that uses another microphone goes on recording.
+- **Screenshots and desktops** press the Mac's own shortcuts, also if you changed them. This needs the second permission.
+
 ### Ready-made pads
 
 **Add pad** offers pads that are finished: media, windows, browser, video editing and window thirds. Choose the key that opens it, and change it as you like.
@@ -168,6 +190,7 @@ where it was. The list shows a small picture of each place. **Own place…** tak
 - **To use a pad from somebody else**, choose **Add pad**, then **From a file…**. Bloodpad first shows all that the pad can do. If it types, opens files or runs scripts, you confirm that you have read that. Nothing is added before you click **Add pad**, and one undo takes it away again.
 
 The file has the zones, the shapes and the macros of that one pad. Your settings, your changes for single apps and the drawings of your own shapes stay with you.
+A pad with actions for [the Mac itself](#the-mac-itself) needs Bloodpad 0.3.0 or later.
 
 ### Macros: several steps with one tap
 
@@ -283,7 +306,8 @@ shows you all of it first, but it can't know what is good for you.
 
 - Bloodpad is new and has been tried on one Mac only: a MacBook with M5 and macOS 27.2.1. It is built for macOS 15 or later, but nobody has tried it on an
   older version or on 27.3 yet. It is made for the built-in trackpad of MacBooks. A Magic Trackpad and several displays are not tested.
-- Reading the trackpad takes private parts of macOS, which Apple doesn't document. An update of macOS may break Bloodpad.
+- Reading the trackpad, locking the screen and changing dark mode take private parts of macOS, which Apple doesn't document. An update of macOS may break
+  Bloodpad.
 - While you hold the key, the pointer stands still, but clicks and two-finger scrolling can still reach the window under it. Blocking them is an
   experimental switch under **General**, **Advanced**, off by default.
 - Not everything has been tried by hand yet, for example learning a new shape, and the ready-made pads for the browser and for video editing. Those two pads follow the shortcuts that the apps document. If something doesn't work for you, please [open an issue](../../issues).

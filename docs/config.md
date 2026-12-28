@@ -203,7 +203,7 @@ An action is one of these. Several things at once need a [macro](#macros).
 | `screenshot_bar` | Opens the bar of macOS for screenshots and recordings |
 | `next_desktop` | Goes to the desktop on the right |
 | `previous_desktop` | Goes to the desktop on the left |
-| `microphone` | Turns the microphone off, or on again |
+| `microphone` | Turns the microphone off, or on again. This is the microphone chosen in System Settings, Sound: an app that uses another one goes on recording |
 | `sound_output` | Switches to the next speaker or headphones |
 
 **Windows.** The American spellings `center`, `maximize` and `minimize` work too, also inside a name such as `center_third`.

@@ -1,0 +1,518 @@
+/// The actions for the Mac itself, on a pretend Mac. Nothing here reaches the real screen, keys, sound or microphone: only text and property lists
+/// are real, in memory.
+namespace bloodpad.system
+
+/// Only for making what macOS would read from a settings file.
+priv shareable extern service Plists {
+    fn data(allocator: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    fn read(allocator: u64, data: u64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithData"
+}
+
+/// Something of a sound device that can be asked for, and maybe set.
+@derive(Copy)
+priv struct Knob { object: u32, at: AudioAddress, value: f32, is_settable: bool = true }
+
+priv struct PretendMac {
+    /// What was changed or pressed, in order.
+    log: Vec<str> = [],
+    /// The private calls that this macOS doesn't have.
+    missing: Vec<str> = [],
+    lock_error: i32 = 0,
+    dark: bool = false,
+    /// The assertions that are held, and how many there have been.
+    held: Vec<u32> = [],
+    holds: u32 = 0,
+    refuses_awake: bool = false,
+    pmset: Option<std.sys.Exit> = .Some(.Code(0)),
+    /// `AppleSymbolicHotKeys` as a property list, or "".
+    settings: str = "",
+    may_post: bool = true,
+    knobs: Vec<Knob> = [],
+    lists: Vec<(u32, u32, Vec<u32>)> = [],
+    names: Vec<(u32, str)> = [],
+    /// The devices and the theme take a change without an error, but nothing comes of it.
+    ignores: bool = false,
+    /// These elements of a device ignore it.
+    stuck: Vec<u32> = [],
+    /// A change shows after it was asked for so often.
+    delay: u64 = 0,
+    waits: u64 = 0,
+    late: Option<(u64, f32)> = .None,
+}
+
+priv fn new_mac(m: PretendMac) -> Shared<Mutex<PretendMac>> { Shared.new_mutex(m.clone()) }
+priv fn drop_mac(move m: Shared<Mutex<PretendMac>>) { Shared.release_mutex(move m) }
+priv fn note(m: Shared<Mutex<PretendMac>>, what: str) { m.with_mutex { mut m => m.log.push(what.clone()) } }
+/// What happened since the last time.
+priv fn mac_log(m: Shared<Mutex<PretendMac>>) -> str { m.with_mutex { mut m => std.text.join(std.mem.replace(mut m.log, []), "; ") } }
+
+/// The addresses of the private calls.
+priv const LOCK: u64 = 5
+priv const GET_THEME: u64 = 6
+priv const SET_THEME: u64 = 7
+
+priv layer Switches.Fake(move from: Shared<Mutex<PretendMac>>): Switches needs { Plists } {
+    let m: Shared<Mutex<PretendMac>> = move from
+    defer drop_mac(move m)
+    fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble } {
+        if !m.with_mutex({ mut m => m.may_post }) { fail bloodpad.actions.Trouble.refused(NEEDS_ACCESS) }
+        note(m, "press ${stroke.code} ${stroke.flags}")
+    }
+    fn find(library: std.ffi.CStr, name: std.ffi.CStr) -> u64 {
+        let call = "${library.to_str() ?? ""} ${name.to_str() ?? ""}"
+        if m.with_mutex({ mut m => m.missing.any({ x => call.ends_with(x) }) }) { return 0 }
+        match call {
+            "/System/Library/PrivateFrameworks/login.framework/login SACLockScreenImmediate" => LOCK
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight SLSGetAppearanceThemeLegacy" => GET_THEME
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight SLSSetAppearanceThemeLegacy" => SET_THEME
+            _ => 0
+        }
+    }
+    fn lock(f: u64) -> i32 {
+        note(m, if f == LOCK { "lock" } else { "wrong call" })
+        m.with_mutex { mut m => m.lock_error }
+    }
+    fn is_dark(f: u64) -> bool {
+        if f != GET_THEME { note(m, "wrong call") }
+        m.with_mutex { mut m => m.dark }
+    }
+    fn set_dark(f: u64, dark: bool) {
+        note(m, if f == SET_THEME { "dark $dark" } else { "wrong call" })
+        m.with_mutex { mut m => if !m.ignores { m.dark = dark } }
+    }
+    fn shortcuts() -> u64 { plist(m.with_mutex({ mut m => m.settings.clone() })) }
+    fn hold() -> u32 {
+        m.with_mutex { mut m =>
+            m.log.push("hold")
+            if m.refuses_awake { return 0 }
+            m.holds += 1
+            m.held.push(m.holds)
+            m.holds
+        }
+    }
+    fn let_go(id: u32) {
+        m.with_mutex { mut m =>
+            m.log.push(if m.held.contains(id) { "let go" } else { "let go of nothing" })
+            m.held.retain({ h => h != id })
+        }
+    }
+}
+
+/// The caller releases it. 0 for "".
+priv fn plist(text: str) -> u64 needs { Plists } {
+    if text.is_empty() { 0 } else { Plists.read(0, Plists.data(0, std.bytes.of_str("<plist version=\"1.0\">$text</plist>").view_of()), 0, 0, 0) }
+}
+
+priv layer Pmset(move from: Shared<Mutex<PretendMac>>): std.sys.Process {
+    let m: Shared<Mutex<PretendMac>> = move from
+    defer drop_mac(move m)
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        note(m, "run ${cmd.program} ${std.text.join(cmd.args, " ")}, ${cmd.timeout_ns / 1_000_000} ms")
+        let .Some(status) = m.with_mutex({ mut m => m.pmset }) else { fail std.sys.io(.TimedOut, cmd.program) }
+        std.sys.Output { status, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+priv fn knob_at(m: PretendMac, object: u32, at: AudioAddress) -> Option<u64> {
+    m.knobs.find_index({ k => k.object == object && k.at.selector == at.selector && k.at.scope == at.scope && k.at.element == at.element })
+}
+
+priv fn read_knob(m: Shared<Mutex<PretendMac>>, object: u32, at: AudioAddress) -> Option<f32> {
+    m.with_mutex { mut m =>
+        if m.late is .Some((i, value)) {
+            m.waits += 1
+            if m.waits > m.delay {
+                m.knobs[i].value = value
+                m.late = .None
+            }
+        }
+        if knob_at(m, object, at) is .Some(i) { Option.Some(m.knobs[i].value) } else { .None }
+    }
+}
+
+priv fn turn_knob(m: Shared<Mutex<PretendMac>>, object: u32, at: AudioAddress, value: f32) {
+    m.with_mutex { mut m =>
+        let .Some(i) = knob_at(m, object, at) else { return }
+        let line = "set $object.${at.element} "
+        line.push_f64_trimmed(value.to_f64(), 2)
+        m.log.push(line)
+        if m.ignores || m.stuck.contains(at.element) || !m.knobs[i].is_settable { return }
+        if m.delay > 0 { m.late = .Some((i, value)) } else { m.knobs[i].value = value }
+    }
+}
+
+priv layer Sound.Fake(move from: Shared<Mutex<PretendMac>>): Sound {
+    let m: Shared<Mutex<PretendMac>> = move from
+    defer drop_mac(move m)
+    fn number(object: u32, at: AudioAddress) -> Option<u32> { if read_knob(m, object, at) is .Some(v) { .Some(v.to_u32()) } else { .None } }
+    fn numbers(object: u32, at: AudioAddress) -> Vec<u32> {
+        m.with_mutex { mut m =>
+            let found: Vec<u32> = []
+            for l in m.lists { if l.0 == object && l.1 == at.selector { found = l.2.clone() } }
+            found
+        }
+    }
+    fn can_set(object: u32, at: AudioAddress) -> bool { m.with_mutex { mut m => knob_at(m, object, at) is .Some(i) && m.knobs[i].is_settable } }
+    fn set_number(object: u32, at: AudioAddress, to: u32) { turn_knob(m, object, at, to.to_f32()) }
+    fn name(device: u32) -> str {
+        m.with_mutex { mut m =>
+            let found = ""
+            for n in m.names { if n.0 == device { found = n.1.clone() } }
+            found
+        }
+    }
+}
+
+/// Does each of `keys` on `m`, one after the other, and gives the state or the reason of each.
+priv fn try_keys(m: Shared<Mutex<PretendMac>>, keys: [bloodpad.core.MacKey]) -> Vec<str> needs { Cf, Plists } {
+    let awake = new_awake()
+    let out: Vec<str> = []
+    provide { Switches.Fake(m.share()), Sound.Fake(m.share()), Pmset(m.share()), std.sys.Clock.Fixed } {
+        for key in keys {
+            let said = match try use_mac(key, awake) {
+                .Ok(state) => state ?? "",
+                .Err(t) => t.reason.clone(),
+            }
+            out.push(said)
+        }
+        close_awake(move awake)
+    }
+    out
+}
+
+/// The same with a Mac of its own: what each said, and what happened.
+priv fn on_mac(m: PretendMac, keys: [bloodpad.core.MacKey]) -> (Vec<str>, str) needs { Cf, Plists } {
+    let mac = new_mac(m)
+    let said = try_keys(mac, keys)
+    let log = mac_log(mac)
+    drop_mac(move mac)
+    (said, log)
+}
+
+priv const UNLOCKED: str = "macOS didn't lock the screen"
+
+test "the lock uses the private call, and never says it locked when that is gone or fails" {
+    provide { Cf, Plists } {
+        assert on_mac(PretendMac {}, [.LockScreen]) == ([""], "lock")
+        // No key is pressed instead: it could be another letter for the app in front.
+        assert on_mac(PretendMac { missing: ["SACLockScreenImmediate"] }, [.LockScreen]) == ([UNLOCKED], "")
+        assert on_mac(PretendMac { lock_error: 22 }, [.LockScreen]) == ([UNLOCKED], "lock")
+    }
+}
+
+priv const PMSET: str = "run /usr/bin/pmset displaysleepnow, 1500 ms"
+priv const STILL_LIT: str = "macOS didn't turn the display off"
+
+test "the display is turned off by pmset, with a time limit" {
+    provide { Cf, Plists } {
+        assert on_mac(PretendMac {}, [.DisplayOff]) == ([""], PMSET)
+        assert on_mac(PretendMac { pmset: .Some(.Code(1)) }, [.DisplayOff]) == ([STILL_LIT], PMSET) && on_mac(PretendMac { pmset: .None }, [.DisplayOff]) == ([STILL_LIT], PMSET)
+    }
+}
+
+test "dark mode goes on and off, and says so when macOS lost the calls" {
+    provide { Cf, Plists } {
+        assert on_mac(PretendMac {}, [.DarkMode, .DarkMode]) == (["Dark mode on", "Dark mode off"], "dark true; dark false")
+        assert on_mac(PretendMac { ignores: true }, [.DarkMode]) == (["macOS didn't change dark mode"], "dark true")
+        for gone in ["SLSGetAppearanceThemeLegacy", "SLSSetAppearanceThemeLegacy"] {
+            assert on_mac(PretendMac { missing: [gone.clone()] }, [.DarkMode]) == (["dark mode can't be changed on this version of macOS"], "")
+        }
+    }
+}
+
+priv const AWAKE: str = "The Mac stays awake"
+priv const SLEEPY: str = "The Mac may sleep again"
+
+test "keep awake goes on and off, and the end lets go of it" {
+    provide { Cf, Plists } {
+        // The last "let go" is the end of the layer. Without anything on, it does nothing.
+        assert on_mac(PretendMac {}, [.KeepAwake]) == ([AWAKE], "hold; let go")
+        assert on_mac(PretendMac {}, [.KeepAwake, .KeepAwake]) == ([AWAKE, SLEEPY], "hold; let go")
+        assert on_mac(PretendMac {}, [.KeepAwake, .KeepAwake, .KeepAwake]) == ([AWAKE, SLEEPY, AWAKE], "hold; let go; hold; let go")
+        assert on_mac(PretendMac {}, []) == ([], "")
+        assert on_mac(PretendMac { refuses_awake: true }, [.KeepAwake]) == (["macOS refused to keep the Mac awake"], "hold")
+    }
+}
+
+test "keep awake can be ended from outside, and then the next one turns it on again" {
+    let m = new_mac(PretendMac {})
+    let awake = new_awake()
+    provide { Plists } { provide { Switches.Fake(m.share()) } {
+        assert !may_sleep(awake) && mac_log(m) == ""
+        for _ in 0..2 {
+            assert (try switch_awake(awake)) == .Ok(AWAKE)
+            assert may_sleep(awake) && !may_sleep(awake) && mac_log(m) == "hold; let go"
+        }
+        // Two actions at once: the late one lets go of its own.
+        awake.with { a => a.id.store(1, .SeqCst) }
+        close_awake(move awake)
+    } }
+    drop_mac(move m)
+}
+
+/// A macOS that takes its time to keep the Mac awake.
+@derive(Copy)
+priv struct SlowHold { is_asked: bool = false, may_answer: bool = false, held: u64 = 0, let_go: u64 = 0 }
+
+priv layer Switches.Slow(move s: Shared<Mutex<SlowHold>>): Switches needs { std.sys.Clock } {
+    fn press(stroke: bloodpad.actions.Stroke) {}
+    fn find(library: std.ffi.CStr, name: std.ffi.CStr) -> u64 { 0 }
+    fn lock(f: u64) -> i32 { 1 }
+    fn is_dark(f: u64) -> bool { false }
+    fn set_dark(f: u64, dark: bool) {}
+    fn shortcuts() -> u64 { 0 }
+    fn hold() -> u32 {
+        s.with_mutex { mut x => x.is_asked = true }
+        wait_for(s, { x => x.may_answer })
+        s.with_mutex { mut x => x.held += 1 }
+        7
+    }
+    fn let_go(id: u32) { s.with_mutex { mut x => if id == 7 { x.let_go += 1 } } }
+}
+
+priv fn wait_for(s: Shared<Mutex<SlowHold>>, is_so: (SlowHold) -> bool) needs { std.sys.Clock } {
+    while !s.with_mutex({ mut x => is_so(x) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+test "an end that comes while macOS is still being asked to keep the Mac awake wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ends in [false, true] {
+            let s = Shared.new_mutex(SlowHold {})
+            let awake = new_awake()
+            provide { Switches.Slow(s.share()) } {
+                scope {
+                    let asked = fork { switch_awake(awake)? }
+                    wait_for(s, { x => x.is_asked })
+                    if ends { end_awake_now(awake) }
+                    s.with_mutex { mut x => x.may_answer = true }
+                    let said = asked.join()
+                    assert said is .Ok(_) == !ends
+                }
+                assert awake.with({ a => a.id.load(.SeqCst) }) == (if ends { 0 } else { 7 })
+                assert s.with_mutex({ mut x => x.held == 1 && x.let_go == (if ends { 1 } else { 0 }) })
+                close_awake(move awake)
+            }
+            assert s.with_mutex({ mut x => x.let_go }) == 1
+            Shared.release_mutex(move s)
+        }
+    }
+}
+
+test "the app asks and ends it through the layer, which lets go at its own end" {
+    let m = new_mac(PretendMac {})
+    provide { std.Unsafe } { provide {
+        AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, Plists, Pmset(m.share()), std.sys.Clock.Fixed, std.sys.MemFs,
+    } {
+        provide { Mac, Switches.Fake(m.share()) } {
+            assert !bloodpad.actions.System.is_awake()
+            bloodpad.actions.System.end_awake()
+            assert mac_log(m) == ""
+            assert (try bloodpad.actions.System.mac(.KeepAwake)) == .Ok(.Some(AWAKE)) && bloodpad.actions.System.is_awake()
+            bloodpad.actions.System.end_awake()
+            assert !bloodpad.actions.System.is_awake() && mac_log(m) == "hold; let go"
+            assert (try bloodpad.actions.System.mac(.KeepAwake)) == .Ok(.Some(AWAKE))
+        }
+        assert mac_log(m) == "hold; let go" && m.with_mutex({ mut m => m.held.is_empty() })
+    } }
+    drop_mac(move m)
+}
+
+priv const SHOTS: [bloodpad.core.MacKey; 5] = [.Screenshot, .ScreenshotArea, .ScreenshotBar, .PreviousDesktop, .NextDesktop]
+priv const USUAL_KEYS: str = "press 20 1179648; press 21 1179648; press 23 1179648; press 123 10747904; press 124 10747904"
+
+/// `AppleSymbolicHotKeys` with `entry` for each of the five.
+priv fn for_all(entry: str) -> str { "<dict>${std.text.join(["<key>$id</key>$entry" for id in ["28", "30", "184", "79", "81"]], "")}</dict>" }
+
+test "the shortcuts are Apple's own if the settings have no others" {
+    provide { Cf, Plists } {
+        let all: Vec<str> = [
+            "", "<dict/>", "<string>x</string>", "<array/>", for_all("<dict><key>enabled</key><true/></dict>"), for_all("<dict><key>enabled</key><integer>1</integer></dict>"),
+        ]
+        for settings in all {
+            let (said, log) = on_mac(PretendMac { settings: settings.clone() }, SHOTS)
+            assert said == ["", "", "", "", ""] && log == USUAL_KEYS
+        }
+    }
+}
+
+priv fn entry(enabled: str, parameters: [str]) -> str {
+    "<dict><key>enabled</key>$enabled<key>value</key><dict><key>parameters</key><array>${std.text.join(parameters.to_vec(), "")}</array><key>type</key><string>standard</string></dict></dict>"
+}
+
+priv fn whole(n: i64) -> str { "<integer>$n</integer>" }
+
+test "the user's own shortcuts are pressed" {
+    provide { Cf, Plists } {
+        // ctrl+option+5, the same with 1 for true, and ctrl+shift+up, which gets the second flag of an arrow key.
+        for (settings, press) in [
+            (entry("<true/>", [whole(53), whole(23), whole(786432)]), "press 23 786432"),
+            (entry("<integer>1</integer>", [whole(65535), whole(23), whole(786432)]), "press 23 786432"),
+            (entry("<true/>", [whole(65535), whole(126), whole(8781824)]), "press 126 10878976"),
+        ] {
+            let (said, log) = on_mac(PretendMac { settings: for_all(settings) }, SHOTS)
+            assert said == ["", "", "", "", ""] && log == std.text.join([press.clone() for _ in 0..5], "; ")
+        }
+    }
+}
+
+test "a shortcut that is turned off is not pressed, and the user hears where to turn it on" {
+    provide { Cf, Plists } {
+        for off in ["<false/>", "<integer>0</integer>"] {
+            for settings in [entry(off, [whole(51), whole(20), whole(1179648)]), "<dict><key>enabled</key>$off</dict>"] {
+                let (said, log) = on_mac(PretendMac { settings: for_all(settings) }, SHOTS)
+                assert log == "" && said[0] == "this shortcut is turned off: turn it on in System Settings, Keyboard, Keyboard Shortcuts, Screenshots"
+                assert said[1] == said[0] && said[2] == said[0] && said[3].ends_with("Keyboard Shortcuts, Mission Control") && said[4] == said[3]
+            }
+        }
+    }
+}
+
+test "a shortcut that makes no sense counts as Apple's own" {
+    provide { Cf, Plists } {
+        let (x, key, held) = (whole(65535), whole(20), whole(1179648))
+        let all: Vec<str> = [
+            "<string>x</string>", "<array/>", "<dict/>", entry("<string>no</string>", [x.clone(), whole(5), held.clone()]), entry("<true/>", []),
+            entry("<true/>", [x.clone(), whole(5)]), entry("<true/>", [x.clone(), whole(5), held.clone(), held.clone()]),
+            entry("<true/>", [x.clone(), whole(65535), held.clone()]), entry("<true/>", [x.clone(), whole(128), held.clone()]),
+            entry("<true/>", [x.clone(), whole(-1), held.clone()]), entry("<true/>", [x.clone(), whole(5), whole(-1)]),
+            entry("<true/>", [x.clone(), whole(5), whole(1)]), entry("<true/>", [x.clone(), whole(5), whole(0x1_0012_0000)]),
+            entry("<true/>", [x.clone(), "<string>5</string>", held.clone()]), entry("<true/>", [x.clone(), "<real>5.5</real>", held.clone()]),
+            entry("<true/>", [x.clone(), whole(5), "<true/>"]), "<dict><key>enabled</key><true/><key>value</key><string>x</string></dict>",
+            "<dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><integer>5</integer></dict></dict>",
+        ]
+        for settings in all {
+            let (said, log) = on_mac(PretendMac { settings: for_all(settings) }, SHOTS)
+            assert said == ["", "", "", "", ""] && log == USUAL_KEYS
+        }
+        assert on_mac(PretendMac { settings: for_all(entry("<true/>", [x, key, held])), may_post: false }, [.Screenshot]) == ([NEEDS_ACCESS], "")
+    }
+}
+
+/// The default device of the whole system, and its parts.
+priv const MIC: u32 = 7
+priv fn default_at(at: AudioAddress, device: u32) -> Knob { Knob { object: SYSTEM_OBJECT, at, value: device.to_f32() } }
+priv fn mic_knob(selector: u32, element: u32, value: f32) -> Knob { Knob { object: MIC, at: AudioAddress { selector, scope: INPUT, element }, value } }
+/// Two channels in one buffer.
+priv fn two_channels() -> Vec<(u32, u32, Vec<u32>)> { [(MIC, CHANNELS.selector, [1, 0, 2, 0, 0, 0])] }
+
+priv const MIC_OFF: str = "Microphone off"
+priv const MIC_ON: str = "Microphone on"
+priv const NO_MIC: str = "there is no microphone"
+priv const CANT: str = "this microphone can't be turned off from here"
+priv const STILL_OFF: str = "the microphone didn't take the change, so it may still be off"
+
+test "a microphone with a switch is muted, and not turned down" {
+    provide { Cf, Plists } {
+        let mic = default_at(DEFAULT_INPUT, MIC)
+        let level = mic_knob(VOLUME, 0, 0.5)
+        assert on_mac(PretendMac { knobs: [mic, level, mic_knob(MUTE_SWITCH, 0, 0.0)] }, [.Microphone, .Microphone]) == ([MIC_OFF, MIC_ON], "set 7.0 1; set 7.0 0")
+        assert on_mac(PretendMac { knobs: [mic, level, mic_knob(MUTE_SWITCH, 0, 1.0)] }, [.Microphone]) == ([MIC_ON], "set 7.0 0")
+        // The device needs a moment.
+        assert on_mac(PretendMac { knobs: [mic, mic_knob(MUTE_SWITCH, 0, 0.0)], delay: 9 }, [.Microphone]) == ([MIC_OFF], "set 7.0 1")
+        assert on_mac(PretendMac { knobs: [mic, mic_knob(MUTE_SWITCH, 0, 0.0)], delay: 500 }, [.Microphone]) == ([CANT], "set 7.0 1; set 7.0 0")
+    }
+}
+
+test "a microphone with a switch on each channel is only off when all of them are" {
+    provide { Cf, Plists } {
+        let mic = default_at(DEFAULT_INPUT, MIC)
+        let (left, right) = (mic_knob(MUTE_SWITCH, 1, 0.0), mic_knob(MUTE_SWITCH, 2, 0.0))
+        assert on_mac(PretendMac { knobs: [mic, left, right], lists: two_channels() }, [.Microphone, .Microphone]) == ([MIC_OFF, MIC_ON], "set 7.1 1; set 7.2 1; set 7.1 0; set 7.2 0")
+        // Half muted is on.
+        assert on_mac(PretendMac { knobs: [mic, Knob { value: 1.0, ..left }, right], lists: two_channels() }, [.Microphone]) == ([MIC_OFF], "set 7.1 1; set 7.2 1")
+        // One channel without a switch would go on recording.
+        assert on_mac(PretendMac { knobs: [mic, left], lists: two_channels() }, [.Microphone]) == ([CANT], "")
+        // Only one takes it, so it gets back what it had.
+        assert on_mac(PretendMac { knobs: [mic, left, right], lists: two_channels(), stuck: [2] }, [.Microphone, .Microphone])
+            == ([CANT, CANT], "set 7.1 1; set 7.2 1; set 7.1 0; set 7.2 0; set 7.1 1; set 7.2 1; set 7.1 0; set 7.2 0")
+        assert on_mac(PretendMac { knobs: [mic, Knob { value: 1.0, ..left }, right], lists: two_channels(), stuck: [2] }, [.Microphone]) == ([CANT], "set 7.1 1; set 7.2 1; set 7.1 1; set 7.2 0")
+        // Channels in two buffers.
+        let apart: Vec<(u32, u32, Vec<u32>)> = [(MIC, CHANNELS.selector, [2, 0, 1, 0, 0, 0, 1, 0, 0, 0])]
+        assert on_mac(PretendMac { knobs: [mic, left, right], lists: apart }, [.Microphone]) == ([MIC_OFF], "set 7.1 1; set 7.2 1")
+    }
+}
+
+/// 'vmvc' and 'volm'.
+priv const VOLUME: u32 = 0x766d_7663
+priv const CHANNEL_VOLUME: u32 = 0x766f_6c6d
+
+test "a microphone with only a volume is left alone, because level 0 may still record" {
+    provide { Cf, Plists } {
+        let mic = default_at(DEFAULT_INPUT, MIC)
+        let fixed = Knob { is_settable: false, ..mic_knob(MUTE_SWITCH, 0, 0.0) }
+        for level in [0.0f32, 0.5] {
+            assert on_mac(PretendMac { knobs: [mic, fixed, mic_knob(VOLUME, 0, level)] }, [.Microphone, .Microphone]) == ([CANT, CANT], "")
+            assert on_mac(PretendMac { knobs: [mic, mic_knob(CHANNEL_VOLUME, 1, level), mic_knob(CHANNEL_VOLUME, 2, level)], lists: two_channels() }, [.Microphone]) == ([CANT], "")
+        }
+    }
+}
+
+test "a microphone that ignores the change is never called off" {
+    provide { Cf, Plists } {
+        let mic = default_at(DEFAULT_INPUT, MIC)
+        for (now, words, log) in [(0.0f32, CANT, "set 7.0 1; set 7.0 0"), (1.0, STILL_OFF, "set 7.0 0; set 7.0 1")] {
+            assert on_mac(PretendMac { knobs: [mic, mic_knob(MUTE_SWITCH, 0, now)], ignores: true }, [.Microphone]) == ([words.clone()], log.clone())
+        }
+    }
+}
+
+test "without a microphone there is nothing to turn off" {
+    provide { Cf, Plists } {
+        assert on_mac(PretendMac {}, [.Microphone]) == ([NO_MIC], "") && on_mac(PretendMac { knobs: [default_at(DEFAULT_INPUT, 0)] }, [.Microphone]) == ([NO_MIC], "")
+        assert on_mac(PretendMac { knobs: [default_at(DEFAULT_INPUT, MIC)] }, [.Microphone]) == ([CANT], "")
+    }
+}
+
+priv struct Speaker { device: u32, name: str, streams: u64 = 1, may_be_default: bool = true, is_hidden: bool = false }
+
+priv const LAPTOP: Speaker = Speaker { device: 70, name: "MacBook Pro Speakers" }
+priv const PHONES: Speaker = Speaker { device: 80, name: "Kopfh\u{f6}rer" }
+priv const SCREEN: Speaker = Speaker { device: 90, name: "HDMI" }
+
+/// A Mac with these devices, of which `now` is in use.
+priv fn with_speakers(all: [Speaker], now: u32) -> PretendMac {
+    let m = PretendMac { knobs: [default_at(DEFAULT_OUTPUT, now)], lists: [(SYSTEM_OBJECT, DEVICES.selector, [s.device for s in all])] }
+    for s in all {
+        m.names.push((s.device, s.name.clone()))
+        m.lists.push((s.device, OUTPUT_STREAMS.selector, [9 for _ in 0..s.streams]))
+        m.knobs.push(Knob { object: s.device, at: MAY_BE_DEFAULT, value: if s.may_be_default { 1.0 } else { 0.0 } })
+        if s.is_hidden { m.knobs.push(Knob { object: s.device, at: IS_HIDDEN, value: 1.0 }) }
+    }
+    m
+}
+
+test "the sound goes to the next device, and around at the end" {
+    provide { Cf, Plists } {
+        assert on_mac(with_speakers([LAPTOP, PHONES, SCREEN], 70), [.SoundOutput, .SoundOutput, .SoundOutput]) == (["Kopfh\u{f6}rer", "HDMI", "MacBook Pro Speakers"], "set 1.0 80; set 1.0 90; set 1.0 70")
+        // A device in use that is none of them, and one that is no longer there.
+        assert on_mac(with_speakers([LAPTOP, PHONES], 5), [.SoundOutput]) == (["MacBook Pro Speakers"], "set 1.0 70")
+        assert on_mac(PretendMac { ignores: true, ..with_speakers([LAPTOP, PHONES], 70) }, [.SoundOutput]) == (["macOS didn't change the sound output"], "set 1.0 80")
+        assert on_mac(PretendMac { delay: 5, ..with_speakers([LAPTOP, PHONES], 70) }, [.SoundOutput]) == (["Kopfh\u{f6}rer"], "set 1.0 80")
+        assert on_mac(PretendMac { names: [], ..with_speakers([LAPTOP, PHONES], 70) }, [.SoundOutput]) == (["Another sound output"], "set 1.0 80")
+    }
+}
+
+priv const MIC_ONLY: Speaker = Speaker { device: 71, name: "Mic", streams: 0 }
+priv const HIDDEN: Speaker = Speaker { device: 72, name: "Hidden", is_hidden: true }
+priv const TAP: Speaker = Speaker { device: 73, name: "Tap", may_be_default: false }
+priv const ONLY_ONE: str = "there is only one sound output"
+priv const NO_OUTPUT: str = "there is no sound output"
+
+test "devices that can't be chosen don't count as sound outputs" {
+    provide { Cf, Plists } {
+        assert on_mac(with_speakers([LAPTOP], 70), [.SoundOutput]) == ([ONLY_ONE], "")
+        assert on_mac(with_speakers([MIC_ONLY, LAPTOP, HIDDEN, TAP], 70), [.SoundOutput]) == ([ONLY_ONE], "")
+        assert on_mac(with_speakers([MIC_ONLY, LAPTOP, HIDDEN, TAP], 72), [.SoundOutput]) == (["MacBook Pro Speakers"], "set 1.0 70")
+        assert on_mac(with_speakers([MIC_ONLY, HIDDEN, TAP], 72), [.SoundOutput]) == ([NO_OUTPUT], "") && on_mac(PretendMac {}, [.SoundOutput]) == ([NO_OUTPUT], "")
+    }
+}
+
+test "the name of a device fits in a popup" {
+    assert short_name(" Kopfh\u{f6}rer\n\u{7}\u{9b}2 ") == "Kopfh\u{f6}rer2" && short_name("\n") == ""
+    assert short_name("x".repeat(40)) == "x".repeat(40) && short_name("\u{e9}".repeat(41)) == "${"\u{e9}".repeat(40)}..."
+}

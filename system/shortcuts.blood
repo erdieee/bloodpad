@@ -1,0 +1,97 @@
+/// Presses the shortcuts of macOS for screenshots and desktops, the way the user set them in System Settings.
+namespace bloodpad.system
+
+/// The settings of other apps, only for reading.
+pub shareable extern service Prefs {
+    /// Has the next `copy` see what other apps changed since.
+    fn refresh(app: u64) -> bool = "CFPreferencesAppSynchronize"
+    /// A CFTypeRef that the caller releases, or 0.
+    fn copy(key: u64, app: u64) -> u64 = "CFPreferencesCopyAppValue"
+}
+
+/// `id` is its name in `AppleSymbolicHotKeys`, `usual` is what Apple gave it, and `page` is where Keyboard Shortcuts has it.
+priv struct MacShortcut { id: str, usual: bloodpad.actions.Stroke, page: str }
+
+priv fn shortcut_of(key: bloodpad.core.MacKey) -> Option<MacShortcut> {
+    let shot = bloodpad.actions.CMD | bloodpad.actions.SHIFT
+    let turn = bloodpad.actions.CTRL | bloodpad.actions.ARROW
+    match key {
+        // The ones that copy to the clipboard would be 29 and 31.
+        .Screenshot => .Some(MacShortcut { id: "28", usual: bloodpad.actions.Stroke { code: 20, flags: shot }, page: "Screenshots" })
+        .ScreenshotArea => .Some(MacShortcut { id: "30", usual: bloodpad.actions.Stroke { code: 21, flags: shot }, page: "Screenshots" })
+        .ScreenshotBar => .Some(MacShortcut { id: "184", usual: bloodpad.actions.Stroke { code: 23, flags: shot }, page: "Screenshots" })
+        .PreviousDesktop => .Some(MacShortcut { id: "79", usual: bloodpad.actions.Stroke { code: LEFT_ARROW, flags: turn }, page: "Mission Control" })
+        .NextDesktop => .Some(MacShortcut { id: "81", usual: bloodpad.actions.Stroke { code: RIGHT_ARROW, flags: turn }, page: "Mission Control" })
+        .LockScreen | .DisplayOff | .DarkMode | .KeepAwake | .Microphone | .SoundOutput => .None
+    }
+}
+
+/// kVK_LeftArrow, kVK_RightArrow, and kVK_UpArrow, the last of the four.
+priv const LEFT_ARROW: u16 = 0x7b
+priv const RIGHT_ARROW: u16 = 0x7c
+priv const UP_ARROW: u16 = 0x7e
+/// The highest key code. 65535 stands for no key.
+priv const LAST_KEY: i64 = 127
+/// `kCFNumberSInt64Type`
+priv const INT64: i64 = 4
+
+/// What to press for `s` now. An entry that is missing or makes no sense counts as Apple's own.
+priv fn stroke_now(s: MacShortcut) -> bloodpad.actions.Stroke needs { Cf, Switches } fails { bloodpad.actions.Trouble } {
+    let all = Switches.shortcuts()
+    if all == 0 { return s.usual }
+    defer Cf.release(all)
+    let entry = value_in(all, s.id)
+    let switch = value_in(entry, "enabled")
+    if switch != 0 {
+        let .Some(is_on) = truth_of(switch) else { return s.usual }
+        if !is_on { fail bloodpad.actions.Trouble.refused("this shortcut is turned off: turn it on in System Settings, Keyboard, Keyboard Shortcuts, ${s.page}") }
+    }
+    own_stroke(value_in(value_in(entry, "value"), "parameters")) ?? s.usual
+}
+
+/// The dictionary with all of them, or 0. The caller releases it.
+priv fn copy_shortcuts() -> u64 needs { Cf, Prefs } {
+    let app = Cf.string(0, "com.apple.symbolichotkeys", UTF8, false)
+    if app == 0 { return 0 }
+    defer Cf.release(app)
+    let key = Cf.string(0, "AppleSymbolicHotKeys", UTF8, false)
+    if key == 0 { return 0 }
+    defer Cf.release(key)
+    let _ = Prefs.refresh(app)
+    Prefs.copy(key, app)
+}
+
+/// `parameters` are a character, a key code and the modifier keys.
+priv fn own_stroke(parameters: u64) -> Option<bloodpad.actions.Stroke> needs { Cf } {
+    if parameters == 0 || Cf.type_of(parameters) != Cf.array_type() || Cf.count(parameters) != 3 { return .None }
+    let code = whole_number(Cf.at(parameters, 1))?
+    let held = whole_number(Cf.at(parameters, 2))?
+    if code < 0 || code > LAST_KEY || held < 0 { return .None }
+    let (code, flags) = (code.to_u16(), held.to_u64())
+    let known = bloodpad.actions.CMD | bloodpad.actions.SHIFT | bloodpad.actions.CTRL | bloodpad.actions.OPTION | bloodpad.actions.ARROW
+    if flags & known != flags { return .None }
+    // The settings only have one of the two flags that a real arrow key brings.
+    let is_arrow = code >= LEFT_ARROW && code <= UP_ARROW
+    .Some(bloodpad.actions.Stroke { code, flags: if is_arrow { flags | bloodpad.actions.ARROW } else { flags } })
+}
+
+/// It belongs to `dictionary`. 0 if there is none, or if that isn't a dictionary.
+priv fn value_in(dictionary: u64, key: str) -> u64 needs { Cf } {
+    if dictionary == 0 || Cf.type_of(dictionary) != Cf.dictionary_type() { return 0 }
+    let name = Cf.string(0, key, UTF8, false)
+    if name == 0 { return 0 }
+    defer Cf.release(name)
+    Cf.value(dictionary, name)
+}
+
+/// Settings files have true and false as booleans or as 1 and 0.
+priv fn truth_of(object: u64) -> Option<bool> needs { Cf } {
+    if Cf.type_of(object) == Cf.boolean_type() { return .Some(Cf.is_true(object)) }
+    .Some(whole_number(object)? != 0)
+}
+
+priv fn whole_number(object: u64) -> Option<i64> needs { Cf } {
+    let n: i64 = 0
+    if object == 0 || Cf.type_of(object) != Cf.number_type() || !Cf.number(object, INT64, mut n) { return .None }
+    .Some(n)
+}

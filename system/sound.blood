@@ -1,0 +1,177 @@
+/// The microphone, and which device plays the sound.
+namespace bloodpad.system
+
+/// More four-character codes: 'dIn ', 'dev#', 'inpt', 'mute', 'slay', 'stm#', 'dflt', 'hidn' and 'lnam'.
+priv const DEFAULT_INPUT: AudioAddress = AudioAddress { selector: 0x6449_6e20, scope: 0x676c_6f62 }
+priv const DEVICES: AudioAddress = AudioAddress { selector: 0x6465_7623, scope: 0x676c_6f62 }
+priv const INPUT: u32 = 0x696e_7074
+priv const MUTE_SWITCH: u32 = 0x6d75_7465
+priv const CHANNELS: AudioAddress = AudioAddress { selector: 0x736c_6179, scope: INPUT }
+priv const OUTPUT_STREAMS: AudioAddress = AudioAddress { selector: 0x7374_6d23, scope: 0x6f75_7470 }
+priv const MAY_BE_DEFAULT: AudioAddress = AudioAddress { selector: 0x6466_6c74, scope: 0x6f75_7470 }
+priv const IS_HIDDEN: AudioAddress = AudioAddress { selector: 0x6869_646e, scope: 0x676c_6f62 }
+priv const NAME: AudioAddress = AudioAddress { selector: 0x6c6e_616d, scope: 0x676c_6f62 }
+
+/// What the code below needs to know about sound devices. `object` is a device, or `SYSTEM_OBJECT`.
+pub shareable service Sound {
+    fn number(object: u32, at: AudioAddress) -> Option<u32>
+    /// Empty if there are none.
+    fn numbers(object: u32, at: AudioAddress) -> Vec<u32>
+    fn can_set(object: u32, at: AudioAddress) -> bool
+    /// macOS may make the change a moment later, or not at all. Only reading it again tells.
+    fn set_number(object: u32, at: AudioAddress, to: u32)
+    /// Its name as its maker wrote it, or "".
+    fn name(device: u32) -> str
+}
+
+pub layer Sound.Live: Sound needs { AppKit, Audio, Cf } {
+    fn number(object: u32, at: AudioAddress) -> Option<u32> {
+        let n: u32 = 0
+        let size: u32 = 4
+        if Audio.get_number(object, at, 0, 0, mut size, mut n) == 0 { .Some(n) } else { .None }
+    }
+    fn numbers(object: u32, at: AudioAddress) -> Vec<u32> { read_numbers(object, at) }
+    fn can_set(object: u32, at: AudioAddress) -> bool {
+        let answer: u8 = 0
+        Audio.can_set(object, at, mut answer) == 0 && answer != 0
+    }
+    fn set_number(object: u32, at: AudioAddress, to: u32) {
+        let n = to
+        let _ = Audio.set_number(object, at, 0, 0, 4, mut n)
+    }
+    fn name(device: u32) -> str { read_name(device) }
+}
+
+/// macOS may make a change a moment after it was asked to. This looks for one second at most.
+priv const SOUND_LOOKS: u64 = 50
+priv const SOUND_LOOK_MS: i64 = 20
+priv const SOUND_NS: u64 = 1_000_000_000
+priv const LONGEST_DEVICE: u64 = 40
+
+priv fn comes_true(is_done: () -> bool) -> bool needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    for _ in 0..SOUND_LOOKS {
+        if is_done() { return true }
+        // A sleep may take longer than asked for.
+        if std.sys.Clock.now().saturating_sub(from) >= SOUND_NS { return false }
+        std.sys.Clock.sleep(std.time.millis(SOUND_LOOK_MS))
+    }
+    is_done()
+}
+
+priv fn read_numbers(object: u32, at: AudioAddress) -> Vec<u32> needs { Audio } {
+    let size: u32 = 0
+    if Audio.size_of(object, at, 0, 0, mut size) != 0 { return [] }
+    let out: Vec<u32> = [0 for _ in 0..size / 4]
+    if out.is_empty() || Audio.get_numbers(object, at, 0, 0, mut size, mut out) != 0 { return [] }
+    out.truncate((size / 4).to_u64())
+    out
+}
+
+/// How many channels the device records. AudioBufferList: the number of buffers in 8 bytes, then 16 bytes for each, which begin with its channels.
+priv fn input_channels(device: u32) -> u32 needs { Sound } {
+    let list = Sound.numbers(device, CHANNELS)
+    let sum: u32 = 0
+    if list.is_empty() { return 0 }
+    for i in 0..list[0].to_u64() {
+        if 2 + 4 * i >= list.len() { break }
+        sum += list[2 + 4 * i]
+    }
+    sum
+}
+
+/// Where the device can be muted for all that it records: in one place, or else on every channel. Empty if a channel lacks it, because that one would
+/// go on recording.
+priv fn mute_places(device: u32) -> Vec<AudioAddress> needs { Sound } {
+    let whole = AudioAddress { selector: MUTE_SWITCH, scope: INPUT }
+    if Sound.can_set(device, whole) { return [whole] }
+    let out: Vec<AudioAddress> = []
+    for element in 1..=input_channels(device) {
+        let at = AudioAddress { selector: MUTE_SWITCH, scope: INPUT, element }
+        if !Sound.can_set(device, at) { return [] }
+        out.push(at)
+    }
+    out
+}
+
+/// How the switches are. Empty if the device doesn't say all of them.
+priv fn read_mutes(device: u32, places: Vec<AudioAddress>) -> Vec<bool> needs { Sound } {
+    let out: Vec<bool> = []
+    for at in places {
+        let .Some(n) = Sound.number(device, at) else { return [] }
+        out.push(n != 0)
+    }
+    out
+}
+
+priv fn set_mute(device: u32, at: AudioAddress, on: bool) needs { Sound } { Sound.set_number(device, at, if on { 1 } else { 0 }) }
+
+priv const NO_MUTE: str = "this microphone can't be turned off from here"
+
+/// Turns the microphone that is chosen in System Settings on or off. The text is what the device says afterwards, because somebody may rely on it.
+/// Its volume is no way to do that: level 0 of a built-in microphone still records, only more quietly.
+priv fn switch_microphone() -> str needs { Sound, std.sys.Clock } fails { bloodpad.actions.Trouble } {
+    let device = Sound.number(SYSTEM_OBJECT, DEFAULT_INPUT) ?? 0
+    if device == 0 { fail bloodpad.actions.Trouble.failed("there is no microphone") }
+    let places = mute_places(device)
+    let before = read_mutes(device, places)
+    if before.is_empty() { fail bloodpad.actions.Trouble.refused(NO_MUTE) }
+    let mute = !before.all({ m => m })
+    for at in places { set_mute(device, at, mute) }
+    if comes_true({ =>
+        let now = read_mutes(device, places)
+        !now.is_empty() && now.all({ m => m == mute })
+    }) { return if mute { "Microphone off" } else { "Microphone on" } }
+    // Maybe only some channels took it.
+    for i in 0..places.len() { set_mute(device, places[i], before[i]) }
+    fail bloodpad.actions.Trouble.failed(if mute { NO_MUTE } else { "the microphone didn't take the change, so it may still be off" })
+}
+
+/// What System Settings would show as outputs, in the order of macOS.
+priv fn sound_outputs() -> Vec<u32> needs { Sound } {
+    let out: Vec<u32> = []
+    for device in Sound.numbers(SYSTEM_OBJECT, DEVICES) {
+        if !Sound.numbers(device, OUTPUT_STREAMS).is_empty() && (Sound.number(device, MAY_BE_DEFAULT) ?? 0) != 0 && (Sound.number(device, IS_HIDDEN) ?? 0) == 0 {
+            out.push(device)
+        }
+    }
+    out
+}
+
+/// Has the sound come out of the next device, and gives its name.
+priv fn next_output() -> str needs { Sound, std.sys.Clock } fails { bloodpad.actions.Trouble } {
+    let all = sound_outputs()
+    if all.is_empty() { fail bloodpad.actions.Trouble.failed("there is no sound output") }
+    let now = Sound.number(SYSTEM_OBJECT, DEFAULT_OUTPUT) ?? 0
+    let at = all.find_index({ d => d == now })
+    if all.len() == 1 && at is .Some(_) { fail bloodpad.actions.Trouble.failed("there is only one sound output") }
+    let next = if at is .Some(i) { all[(i + 1) % all.len()] } else { all[0] }
+    Sound.set_number(SYSTEM_OBJECT, DEFAULT_OUTPUT, next)
+    if !comes_true({ => Sound.number(SYSTEM_OBJECT, DEFAULT_OUTPUT) == .Some(next) }) { fail bloodpad.actions.Trouble.failed("macOS didn't change the sound output") }
+    let name = short_name(Sound.name(next))
+    if name.is_empty() { "Another sound output" } else { name }
+}
+
+priv fn read_name(device: u32) -> str needs { AppKit, Audio, Cf } {
+    let text: u64 = 0
+    let size: u32 = 8
+    if Audio.get_object(device, NAME, 0, 0, mut size, mut text) != 0 || text == 0 { return "" }
+    defer Cf.release(text)
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    // A CFString is an NSString.
+    AppKit.utf8(Obj { raw: text }) ?? ""
+}
+
+/// On one line, and cut if it is long. Whoever made the device chose the name, so an app still has to show it with `bloodpad.config.visible`.
+priv fn short_name(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in name.trim().chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { continue }
+        if n == LONGEST_DEVICE { return "$out..." }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}

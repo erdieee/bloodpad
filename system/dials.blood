@@ -14,6 +14,10 @@ pub shareable extern service Audio {
     fn can_set(object: u32, at: AudioAddress, mut answer: u8) -> i32 = "AudioObjectIsPropertySettable"
     fn set_number(object: u32, at: AudioAddress, extra_size: u32, extra: u64, size: u32, mut value: u32) -> i32 = "AudioObjectSetPropertyData"
     fn set_level(object: u32, at: AudioAddress, extra_size: u32, extra: u64, size: u32, mut value: f32) -> i32 = "AudioObjectSetPropertyData"
+    fn size_of(object: u32, at: AudioAddress, extra_size: u32, extra: u64, mut size: u32) -> i32 = "AudioObjectGetPropertyDataSize"
+    fn get_numbers(object: u32, at: AudioAddress, extra_size: u32, extra: u64, mut size: u32, @ptr mut values: [u32]) -> i32 = "AudioObjectGetPropertyData"
+    /// A CFTypeRef that the caller releases.
+    fn get_object(object: u32, at: AudioAddress, extra_size: u32, extra: u64, mut size: u32, mut value: u64) -> i32 = "AudioObjectGetPropertyData"
 }
 
 /// Four-character codes from AudioHardware.h and AudioHardwareService.h: 'dOut', 'vmvc', 'mute', 'glob', 'outp'.
@@ -71,22 +75,32 @@ pub shareable extern service Loader {
 }
 
 /// Private calls; `f` is the address that `Loader.symbol` found. No header declares them, so a macOS update can take
-/// them away (then their address is 0) or change them. Checked on macOS 27.2: reading the brightness.
+/// them away (then their address is 0) or change them. Checked on macOS 27.2: reading the brightness and the theme.
 pub shareable extern service Hidden {
     /// DisplayServicesGetBrightness and DisplayServicesSetBrightness.
     @indirect fn get_brightness(f: u64, display: u32, mut level: f32) -> i32
     @indirect fn set_brightness(f: u64, display: u32, level: f32) -> i32
     /// CoreDockSendNotification: a CFString and 0.
     @indirect fn tell_dock(f: u64, message: u64, zero: i32)
+    /// SACLockScreenImmediate: 0 is success.
+    @indirect fn lock_screen(f: u64) -> i32
+    /// SLSGetAppearanceThemeLegacy and SLSSetAppearanceThemeLegacy: 1 is dark, 0 is light.
+    @indirect fn theme(f: u64) -> i32
+    @indirect fn set_theme(f: u64, dark: i32)
 }
 
 priv const RTLD_NOW: i32 = 2
 /// `RTLD_DEFAULT`, -2: everything that is loaded.
 priv const LOADED: u64 = 0xffff_ffff_ffff_fffe
 
+/// The address of a private call, or 0.
+priv fn find_call(path: std.ffi.CStr, name: std.ffi.CStr) -> u64 needs { Loader } {
+    let library = Loader.open(path, RTLD_NOW)
+    if library == 0 { 0 } else { Loader.symbol(library, name) }
+}
+
 priv fn display_call(name: std.ffi.CStr) -> u64 needs { Loader } fails { bloodpad.actions.Trouble } {
-    let library = Loader.open(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
-    let f = if library == 0 { 0 } else { Loader.symbol(library, name) }
+    let f = find_call(c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", name)
     if f == 0 { fail bloodpad.actions.Trouble.failed("brightness is not available on this version of macOS") }
     f
 }

@@ -22,6 +22,14 @@ priv struct World {
     keys: bool = false,
     muted: bool = false,
     front: str = "com.apple.finder",
+    /// Whether `log` has what the app is asked about the pad, and what comes of it.
+    logs_pad: bool = false,
+    pad_trouble: str = "",
+    hands: Hands = Hands {},
+    /// The Mac is kept awake.
+    awake: bool = false,
+    /// What an action for the Mac says.
+    state: Option<str> = .None,
     file: File = File { path: "/tmp/notes.txt", is_folder: false, can_run: false },
 }
 
@@ -61,7 +69,15 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
     fn press(stroke: Stroke) fails { Trouble } { note_call(f, "press ${stroke.code} ${stroke.flags}")? }
     fn type_text(chunk: str) fails { Trouble } { note_call(f, "type $chunk")? }
     fn media(key: bloodpad.core.MediaKey) fails { Trouble } { note_call(f, "media ${word_of(key)}")? }
-    fn mac(key: bloodpad.core.MacKey) fails { Trouble } { note_call(f, "mac ${word_of(key)}")? }
+    fn mac(key: bloodpad.core.MacKey) -> Option<str> fails { Trouble } {
+        note_call(f, "mac ${word_of(key)}")?
+        if key is .KeepAwake { set_world(f, { mut w => w.awake = !w.awake }) }
+        let state: Option<str> = .None
+        set_world(f, { mut w => state = w.state.clone() })
+        state
+    }
+    fn is_awake() -> bool { f.with_mutex { mut w => w.awake } }
+    fn end_awake() { set_world(f, { mut w => w.awake = false }) }
     fn scroll(pixels: i32) fails { Trouble } { note_call(f, "scroll $pixels")? }
     fn place(place: Place, screens: Vec<Screen>) fails { Trouble } { note_call(f, "place $place ${screens.len()}")? }
     fn level(dial: Dial) -> f64 fails { Trouble } {
@@ -136,6 +152,15 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
 
 priv layer FakeCallbacks(move f: Shared<Mutex<World>>): Callbacks needs { std.sys.Clock } {
     fn call(id: str) fails { Trouble } { note_call(f, "call $id")? }
+    fn close_pad(for_picture: bool, stop: Stop) -> Quiet fails { Trouble } {
+        if !f.with_mutex({ mut w => w.logs_pad }) { return Quiet {} }
+        note_call(f, if for_picture { "hide" } else { "close" })?
+        let why = f.with_mutex { mut w => w.pad_trouble.clone() }
+        if !why.is_empty() { fail Trouble.refused(why) }
+        Quiet {}
+    }
+    fn end_picture(quiet: Quiet, is_coming: bool) { if f.with_mutex({ mut w => w.logs_pad }) { set_world(f, { mut w => w.log.push(if is_coming { "coming" } else { "no picture" }) }) } }
+    fn hands() -> Hands { f.with_mutex { mut w => w.hands } }
 }
 
 /// Everything macOS was asked since the last time.
@@ -161,8 +186,8 @@ priv fn saw(f: Shared<Mutex<World>>, call: str) -> bool needs { std.sys.Clock } 
 }
 
 /// The next outcome, or "nothing" after 5 s.
-priv fn ended(r: Runner) -> str {
-    let .Some(o) = r.next_outcome(5000 * MS) else { return "nothing" }
+priv fn ended(r: Runner, within_ms: u64 = 5000) -> str {
+    let .Some(o) = r.next_outcome(within_ms * MS) else { return "nothing" }
     if o.reason.is_empty() { "${o.action}: ${word_of(o.how)}" } else { "${o.action}: ${word_of(o.how)}, ${o.reason}" }
 }
 

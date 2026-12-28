@@ -34,7 +34,7 @@ import pathlib, sys
 from PIL import Image
 
 app, images = map(pathlib.Path, sys.argv[1:])
-scenes = {"zones": "settings", "zones-taps": "button", "app-list": "apps", "places": "places", "ready": "ready", "macro-side": "macro", "learn": "learn", "viewer": "viewer"}
+scenes = {"zones": "settings", "zones-taps": "button", "actions-mac": "actions", "app-list": "apps", "places": "places", "ready": "ready", "macro-side": "macro", "learn": "learn", "viewer": "viewer"}
 both = {scene + end: f"{name}-{look}" for scene, name in scenes.items() for end, look in (("", "dark"), ("-light", "light"))}
 for name, to in both.items():
     # 256 colours are enough for these windows, and make the files a third as large.

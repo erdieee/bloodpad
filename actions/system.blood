@@ -77,7 +77,12 @@ pub shareable service System {
     /// Types at most `CHUNK_UNITS` UTF-16 units.
     fn type_text(chunk: str) fails { Trouble }
     fn media(key: bloodpad.core.MediaKey) fails { Trouble }
-    fn mac(key: bloodpad.core.MacKey) fails { Trouble }
+    /// Gives the new state, such as "Microphone off", if there is one to show.
+    fn mac(key: bloodpad.core.MacKey) -> Option<str> fails { Trouble }
+    /// Whether `MacKey.KeepAwake` is on. Neither this nor `end_awake` waits for a running action.
+    fn is_awake() -> bool { false }
+    /// Turns it off. Does nothing if it isn't on.
+    fn end_awake() {}
     /// More than 0 is up.
     fn scroll(pixels: i32) fails { Trouble }
     /// Moves, minimises or closes the window that is used now, or shows Mission Control and the like.
@@ -98,9 +103,29 @@ pub shareable service System {
     fn run(program: Program, stop: Stop) -> Ended fails { Trouble }
 }
 
-/// Runs a callback of `config.blood`. The app has the function.
+/// The time without popups that one picture asked for, and the one that was there before.
+@derive(Copy, Eq, std.Show)
+pub struct Quiet { pub until: u64 = 0, pub before: u64 = 0 }
+
+/// What the hands do now, as far as the app knows.
+@derive(Copy, Eq, std.Show)
+pub struct Hands {
+    /// A hold key is down, a finger is on the trackpad or a pad is open.
+    pub is_busy: bool = false,
+    /// Counts how often the Mac slept.
+    pub sleeps: u64 = 0,
+}
+
+/// What only the app can do for an action. Without an app there is no pad to close, and nobody's hands are known.
 pub shareable service Callbacks {
+    /// Runs a callback of `config.blood`.
     fn call(id: str) fails { Trouble }
+    /// Closes the open pad as if another key had been pressed: the pointer is free, and no pad opens before all hold keys were up. Fails if that
+    /// can't be confirmed soon, or for a picture if a popup may still be on the screen. Then nothing may be done.
+    fn close_pad(for_picture: bool, stop: Stop) -> Quiet fails { Trouble } { Quiet {} }
+    /// After `close_pad` for a picture, with what that gave: whether macOS will take one. Popups may come back, at once or a moment later.
+    fn end_picture(quiet: Quiet, is_coming: bool) {}
+    fn hands() -> Hands { Hands {} }
 }
 
 /// For an app without `config.blood`.

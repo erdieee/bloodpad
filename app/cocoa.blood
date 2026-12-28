@@ -199,6 +199,7 @@ pub const POPUPS: i64 = 14
 /// The icon in the Dock was clicked.
 pub const REOPEN: i64 = 15
 pub const UPDATES: i64 = 16
+pub const AWAKE: i64 = 17
 
 pub fn has(bits: u64, tag: i64) -> bool { bits & (1u64 << tag.to_u64()) != 0 }
 

@@ -24,6 +24,15 @@ pub shareable extern service Cf {
     fn boolean_type() -> u64 = "CFBooleanGetTypeID"
     fn is_true(boolean: u64) -> bool = "CFBooleanGetValue"
     fn is_equal(a: u64, b: u64) -> bool = "CFEqual"
+    fn dictionary_type() -> u64 = "CFDictionaryGetTypeID"
+    /// It belongs to the dictionary, as an item of an array does to the array. 0 if there is none.
+    fn value(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn array_type() -> u64 = "CFArrayGetTypeID"
+    fn count(array: u64) -> i64 = "CFArrayGetCount"
+    fn at(array: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn number_type() -> u64 = "CFNumberGetTypeID"
+    /// False if it doesn't fit.
+    fn number(number: u64, kind: i64, mut out: i64) -> bool = "CFNumberGetValue"
     fn retain(object: u64) -> u64 = "CFRetain"
     fn release(object: u64) = "CFRelease"
 }

@@ -36,6 +36,9 @@ pub struct Outcome {
     pub how: How,
     /// In plain English, for the user. Empty when it worked.
     pub reason: str,
+    /// What the Mac is like now, such as "Microphone off". Only for a `mac` action that worked and has something to say, and for a macro the last
+    /// one of its steps. It can have the name of a device in it, which is foreign text.
+    pub state: Option<str> = .None,
     /// One for each step that a macro left out.
     pub left_out: Vec<LeftOut> = [],
 }

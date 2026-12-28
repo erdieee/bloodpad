@@ -2,7 +2,7 @@
 namespace bloodpad.config
 
 /// The one of scripts/version.txt.
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 priv const SAMPLE_LAYOUT: str = r##"# Bloodpad layout
 #

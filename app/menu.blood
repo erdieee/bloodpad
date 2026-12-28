@@ -6,7 +6,7 @@ pub enum Icon { Off, Plain, Active, Error }
 
 /// All that the menu shows. The menu only changes when this does.
 @derive(Eq, std.Show)
-pub struct MenuFacts { icon: Icon, status: str, layer: str, problem: str, is_on: bool, popups: bool, login: Login }
+pub struct MenuFacts { icon: Icon, status: str, layer: str, problem: str, is_on: bool, awake: bool, popups: bool, login: Login }
 
 pub fn State.menu_facts(s: State) -> MenuFacts {
     let warning = s.warning()
@@ -17,6 +17,7 @@ pub fn State.menu_facts(s: State) -> MenuFacts {
         layer: if layer.is_empty() { "No pad open" } else { "Pad: $layer" },
         problem: "${short(warning, 70)}${if s.older > 0 && warning == s.trouble { " (and ${s.older} more)" } else { "" }}",
         is_on: s.is_on,
+        awake: s.awake,
         popups: s.settings.overlay,
         login: s.login,
     }
@@ -36,7 +37,7 @@ priv fn short(text: str, most: u64) -> str {
 
 pub struct Status {
     priv bar: Obj, priv item: Obj, priv button: Obj, priv plain: Option<Obj>, priv active: Option<Obj>, priv error: Option<Obj>,
-    priv toggle: Obj, priv layer: Obj, priv problem: Obj, priv popups: Obj, priv login: Obj,
+    priv toggle: Obj, priv layer: Obj, priv problem: Obj, priv awake: Obj, priv popups: Obj, priv login: Obj,
     priv shown: Option<MenuFacts> = .None,
 }
 
@@ -60,6 +61,9 @@ pub fn Status.add(app: Obj) -> Status needs { Cocoa, std.mem.Arena } {
     let layer = menu_item(menu, app, "", 0, "")
     Cocoa.set_enabled(layer, false)
     let problem = menu_item(menu, app, "", PROBLEM, "")
+    // Only there while it is so, and a click ends it.
+    let awake = menu_item(menu, app, "Keeping the Mac awake", AWAKE, "")
+    Cocoa.set_state(awake, 1)
     Cocoa.add(menu, Cocoa.separator(Cocoa.ns_menu_item()))
     let _ = menu_item(menu, app, "Settings…", SETTINGS, ",")
     let _ = menu_item(menu, app, "Live Viewer…", VIEWER, "")
@@ -76,7 +80,7 @@ pub fn Status.add(app: Obj) -> Status needs { Cocoa, std.mem.Arena } {
     let _ = menu_item(menu, app, "Quit Bloodpad", QUIT, "q")
     Cocoa.set_menu(item, menu)
     Status {
-        bar, item, button: Cocoa.button(item), plain: picture(ICON_PLAIN, true), active: picture(ICON_ACTIVE, true), error: picture(ICON_ERROR, true), toggle, layer, problem, popups, login,
+        bar, item, button: Cocoa.button(item), plain: picture(ICON_PLAIN, true), active: picture(ICON_ACTIVE, true), error: picture(ICON_ERROR, true), toggle, layer, problem, awake, popups, login,
     }
 }
 
@@ -103,6 +107,7 @@ pub fn Status.show(mut m: Status, f: MenuFacts) needs { Cocoa, std.mem.Arena } {
     Cocoa.set_title(m.layer, ns(f.layer))
     Cocoa.set_title(m.problem, ns(f.problem))
     Cocoa.set_hidden(m.problem, f.problem.is_empty())
+    Cocoa.set_hidden(m.awake, !f.awake)
     Cocoa.set_state(m.popups, if f.popups { 1 } else { 0 })
     Cocoa.set_hidden(m.login, f.login is .Unavailable)
     // -1 is a dash: macOS waits for the user's OK.

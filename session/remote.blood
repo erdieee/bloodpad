@@ -107,7 +107,7 @@ priv fn post_app(b: Board, number: u64, bundle_id: str) {
     }
 }
 
-/// Brings `p` up to date without holding up the touch task. False when there is nothing new.
+/// Brings `p` up to date without holding up the touch task. False when there is nothing new, or when `p.is_behind`.
 pub fn Remote.look(r: Remote, mut p: Picture) -> bool {
     if !r.board.with({ b => copy_words(b.canvas, mut p) }) { return false }
     decode_picture(mut p)

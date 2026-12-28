@@ -1,0 +1,139 @@
+/// What `Action.Mac` does with the Mac itself.
+namespace bloodpad.system
+
+/// IOKit. The results are IOReturn; 0 is success.
+pub shareable extern service Power {
+    /// `kind` and `name` are CFStringRef.
+    fn hold(kind: u64, level: u32, name: u64, mut id: u32) -> i32 = "IOPMAssertionCreateWithName"
+    fn let_go(id: u32) -> i32 = "IOPMAssertionRelease"
+}
+
+/// The parts of the code below that are macOS. Whoever provides `Mac` provides it too: Blood
+/// refuses to let `Mac` do that itself, because this needs `Hidden`.
+pub shareable service Switches {
+    fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble }
+    /// The address of a private call, or 0. The next three take one.
+    fn find(library: std.ffi.CStr, name: std.ffi.CStr) -> u64
+    fn lock(f: u64) -> i32
+    fn is_dark(f: u64) -> bool
+    fn set_dark(f: u64, dark: bool)
+    /// `AppleSymbolicHotKeys` as it is now, or 0. The caller releases it.
+    fn shortcuts() -> u64
+    /// Keeps the Mac awake until `let_go`. 0 if macOS refuses.
+    fn hold() -> u32
+    fn let_go(id: u32)
+}
+
+pub layer Switches.Live: Switches needs { Cf, Events, Hidden, Loader, Power, Prefs } {
+    fn press(stroke: bloodpad.actions.Stroke) fails { bloodpad.actions.Trouble } { press_key(stroke)? }
+    fn find(library: std.ffi.CStr, name: std.ffi.CStr) -> u64 { find_call(library, name) }
+    fn lock(f: u64) -> i32 { Hidden.lock_screen(f) }
+    fn is_dark(f: u64) -> bool { Hidden.theme(f) != 0 }
+    fn set_dark(f: u64, dark: bool) { Hidden.set_theme(f, if dark { 1 } else { 0 }) }
+    fn shortcuts() -> u64 { copy_shortcuts() }
+    fn hold() -> u32 { hold_awake() }
+    fn let_go(id: u32) { let _ = Power.let_go(id) }
+}
+
+/// `kIOPMAssertionLevelOn`
+priv const LEVEL_ON: u32 = 255
+/// Less than the action's limit in `bloodpad.actions`.
+priv const PMSET_NS: u64 = 1_500_000_000
+
+/// The assertion that keeps the Mac awake, or 0, and how often it was ended from outside.
+priv struct Awake { id: Atomic<u64>, ends: Atomic<u64> }
+
+priv fn new_awake() -> Shared<Awake> { Shared.new(Awake { id: Atomic.new<u64>(0), ends: Atomic.new<u64>(0) }) }
+
+/// Does it, and gives the new state if there is one to show.
+priv fn use_mac(key: bloodpad.core.MacKey, awake: Shared<Awake>) -> Option<str> needs {
+    Cf, Sound, Switches, std.sys.Clock, std.sys.Process,
+} fails { bloodpad.actions.Trouble } {
+    if shortcut_of(key) is .Some(s) {
+        Switches.press(stroke_now(s)?)?
+        return .None
+    }
+    match key {
+        .LockScreen => lock_screen()?
+        .DisplayOff => turn_display_off()?
+        .DarkMode => return .Some(switch_theme()?)
+        .KeepAwake => return .Some(switch_awake(awake)?)
+        .Microphone => return .Some(switch_microphone()?)
+        .SoundOutput => return .Some(next_output()?)
+        // Those have a shortcut.
+        .Screenshot | .ScreenshotArea | .ScreenshotBar | .NextDesktop | .PreviousDesktop => {}
+    }
+    .None
+}
+
+priv fn lock_screen() needs { Switches } fails { bloodpad.actions.Trouble } {
+    let f = Switches.find(c"/System/Library/PrivateFrameworks/login.framework/login", c"SACLockScreenImmediate")
+    // Not with ctrl+cmd+Q instead: where another letter is on that key, the app in front would get it, and nothing would lock.
+    if f == 0 || Switches.lock(f) != 0 { fail bloodpad.actions.Trouble.failed("macOS didn't lock the screen") }
+}
+
+priv fn turn_display_off() needs { std.sys.Process } fails { bloodpad.actions.Trouble } {
+    let cmd = std.sys.command("/usr/bin/pmset")
+    std.sys.arg(mut cmd, "displaysleepnow")
+    std.sys.timeout(mut cmd, PMSET_NS)
+    if !((try std.sys.Process.run_status(cmd)) is .Ok(o) && o.status is .Code(0)) { fail bloodpad.actions.Trouble.failed("macOS didn't turn the display off") }
+}
+
+priv fn theme_call(name: std.ffi.CStr) -> u64 needs { Switches } fails { bloodpad.actions.Trouble } {
+    let f = Switches.find(c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", name)
+    if f == 0 { fail bloodpad.actions.Trouble.failed("dark mode can't be changed on this version of macOS") }
+    f
+}
+
+priv fn switch_theme() -> str needs { Switches, std.sys.Clock } fails { bloodpad.actions.Trouble } {
+    let (get, set) = (theme_call(c"SLSGetAppearanceThemeLegacy")?, theme_call(c"SLSSetAppearanceThemeLegacy")?)
+    let dark = !Switches.is_dark(get)
+    Switches.set_dark(set, dark)
+    if !comes_true({ => Switches.is_dark(get) == dark }) { fail bloodpad.actions.Trouble.failed("macOS didn't change dark mode") }
+    if dark { "Dark mode on" } else { "Dark mode off" }
+}
+
+/// macOS drops the assertion when this process ends, however that happens, so it can't outlive a crash. An end from outside always wins, also over a
+/// call to macOS that is still under way.
+priv fn switch_awake(awake: Shared<Awake>) -> str needs { Switches } fails { bloodpad.actions.Trouble } {
+    let ends = awake.with { a => a.ends.load(.SeqCst) }
+    if may_sleep(awake) { return "The Mac may sleep again" }
+    let id = Switches.hold()
+    if id == 0 { fail bloodpad.actions.Trouble.failed("macOS refused to keep the Mac awake") }
+    // An action that macOS held up may have been faster.
+    if !awake.with({ a => a.id.compare_exchange(0, id.to_u64(), .SeqCst, .SeqCst).1 }) { Switches.let_go(id) }
+    // Looked at after the id is there: a later end finds it.
+    if awake.with({ a => a.ends.load(.SeqCst) }) != ends {
+        if awake.with({ a => a.id.compare_exchange(id.to_u64(), 0, .SeqCst, .SeqCst).1 }) { Switches.let_go(id) }
+        fail bloodpad.actions.Trouble.failed("stopped")
+    }
+    "The Mac stays awake"
+}
+
+priv fn hold_awake() -> u32 needs { Cf, Power } {
+    let kind = Cf.string(0, "PreventUserIdleDisplaySleep", UTF8, false)
+    if kind == 0 { return 0 }
+    defer Cf.release(kind)
+    let name = Cf.string(0, "Bloodpad keeps the Mac awake", UTF8, false)
+    if name == 0 { return 0 }
+    defer Cf.release(name)
+    let id: u32 = 0
+    if Power.hold(kind, LEVEL_ON, name, mut id) == 0 { id } else { 0 }
+}
+
+/// Ends it. False if it wasn't on.
+priv fn may_sleep(awake: Shared<Awake>) -> bool needs { Switches } {
+    let id = awake.with { a => a.id.swap(0, .SeqCst) }
+    if id != 0 { Switches.let_go(id.to_u32()) }
+    id != 0
+}
+
+priv fn end_awake_now(awake: Shared<Awake>) needs { Switches } {
+    awake.with { a => { let _ = a.ends.fetch_add(1, .SeqCst) } }
+    let _ = may_sleep(awake)
+}
+
+priv fn close_awake(move awake: Shared<Awake>) needs { Switches } {
+    let _ = may_sleep(awake)
+    Shared.release(move awake)
+}

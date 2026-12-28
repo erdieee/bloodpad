@@ -107,6 +107,19 @@ test "a reader never gets half of a new picture" {
     assert torn == 0 && good > 10
 }
 
+test "a reader knows when the touch task was always faster, and not only that nothing is new" {
+    let c = new_canvas()
+    let p = Picture.new()
+    begin_drawing(c)
+    end_drawing(c)
+    let looks: Vec<(bool, bool)> = [(copy_words(c, mut p), p.is_behind), (copy_words(c, mut p), p.is_behind)]
+    begin_drawing(c)
+    looks.push((copy_words(c, mut p), p.is_behind))
+    end_drawing(c)
+    looks.push((copy_words(c, mut p), p.is_behind))
+    assert looks == [(true, false), (false, false), (false, true), (true, false)]
+}
+
 test "the queue gives orders to another task, in order, and refuses the one too many" {
     let queue = order_queue()
     let (s, remote) = connect(Setup { layout: test_layout() }, OrderQueue.new(queue))

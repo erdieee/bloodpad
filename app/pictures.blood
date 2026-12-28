@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 111] = [
+priv const SCENES: [Scene; 112] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -56,6 +56,7 @@ priv const SCENES: [Scene; 111] = [
     Scene { name: "list-edge-light", window: .Settings, dark: false },
     Scene { name: "actions-open", window: .Settings, dark: true },
     Scene { name: "actions-mac", window: .Settings, dark: true },
+    Scene { name: "actions-mac-light", window: .Settings, dark: false },
     Scene { name: "actions-previous", window: .Settings, dark: true },
     Scene { name: "actions-top", window: .Settings, dark: true },
     Scene { name: "actions-play", window: .Settings, dark: true },
@@ -274,9 +275,9 @@ fn State.pose(mut s: State, name: str) {
             s.open_from(.Action(.Zone), action_field())
             s.move_in_list(.MarkBy(1))
         },
-        "actions-open" | "actions-mac" | "actions-previous" | "actions-top" | "actions-play" | "actions-macro" | "actions-search" | "actions-small" => {
+        "actions-open" | "actions-mac" | "actions-mac-light" | "actions-previous" | "actions-top" | "actions-play" | "actions-macro" | "actions-search" | "actions-small" => {
             match name {
-                "actions-mac" => s.give_button(.Mac(.KeepAwake)),
+                "actions-mac" | "actions-mac-light" => s.give_button(.Mac(.KeepAwake)),
                 "actions-previous" => s.give_button(.Media(.Previous)),
                 "actions-macro" => {
                     let long = bloodpad.core.Macro { name: "everything_for_a_very_long_day_at_my_desk", timeout_ms: 5000, steps: [.Wait(1)] }

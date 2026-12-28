@@ -43,6 +43,11 @@ pub struct Works {
     priv quit_bell: std.sync.Channel<u8>,
     /// Somebody wants to know which apps there are.
     priv apps_bell: std.sync.Channel<u8>,
+    /// The Mac may sleep again.
+    priv awake_bell: std.sync.Channel<u8>,
+    /// `MacKey.KeepAwake` is on, for the menu.
+    priv awake: Atomic<bool>,
+    priv closing: Shared<Closing>,
     priv home: str,
     priv stopping: Atomic<bool>,
     /// The engine shall start again.
@@ -79,6 +84,9 @@ pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.S
         engine_bell: std.sync.Channel.new<u8>(1),
         quit_bell: std.sync.Channel.new<u8>(1),
         apps_bell: std.sync.Channel.new<u8>(1),
+        awake_bell: std.sync.Channel.new<u8>(1),
+        awake: Atomic.new<bool>(false),
+        closing: Closing.new(),
         stopping: Atomic.new<bool>(false),
         again: Atomic.new<bool>(false),
         learning: Atomic.new<bool>(false),
@@ -90,7 +98,7 @@ pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.S
 }
 
 pub fn Works.close(move w: Works) {
-    let Works { runner, live, front_app, orders, remotes, news, last_tap, wanted, main_bell, engine_bell, quit_bell, apps_bell, home: _, stopping: _, again: _, learning: _, halted: _, panicked: _, retry_ns: _, all_gone } = move w
+    let Works { runner, live, front_app, orders, remotes, news, last_tap, wanted, main_bell, engine_bell, quit_bell, apps_bell, awake_bell, awake: _, closing, home: _, stopping: _, again: _, learning: _, halted: _, panicked: _, retry_ns: _, all_gone } = move w
     bloodpad.actions.Runner.close(move runner)
     release_live(move live)
     Shared.release_mutex(move front_app)
@@ -103,6 +111,8 @@ pub fn Works.close(move w: Works) {
     std.sync.Channel.release(move engine_bell)
     std.sync.Channel.release(move quit_bell)
     std.sync.Channel.release(move apps_bell)
+    std.sync.Channel.release(move awake_bell)
+    Shared.release(move closing)
     std.sync.WaitFlag.close(move all_gone)
 }
 
@@ -127,7 +137,14 @@ pub fn Works.tell(w: Works, move news: News) {
 pub fn Works.halt(w: Works) {
     w.halted.store(true, .SeqCst)
     w.runner.cancel_all()
+    // After that: an action that turns it on just now sees that it was cancelled.
+    w.end_awake()
 }
+
+/// The Mac may sleep again, whatever an action wanted. Waits for nothing.
+pub fn Works.end_awake(w: Works) { ring(w.awake_bell) }
+
+pub fn Works.is_awake(w: Works) -> bool { w.awake.load(.SeqCst) }
 
 pub fn Works.resume(w: Works) { w.halted.store(false, .SeqCst) }
 
@@ -178,6 +195,7 @@ pub fn Works.run(w: Works, main: () -> ()) needs {
         let waker = fork { run_waker(w) }
         let runner = fork { w.runner.run() }
         let outcomes = fork { run_outcomes(w) }
+        let awake = fork { run_awake(w) }
         let orders = fork { run_orders(w) }
         let files = fork { run_files(w) }
         let events = fork { run_events(w) }
@@ -196,6 +214,8 @@ pub fn Works.run(w: Works, main: () -> ()) needs {
         // If macOS doesn't answer an action, the guard ends the process.
         let _ = w.runner.stop(3 * SECOND)
         runner.join_ok()
+        std.sync.Channel.close(w.awake_bell)
+        awake.join_ok()
         outcomes.join_ok()
         files.join_ok()
         events.join_ok()
@@ -220,9 +240,27 @@ priv fn run_waker(w: Works) needs { Alarm } {
     while (try w.main_bell.recv()) is .Ok(_) { Alarm.wake() }
 }
 
-priv fn run_outcomes(w: Works) {
+priv fn run_outcomes(w: Works) needs { bloodpad.actions.System } {
     while !w.is_stopping() {
         if w.runner.next_outcome(SECOND) is .Some(o) { w.tell(.Done(o.clone())) }
+        // Also without an outcome: a macro may go on for long after such a step.
+        w.look_awake()
+    }
+}
+
+/// Tells the main thread when the menu has to change.
+priv fn Works.look_awake(w: Works) needs { bloodpad.actions.System } {
+    let on = bloodpad.actions.System.is_awake()
+    if w.awake.swap(on, .SeqCst) != on { ring(w.main_bell) }
+}
+
+/// Lets the Mac sleep again whenever the bell rings, and when the app ends.
+priv fn run_awake(w: Works) needs { bloodpad.actions.System } {
+    loop {
+        let is_over = !((try w.awake_bell.recv()) is .Ok(_))
+        bloodpad.actions.System.end_awake()
+        w.look_awake()
+        if is_over { return }
     }
 }
 
@@ -263,7 +301,10 @@ priv fn run_orders(w: Works) needs { std.sys.Clock } {
             .HoldEnded { .. } => {},
         }
         // It may have been halted just before this one was handed over.
-        if w.halted.load(.SeqCst) { w.runner.cancel_all() }
+        if w.halted.load(.SeqCst) {
+            w.runner.cancel_all()
+            w.end_awake()
+        }
     }
 }
 
@@ -377,13 +418,21 @@ priv fn Works.hand_over(w: Works, move remote: bloodpad.session.Remote) {
 
 /// A session for the engine, and its other end on the way to the main thread.
 pub fn Works.connect(w: Works) -> bloodpad.session.Session<AppSink> {
+    let (session, remote) = w.connect_both()
+    remote.close()
+    session
+}
+
+/// The same, with another end for whoever runs the session.
+fn Works.connect_both(w: Works) -> (bloodpad.session.Session<AppSink>, bloodpad.session.Remote) {
     let (session, remote) = bloodpad.session.connect(w.setup(), w.new_sink())
     let (is_on, front) = w.wanted.with { mut x => (x.is_on, x.front_app.clone()) }
     remote.set_on(is_on)
     remote.front_app(front)
+    let own = remote.share()
     w.hand_over(move remote)
     ring(w.main_bell)
-    session
+    (move session, move own)
 }
 
 /// Runs on the touch task: only `try_send` here.
@@ -407,13 +456,18 @@ impl bloodpad.session.OrderSink for AppSink {
 }
 
 /// Runs a function of config.blood on a worker of `bloodpad.actions`. What it answers is queued as if a zone had asked for it.
-pub layer ConfigCalls(move files: Shared<bloodpad.config.Live>, move front: Shared<Mutex<str>>, move out: std.sync.Sink<bloodpad.session.Order>): bloodpad.actions.Callbacks needs { std.sys.Clock } {
+pub layer ConfigCalls(move files: Shared<bloodpad.config.Live>, move front: Shared<Mutex<str>>, move out: std.sync.Sink<bloodpad.session.Order>, move closes: Closer): bloodpad.actions.Callbacks needs { std.sys.Clock } {
     let live: Shared<bloodpad.config.Live> = move files
     defer release_live(move live)
     let front_app: Shared<Mutex<str>> = move front
     defer release_text(move front_app)
     let orders: std.sync.Sink<bloodpad.session.Order> = move out
     defer release_orders(move orders)
+    let closer: Closer = move closes
+    defer Closer.close(move closer)
+    fn close_pad(for_picture: bool, stop: bloodpad.actions.Stop) -> bloodpad.actions.Quiet fails { bloodpad.actions.Trouble } { closer.close_pad(for_picture, stop)? }
+    fn end_picture(quiet: bloodpad.actions.Quiet, is_coming: bool) { closer.end_picture(quiet, is_coming) }
+    fn hands() -> bloodpad.actions.Hands { closer.hands() }
     fn call(id: str) fails { bloodpad.actions.Trouble } {
         match call_config(live, id, front_app.with_mutex({ mut f => f.clone() })) {
             .Err(e) => fail bloodpad.actions.Trouble.failed(first_problem(e)),

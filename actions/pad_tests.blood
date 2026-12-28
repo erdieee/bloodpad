@@ -1,0 +1,169 @@
+/// The actions that close the pad first, and the one that waits for the hands.
+namespace bloodpad.actions
+
+priv const CLOSING: [(bloodpad.core.MacKey, str); 5] = [
+    (.LockScreen, "close; mac lock_screen"), (.DisplayOff, "close; mac display_off"), (.Screenshot, "hide; mac screenshot; coming"),
+    (.ScreenshotArea, "hide; mac screenshot_area; coming"), (.ScreenshotBar, "hide; mac screenshot_bar; coming"),
+]
+
+test "the pad is closed before the screen goes away or a picture is taken, also in a macro, and nothing happens if it can't be" {
+    let f = fake()
+    set_world(f, { mut w => w.logs_pad = true })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            for (key, all) in CLOSING {
+                r.set_macros([new_macro("m", 5000, [.Run(.Mac(key)), .Run(.Keys("a"))])])
+                assert r.submit(.Mac(key)) && ended(r) == "mac ${word_of(key)}: ok" && asked(f) == all
+                assert r.submit(.Macro("m")) && ended(r) == "macro \"m\": ok" && asked(f) == "$all; press 0 0"
+                set_world(f, { mut w => w.pad_trouble = "it is stuck" })
+                let first = all.split(";")[0].clone()
+                assert r.submit(.Mac(key)) && ended(r) == "mac ${word_of(key)}: refused, it is stuck" && asked(f) == first
+                assert r.submit(.Macro("m")) && ended(r) == "macro \"m\": refused, step 1: it is stuck" && asked(f) == first
+                set_world(f, { mut w => w.pad_trouble = "" })
+            }
+            // Those are for using several times in a row.
+            for key in [bloodpad.core.MacKey.NextDesktop, .PreviousDesktop, .DarkMode, .KeepAwake, .Microphone, .SoundOutput] {
+                assert r.submit(.Mac(key)) && ended(r) == "mac ${word_of(key)}: ok" && asked(f) == "mac ${word_of(key)}"
+            }
+            // The popups come back at once when there is no picture.
+            set_world(f, { mut w => w.broken = "mac" })
+            assert r.submit(.Mac(.Screenshot)) && ended(r) == "mac screenshot: failed, mac is broken" && asked(f) == "hide; mac screenshot; no picture"
+        })
+    }
+    f.release_mutex()
+}
+
+priv fn turns_off(f: Shared<Mutex<World>>, within_ms: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..within_ms / 5 {
+        if f.with_mutex({ mut w => w.log.contains("mac display_off") }) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "the display goes off a moment after the hands are away, and other actions don't wait for that" {
+    let f = fake()
+    set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Mac(.DisplayOff)) && r.submit(.Keys("a")) && ended(r) == "keys: ok"
+            r.set_macros([new_macro("m", 5000, [.Run(.Mac(.DisplayOff))])])
+            assert !turns_off(f, 400)
+            // A short lift is not enough.
+            set_world(f, { mut w => w.hands = Hands {} })
+            assert !turns_off(f, 100)
+            set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+            assert !turns_off(f, 400)
+            let away = std.sys.Clock.now()
+            set_world(f, { mut w => w.hands = Hands {} })
+            assert ended(r) == "mac display_off: ok" && std.sys.Clock.now() - away >= HANDS_AWAY_NS && asked(f) == "press 0 0; mac display_off"
+            // While a macro waits in the same way, keys go on, too.
+            set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+            assert r.submit(.Macro("m")) && !turns_off(f, 100) && r.submit(.Keys("a")) && ended(r) == "keys: ok"
+            set_world(f, { mut w => w.hands = Hands {} })
+            assert ended(r) == "macro \"m\": ok"
+        })
+    }
+    f.release_mutex()
+}
+
+test "a key-up that nobody ever saw keeps the display on for five seconds only" {
+    let f = fake()
+    set_world(f, { mut w =>
+        w.hands = Hands { is_busy: true }
+        w.logs_pad = true
+    })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            let from = std.sys.Clock.now()
+            assert r.submit(.Mac(.DisplayOff)) && r.next_outcome(8000 * MS) is .Some(o) && o.how == .Ok
+            let took = std.sys.Clock.now() - from
+            assert took >= LONGEST_HANDS_NS && took < LONGEST_HANDS_NS + SECOND
+        })
+    }
+    // The pad may be open again, so it is closed once more.
+    assert asked(f) == "close; close; mac display_off"
+    f.release_mutex()
+}
+
+test "whoever uses the pad again keeps the display on, also after five seconds, and so does a pad that can't be closed again" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+            assert r.submit(.Mac(.DisplayOff)) && !turns_off(f, 200)
+            set_world(f, { mut w => w.hands = Hands {} })
+            assert !turns_off(f, 100)
+            set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+            assert ended(r, 8000) == "mac display_off: failed, the trackpad was used again, so the display was left on"
+            set_world(f, { mut w => w.logs_pad = true })
+            assert r.submit(.Mac(.DisplayOff)) && !turns_off(f, 500)
+            set_world(f, { mut w => w.pad_trouble = "it is stuck" })
+            assert ended(r, 8000) == "mac display_off: refused, it is stuck"
+        })
+    }
+    assert asked(f) == "close; close"
+    f.release_mutex()
+}
+
+test "Off and quitting end the wait for the hands at once, and after a sleep the display stays on" {
+    let f = fake()
+    set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Mac(.DisplayOff)) && !turns_off(f, 100)
+            r.cancel_all()
+            assert ended(r) == "mac display_off: failed, cancelled"
+            set_world(f, { mut w => w.hands = Hands {} })
+            assert !turns_off(f, 500)
+            set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+            assert r.submit(.Mac(.DisplayOff)) && !turns_off(f, 100)
+            set_world(f, { mut w => w.hands = Hands { sleeps: 1 } })
+            assert ended(r) == "mac display_off: failed, the Mac slept in the meantime, so the display was left on"
+            set_world(f, { mut w => w.hands = Hands { is_busy: true } })
+            // The runner stops while this one waits. It has 5 s for that, and needs far less.
+            assert r.submit(.Mac(.DisplayOff)) && !turns_off(f, 100)
+            let from = std.sys.Clock.now()
+            assert r.stop(5000 * MS) && std.sys.Clock.now() - from < SECOND
+        })
+    }
+    assert asked(f) == ""
+    f.release_mutex()
+}
+
+test "keep awake is off again when it was stopped or took too long, also in a macro" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (in_macro, by_limit) in [(false, false), (true, false), (false, true), (true, true)] {
+            let f = fake()
+            set_world(f, { mut w => w.stuck = "mac" })
+            assert with_runner(f, Options {}, { r =>
+                r.set_macros([new_macro("m", 5000, [.Run(.Mac(.KeepAwake))])])
+                assert r.submit(if in_macro { .Macro("m") } else { .Mac(.KeepAwake) }) && saw(f, "mac keep_awake")
+                if !by_limit { r.cancel_all() }
+                assert ended(r).contains(if by_limit { "too long" } else { "cancelled" })
+                // Only now macOS answers.
+                set_world(f, { mut w => w.stuck = "" })
+            })
+            assert !f.with_mutex({ mut w => w.awake })
+            // An action that nobody stopped leaves it on.
+            assert with_runner(f, Options {}, { r => assert r.submit(.Mac(.KeepAwake)) && ended(r) == "mac keep_awake: ok" }) && f.with_mutex({ mut w => w.awake })
+            f.release_mutex()
+        }
+    }
+}
+
+test "a macro gives the state of its last step that has one" {
+    let f = fake()
+    set_world(f, { mut w => w.state = .Some("Microphone off") })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 5000, [.Run(.Mac(.Microphone)), .Wait(200), .Run(.Mac(.SoundOutput)), .Run(.Keys("a"))]), new_macro("n", 5000, [.Run(.Keys("a"))])])
+            // The state is there with the call, and the next step is a wait.
+            assert r.submit(.Macro("m")) && saw(f, "mac microphone") && is_quiet(r)
+            set_world(f, { mut w => w.state = .Some("HDMI") })
+            assert r.next_outcome(5000 * MS) is .Some(o) && o.state == .Some("HDMI")
+            assert r.submit(.Macro("n")) && r.next_outcome(5000 * MS) is .Some(o) && o.how == .Ok && o.state is .None
+        })
+    }
+    f.release_mutex()
+}

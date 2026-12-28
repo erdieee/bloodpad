@@ -72,6 +72,8 @@ pub struct Picture {
     pub shape: Option<Seen> = .None,
     /// Orders that were lost because the queue was full.
     pub lost: u64 = 0,
+    /// The last look came to nothing because the touch task was always faster, so all this may be old.
+    pub is_behind: bool = false,
     priv version: u64 = 0,
     priv raw: Vec<u64> = [],
 }
@@ -186,6 +188,7 @@ priv const TRIES: u64 = 50
 /// Copies the numbers. False when nothing changed since the last time, or when the touch task was always faster.
 priv fn copy_words(c: Canvas, mut p: Picture) -> bool {
     let words: [Atomic<u64>] = c.words.view_of()
+    p.is_behind = false
     for _ in 0..TRIES {
         let version = c.version.load(.SeqCst)
         if version == p.version && version != 0 { return false }
@@ -201,6 +204,7 @@ priv fn copy_words(c: Canvas, mut p: Picture) -> bool {
             return true
         }
     }
+    p.is_behind = true
     false
 }
 

@@ -1,0 +1,170 @@
+/// Closes the pad for an action that takes the screen away or takes a picture of it. The action runs on a worker, the pointer belongs to the
+/// engine's run, and the popups to the main thread. The worker asks both and waits, but not for long. It never touches the pointer itself, and
+/// neither of the two ever waits for it.
+namespace bloodpad.app
+
+/// Only atomics, so nobody holds up anybody.
+pub struct Closing {
+    /// Questions to the engine's run so far, how many of them have their answer, and how often the pad was to be closed.
+    priv asked: Atomic<u64>,
+    priv answered: Atomic<u64>,
+    priv closes: Atomic<u64>,
+    /// There is a run. Without one the pointer is free, and there is no pad.
+    priv is_running: Atomic<bool>,
+    /// What the run answered last, as in `Situation`, and how often the Mac slept.
+    priv is_open: Atomic<bool>,
+    priv is_busy: Atomic<bool>,
+    priv sleeps: Atomic<u64>,
+    /// How often the popups were to go, and what the main thread has done of that.
+    priv hides: Atomic<u64>,
+    priv hidden: Atomic<u64>,
+    /// No popups before this time.
+    priv quiet_until: Atomic<u64>,
+}
+
+pub fn Closing.new() -> Shared<Closing> {
+    Shared.new(Closing {
+        asked: Atomic.new<u64>(0), answered: Atomic.new<u64>(0), closes: Atomic.new<u64>(0), is_running: Atomic.new<bool>(false), is_open: Atomic.new<bool>(false),
+        is_busy: Atomic.new<bool>(false), sleeps: Atomic.new<u64>(0), hides: Atomic.new<u64>(0), hidden: Atomic.new<u64>(0), quiet_until: Atomic.new<u64>(0),
+    })
+}
+
+/// How long the pad and the popups may take to go.
+priv const CLOSE_NS: u64 = 600 * MS
+/// Three frames at 60 Hz: a hidden window may still be in the one that is on the screen.
+priv const FRAMES_MS: i64 = 50
+/// How long popups stay away if the action never says that it is over. More than it may take.
+priv const PICTURE_NS: u64 = 3000 * MS
+/// macOS takes the picture a moment after its shortcut was pressed.
+priv const AFTER_PICTURE_NS: u64 = 1000 * MS
+
+/// A run begins or is over. Its end gave the pointer back.
+fn Works.set_running(w: Works, on: bool) {
+    w.closing.with { x =>
+        x.is_open.store(false, .SeqCst)
+        x.is_busy.store(false, .SeqCst)
+        x.is_running.store(on, .SeqCst)
+    }
+}
+
+/// The questions so far and how often the pad was to be closed. Before looking at anything that goes into the answer.
+fn Works.questions(w: Works) -> (u64, u64) {
+    w.closing.with { x =>
+        let asked = x.asked.load(.SeqCst)
+        (asked, x.closes.load(.SeqCst))
+    }
+}
+
+/// What the run answers: whether the pad is open or the pointer not free yet, whether a hold key is down or a finger there, and whether the Mac slept
+/// since the last answer.
+@derive(Copy)
+struct Situation { is_open: bool = false, is_busy: bool = false, slept: bool = false }
+
+/// `None` if `picture` may be too old to tell whether the pad is open.
+fn Situation.of(lease: bloodpad.core.Lease, picture: bloodpad.session.Picture) -> Option<Situation> {
+    if picture.is_behind { return .None }
+    .Some(Situation {
+        is_open: lease.phase() != .Free || picture.layer is .Some(_),
+        is_busy: lease.keys() & 0xffff != 0 || !picture.held.is_empty() || !picture.touches.is_empty(),
+    })
+}
+
+/// Answers all questions up to `asked`.
+fn Works.answer(w: Works, asked: u64, now: Situation) {
+    w.closing.with { x =>
+        x.is_open.store(now.is_open, .SeqCst)
+        x.is_busy.store(now.is_busy, .SeqCst)
+        if now.slept { let _ = x.sleeps.fetch_add(1, .SeqCst) }
+        x.answered.store(asked, .SeqCst)
+    }
+}
+
+/// How often the popups were to go. Asked before `is_quiet`, and given to `tell_hidden` once the windows are as they should be.
+fn Works.hides(w: Works) -> u64 { w.closing.with { x => x.hides.load(.SeqCst) } }
+fn Works.tell_hidden(w: Works, hides: u64) { w.closing.with { x => x.hidden.store(hides, .SeqCst) } }
+fn Works.is_quiet(w: Works, now: u64) -> bool { w.closing.with { x => now < x.quiet_until.load(.SeqCst) } }
+
+/// The worker's end.
+pub struct Closer { priv shared: Shared<Closing>, priv engine: std.sync.Sink<u8>, priv main: std.sync.Sink<u8> }
+
+fn Works.new_closer(w: Works) -> Closer { Closer { shared: w.closing.share(), engine: w.engine_bell.sink(), main: w.main_bell.sink() } }
+
+pub fn Closer.close(move c: Closer) {
+    let Closer { shared, engine, main } = move c
+    Shared.release(move shared)
+    std.sync.Sink.release(move engine)
+    std.sync.Sink.release(move main)
+}
+
+/// Asks the run how things are. The number of the question.
+priv fn Closer.ask(c: Closer) -> u64 {
+    let n = c.shared.with { x => x.asked.fetch_add(1, .SeqCst) + 1 }
+    let _ = c.engine.try_send(1)
+    n
+}
+
+priv fn Closer.is_answered(c: Closer, n: u64) -> bool { c.shared.with { x => !x.is_running.load(.SeqCst) || x.answered.load(.SeqCst) >= n } }
+
+/// No popups for a picture. A picture that is still being taken may have asked for the same.
+priv fn Closer.begin_quiet(c: Closer, until: u64) -> bloodpad.actions.Quiet {
+    c.shared.with { x =>
+        let quiet = bloodpad.actions.Quiet {}
+        loop {
+            let before = x.quiet_until.load(.SeqCst)
+            // Never the same number twice: it tells whose time it is.
+            quiet = bloodpad.actions.Quiet { until: std.num.max(until, before + 1), before }
+            if x.quiet_until.compare_exchange(before, quiet.until, .SeqCst, .SeqCst).1 { break }
+        }
+        quiet
+    }
+}
+
+/// Only its own time: a later picture may have begun one since. The time from before goes on.
+priv fn Closer.end_quiet(c: Closer, quiet: bloodpad.actions.Quiet, until: u64) {
+    let _ = c.shared.with { x => x.quiet_until.compare_exchange(quiet.until, until, .SeqCst, .SeqCst).1 }
+}
+
+/// For `Callbacks.close_pad`. The popups count only for a picture: the screen may be locked under one.
+pub fn Closer.close_pad(c: Closer, for_picture: bool, stop: bloodpad.actions.Stop) -> bloodpad.actions.Quiet needs { std.sys.Clock } fails {
+    bloodpad.actions.Trouble,
+} {
+    let from = std.sys.Clock.now()
+    let quiet = if for_picture { c.begin_quiet(from + PICTURE_NS) } else { bloodpad.actions.Quiet {} }
+    let _ = c.shared.with { x => x.closes.fetch_add(1, .SeqCst) }
+    // 0 is always done already.
+    let hides = if for_picture { c.shared.with { x => x.hides.fetch_add(1, .SeqCst) + 1 } } else { 0 }
+    if for_picture { let _ = c.main.try_send(1) }
+    let question = c.ask()
+    let (closed, hidden) = (false, false)
+    while !(closed && hidden) && !stop.is_on() && std.sys.Clock.now() - from < CLOSE_NS {
+        if !closed && c.is_answered(question) {
+            closed = !c.shared.with({ x => x.is_open.load(.SeqCst) })
+            if !closed { question = c.ask() }
+        }
+        hidden = c.shared.with { x => x.hidden.load(.SeqCst) >= hides }
+        if !(closed && hidden) { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    let is_stopped = stop.is_on()
+    if for_picture && (is_stopped || !(closed && hidden)) { c.end_quiet(quiet, quiet.before) }
+    if is_stopped { fail bloodpad.actions.Trouble.failed("stopped") }
+    if !closed { fail bloodpad.actions.Trouble.refused("the pad didn't close, so nothing was done") }
+    if !hidden { fail bloodpad.actions.Trouble.refused("Bloodpad's own popups didn't go away, so no picture was taken") }
+    if for_picture { std.sys.Clock.sleep(std.time.millis(FRAMES_MS)) }
+    quiet
+}
+
+pub fn Closer.end_picture(c: Closer, quiet: bloodpad.actions.Quiet, is_coming: bool) needs { std.sys.Clock } {
+    // One more than the time from before, so that the end of that picture doesn't shorten this one's.
+    c.end_quiet(quiet, if is_coming { std.num.max(std.sys.Clock.now() + AFTER_PICTURE_NS, quiet.before + 1) } else { quiet.before })
+}
+
+/// Hands that nobody can tell about count as busy: then the action's own time limit decides.
+pub fn Closer.hands(c: Closer) -> bloodpad.actions.Hands needs { std.sys.Clock } {
+    let question = c.ask()
+    for _ in 0..100u64 {
+        if c.is_answered(question) { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let known = c.is_answered(question)
+    c.shared.with { x => bloodpad.actions.Hands { is_busy: !known || x.is_busy.load(.SeqCst) || x.is_open.load(.SeqCst), sleeps: x.sleeps.load(.SeqCst) } }
+}

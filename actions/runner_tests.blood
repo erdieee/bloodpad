@@ -292,6 +292,31 @@ test "each action for the Mac asks for the right one, in order with the keys" {
         })
     }
     assert asked(f) == "mac lock_screen; mac display_off; mac dark_mode; mac keep_awake; mac screenshot; mac screenshot_area; mac screenshot_bar; mac next_desktop; mac previous_desktop; mac microphone; mac sound_output; mac dark_mode; press 0 0; mac screenshot"
-    for key in all { assert lane_of(.Mac(key)) is .Input && limit_of(.Mac(key), Options {}) == 2 * SECOND }
+    // Only the display waits for the hands, so it has more time, and nothing waits for it.
+    for key in all {
+        if key is .DisplayOff { assert lane_of(.Mac(key)) is .Free && limit_of(.Mac(key), Options {}) == 8 * SECOND } else {
+            assert lane_of(.Mac(key)) is .Input && limit_of(.Mac(key), Options {}) == 2 * SECOND
+        }
+    }
+    f.release_mutex()
+}
+
+test "an action for the Mac says what is new, and only when it worked" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            set_world(f, { mut w => w.state = .Some("Microphone off") })
+            r.set_macros([new_macro("m", 5000, [.Run(.Mac(.Microphone))])])
+            let states: Vec<Option<str>> = []
+            for action in [bloodpad.core.Action.Mac(.Microphone), .Keys("a"), .Macro("m")] {
+                assert r.submit(action.clone())
+                if r.next_outcome(5000 * MS) is .Some(o) && o.how == .Ok && o.reason.is_empty() { states.push(o.state.clone()) }
+            }
+            assert states == [.Some("Microphone off"), .None, .Some("Microphone off")]
+            set_world(f, { mut w => w.broken = "mac" })
+            assert r.submit(.Mac(.Microphone))
+            assert r.next_outcome(5000 * MS) is .Some(o) && o.how == .Failed && o.state is .None
+        })
+    }
     f.release_mutex()
 }

@@ -110,6 +110,9 @@ pub struct Overlay {
     slid: Option<u64> = .None,
     steps: i64 = 0,
     went_up: bool = false,
+    /// Nothing may be on the screen now, because of a picture. What is to be said waits in `late`.
+    quiet: bool = false,
+    late: str = "",
 }
 
 priv const MS: u64 = 1_000_000
@@ -119,6 +122,10 @@ priv const NOTE_STAYS: u64 = 2500 * MS
 
 /// Shows a line of text for a moment.
 pub fn Overlay.note(mut o: Overlay, text: str, at: u64) {
+    if o.quiet {
+        o.late = text.clone()
+        return
+    }
     o.card = .Some(.Note(text.clone()))
     o.until = at + NOTE_STAYS
 }
@@ -146,7 +153,7 @@ pub fn Overlay.follow(mut o: Overlay, n: Now, x: bloodpad.config.Settings, at: u
                     o.card = .Some(o.slide_card(n, z, control))
                     o.until = at + STAYS
                 },
-                .Button => if o.card is .Some(.Press { done: true, .. }) {
+                .Button => if o.card is .Some(.Press { done: true, .. }) || (o.card is .Some(.Note(_)) && n.how is .Long && n.touched_at() == n.pressed) {
                     // A long press is over long before the finger lifts.
                     if n.how is .Long && n.touched_at() == n.pressed { o.until = std.num.max(o.until, at + 80 * MS) }
                 } else {
@@ -196,7 +203,8 @@ pub fn Overlay.follow(mut o: Overlay, n: Now, x: bloodpad.config.Settings, at: u
             }
         }
     }
-    if at >= o.until || !x.may_show(o.card) { o.card = .None }
+    if !o.quiet && !o.late.is_empty() { o.note(std.mem.replace(mut o.late, ""), at) }
+    if o.quiet || at >= o.until || !x.may_show(o.card) { o.card = .None }
 }
 
 /// Whether the user wants to see this card.
@@ -248,7 +256,7 @@ priv fn shape_action(n: Now, name: str) -> Option<bloodpad.core.Action> {
 }
 
 /// Whether the overlay has to be looked at again soon.
-pub fn Overlay.is_busy(o: Overlay, n: Now) -> bool { o.card is .Some(_) || n.layer is .Some(_) }
+pub fn Overlay.is_busy(o: Overlay, n: Now) -> bool { o.card is .Some(_) || n.layer is .Some(_) || !o.late.is_empty() }
 
 /// Whether something on the screen may change with every frame.
 pub fn State.is_moving(s: State) -> bool { s.overlay.is_busy(s.live) || s.lesson is .Some(_) || s.presses is .Some(_) }

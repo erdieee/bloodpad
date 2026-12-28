@@ -25,6 +25,7 @@ pub fn run_engine(w: Works) needs {
             .Panic => while !w.is_stopping() && !w.is_wanted_again() { w.nap(1000 * MS) },
             .NoAccess => w.nap(1000 * MS),
             .Failed(_) => {
+                w.end_awake()
                 let from = std.sys.Clock.now()
                 while !w.is_stopping() && !w.again.load(.SeqCst) {
                     let waited = std.sys.Clock.now().saturating_sub(from)
@@ -49,10 +50,15 @@ priv fn run_once(w: Works) -> Health needs {
 } {
     let (limits, blocks) = w.wanted.with { mut x => (x.settings.limits(), x.settings.blocks_input) }
     let c = bloodpad.platform.Control.new(limits)
-    let session = w.connect()
+    let (session, remote) = w.connect_both()
+    defer remote.close()
     let told = false
     let control = bloodpad.platform.ControlPermission.of(bloodpad.platform.Access.macos()).name
-    let result = try c.run(move session, bloodpad.platform.RunOptions { blocks_input: blocks }, { => told = mind(w, c, blocks, control) })
+    // From before the run, so that no wish to close the pad gets lost while it starts.
+    let closed = w.questions().1
+    w.set_running(true)
+    let result = try c.run(move session, bloodpad.platform.RunOptions { blocks_input: blocks }, { => told = mind(w, c, remote, closed, blocks, control) })
+    w.set_running(false)
     if has_panicked(c) {
         // Only once: the user may have turned Bloodpad on again since `mind` told it.
         if !told { w.panic() }
@@ -66,13 +72,33 @@ priv fn run_once(w: Works) -> Health needs {
     }
 }
 
-/// The part of a run that belongs to the app: passes on new limits, and says when it is over. True if it told of a panic.
+/// The part of a run that belongs to the app: passes on new limits, answers actions that want the pad closed, and says when it is over. True if it
+/// told of a panic.
 /// `control` is what this macOS calls the permission for blocking.
-priv fn mind(w: Works, c: bloodpad.platform.Control, blocks: bool, control: str) -> bool {
+priv fn mind(w: Works, c: bloodpad.platform.Control, remote: bloodpad.session.Remote, closes_before: u64, blocks: bool, control: str) -> bool needs {
+    bloodpad.core.Pointer, bloodpad.platform.Machine, bloodpad.platform.Trackpad,
+} {
     w.tell(.Health(.Running))
     let told = false
+    let picture = bloodpad.session.Picture.new()
+    let naps = bloodpad.platform.Naps.new(bloodpad.platform.Machine.asleep_ns())
+    let closed = closes_before
     while c.is_running() && !w.is_stopping() && !w.again.load(.SeqCst) && !has_panicked(c) {
-        w.nap(250 * MS)
+        // The touch task was drawing all the time: it is done in a moment.
+        w.nap(if picture.is_behind { MS } else { 250 * MS })
+        let (asked, closes) = w.questions()
+        if closes != closed {
+            closed = closes
+            // At once, and then the session hears of it, as when a freeze ends by itself: it closes the layer, and opens none before the keys were up.
+            c.release()
+            bloodpad.platform.Trackpad.ring()
+        }
+        let _ = remote.look(mut picture)
+        if Situation.of(c.lease, picture) is .Some(found) {
+            let now = found
+            now.slept = naps.woke(bloodpad.platform.Machine.asleep_ns())
+            w.answer(asked, now)
+        }
         c.lease.set_limits(w.wanted.with({ mut x => x.settings.limits() }))
         if blocks && !told {
             let state = c.blocking()

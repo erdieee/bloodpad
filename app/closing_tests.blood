@@ -1,0 +1,563 @@
+/// Actions that close the pad first, with the real engine, session and lease on a pretend keyboard, trackpad and pointer.
+namespace bloodpad.app
+
+/// Writes down how the pointer and the popups were when an action for the Mac came. Nothing else does anything.
+priv layer WatchingSystem(move r: Shared<Mutex<Rig>>): bloodpad.actions.System needs { std.sys.Clock } {
+    fn press(stroke: bloodpad.actions.Stroke) { note_seen(r, "press") }
+    fn type_text(chunk: str) {}
+    fn media(key: bloodpad.core.MediaKey) {}
+    fn mac(key: bloodpad.core.MacKey) -> Option<str> fails { bloodpad.actions.Trouble } {
+        note_seen(r, bloodpad.actions.name_of(.Mac(key)))
+        for _ in 0..600u64 {
+            if !r.with_mutex({ mut x => x.mac_hangs }) { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if r.with_mutex({ mut x => x.mac_fails }) { fail bloodpad.actions.Trouble.failed("macOS said no") }
+        match key {
+            .KeepAwake => {
+                r.with_mutex { mut x => x.awake = true }
+                .Some("The Mac stays awake")
+            },
+            .Microphone => .Some("Microphone off"),
+            .SoundOutput => .Some("Kopf\u{202e}h\u{f6}rer"),
+            _ => .None,
+        }
+    }
+    fn is_awake() -> bool { r.with_mutex { mut x => x.awake } }
+    fn end_awake() { r.with_mutex { mut x => x.awake = false } }
+    fn scroll(pixels: i32) {}
+    fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) {}
+    fn level(dial: bloodpad.actions.Dial) -> f64 { 0.5 }
+    fn set_level(dial: bloodpad.actions.Dial, to: f64) {}
+    fn front_app() -> str { "" }
+    fn find_file(path: str) -> bloodpad.actions.File { bloodpad.actions.File { path: path.clone(), is_folder: false, can_run: false } }
+    fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended { .Exited(0) }
+}
+
+priv fn note_seen(r: Shared<Mutex<Rig>>, what: str) {
+    r.with_mutex { mut x => x.seen.push("$what, ${if x.is_frozen { "frozen" } else { "free" }}, ${if x.is_shown { "popup" } else { "clear" }}") }
+}
+
+@derive(Copy)
+priv enum PadCase { Closes(bool), Display, KeyNeverUp, Unsure, MacFails, Sleeps, Ends(bool), Awake, AwakeRace(bool), Says, PictureThenLock, Lesson }
+
+/// The app with an open pad and its map on the screen.
+priv fn with_open_pad(case: PadCase) needs {
+    bloodpad.platform.Timer, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return
+    }
+    if a_folder(dir.path()) is .Some(folder) {
+        let s = State.open(move folder)
+        s.welcomed = true
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        // Longer than the hands have to be away.
+        w.retry_ns = 1000 * MS
+        let r = Shared.new_mutex(Rig {})
+        let mac = Shared.new_mutex(Pretend {})
+        let calls = Shared.new_mutex(Calls {})
+        let (files, front, orders, closer) = (w.live.share(), w.front_app.share(), w.orders.sink(), w.new_closer())
+        provide {
+            bloodpad.core.Pointer.Rigged(r.share()), bloodpad.platform.Access.Rigged(r.share()), bloodpad.platform.Blocker.Rigged, bloodpad.platform.Cursor.Rigged,
+            bloodpad.platform.Gate.Rigged, bloodpad.platform.Haptics.Rigged, bloodpad.platform.Keyboard.Rigged(r.share()), bloodpad.platform.Machine.Rigged(r.share()),
+            bloodpad.platform.Trackpad.Rigged(r.share()), CountingAlarm(calls.share()), WatchingSystem(r.share()), DemoDesktop(mac.share()),
+            ConfigCalls(move files, move front, move orders, move closer),
+        } { provide { Engine.Live } {
+            let l = Link.new()
+            w.run() { =>
+                s.start(w, l)
+                assert starts(w, mut s, mut l)
+                hold_key(r, true)
+                assert run_main(w, mut s, mut l, r, 3000, { s => s.overlay.card == .Some(.Map) && is_frozen(r) })
+                match case {
+                    .Closes(in_macro) => check_closes(w, mut s, mut l, r, in_macro),
+                    .Display => check_display(w, mut s, mut l, r),
+                    .KeyNeverUp => check_key_never_up(w, mut s, mut l, r),
+                    .Unsure => check_unsure(w, mut s, mut l, r),
+                    .MacFails => check_mac_fails(w, mut s, mut l, r),
+                    .Sleeps => check_sleeps(w, mut s, mut l, r),
+                    .Ends(by_panic) => check_ends(w, mut s, mut l, r, by_panic),
+                    .Awake => check_awake(w, mut s, mut l, r),
+                    .AwakeRace(quits) => check_awake_race(w, mut s, mut l, r, quits),
+                    .Says => check_says(w, mut s, mut l, r),
+                    .PictureThenLock => check_picture_then_lock(w, mut s, mut l, r),
+                    .Lesson => check_lesson(w, mut s, mut l, r),
+                }
+            }
+            Link.close(move l)
+        } }
+        // Whatever happened, the end gives the pointer back, and lets the Mac sleep.
+        assert !is_frozen(r) && !r.with_mutex({ mut x => x.awake })
+        Shared.release_mutex(move calls)
+        Shared.release_mutex(move mac)
+        Shared.release_mutex(move r)
+        w.close()
+    } else { assert false }
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn hold_key(r: Shared<Mutex<Rig>>, down: bool) {
+    r.with_mutex { mut x =>
+        x.held = down
+        x.keys.push(down)
+    }
+}
+
+priv fn is_frozen(r: Shared<Mutex<Rig>>) -> bool { r.with_mutex { mut x => x.is_frozen } }
+priv fn seen(r: Shared<Mutex<Rig>>) -> str { r.with_mutex { mut x => std.text.join(x.seen, "; ") } }
+
+/// The main loop, with a window that shows what the overlay has.
+priv fn run_main(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>, most_ms: u64, done: (State) -> bool) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + most_ms * MS
+    while std.sys.Clock.now() < end {
+        let hides = w.hides()
+        let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+        r.with_mutex { mut x => x.is_shown = s.overlay.card is .Some(_) }
+        w.tell_hidden(hides)
+        if done(s) { return true }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    false
+}
+
+/// The main thread does nothing for a while.
+priv fn has_open_menu(ms: i64 = 900) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+priv fn act(w: Works, action: bloodpad.core.Action) { assert w.orders.try_send(order(action)) is .Ok(_) }
+
+/// The key is down all the time, and neither the pad nor the freeze comes back. The next press opens it as ever.
+priv fn stays_closed(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    if run_main(w, mut s, mut l, r, 300, { s => is_frozen(r) || s.live.layer is .Some(_) }) { return false }
+    hold_key(r, false)
+    if run_main(w, mut s, mut l, r, 100, { s => is_frozen(r) || s.live.layer is .Some(_) }) { return false }
+    opens_again(w, mut s, mut l, r)
+}
+
+priv fn opens_again(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    hold_key(r, true)
+    run_main(w, mut s, mut l, r, 2000, { s => is_frozen(r) && s.live.layer is .Some(_) })
+}
+
+test "the pointer is free and the screen clear before the screen goes away or a picture is taken, and the pad stays closed" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for in_macro in [false, true] {
+            with_open_pad(.Closes(in_macro))
+        }
+    }
+}
+
+priv fn check_closes(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>, in_macro: bool) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let all = ""
+    for key in [bloodpad.core.MacKey.LockScreen, .Screenshot, .ScreenshotArea, .ScreenshotBar] {
+        let n = s.outcomes.len()
+        w.runner.set_macros([bloodpad.core.Macro { name: "m", timeout_ms: 5000, steps: [.Run(.Mac(key))] }])
+        act(w, if in_macro { .Macro("m") } else { .Mac(key) })
+        assert run_main(w, mut s, mut l, r, 2000, { s => s.outcomes.len() > n }) && s.outcomes[0].how is .Ok && s.trouble == ""
+        all = "$all${if all.is_empty() { "" } else { "; " }}${bloodpad.actions.name_of(.Mac(key))}, free, clear"
+        // The screen may be locked under a popup.
+        assert seen(r).replace("mac lock_screen, free, popup", "mac lock_screen, free, clear") == all
+        // The keep-away of the popups must not keep the pad away.
+        assert stays_closed(w, mut s, mut l, r)
+    }
+}
+
+test "the display waits for the key and the finger, after the pad is closed" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.Display)
+    }
+}
+
+priv fn check_display(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    r.with_mutex { mut x => x.frames.push(true) }
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.live.touches.len() == 1 })
+    act(w, .Mac(.DisplayOff))
+    assert run_main(w, mut s, mut l, r, 600, { _ => !is_frozen(r) })
+    // Other actions go on.
+    act(w, .Keys("a"))
+    assert run_main(w, mut s, mut l, r, 1000, { _ => seen(r) == "press, free, clear" })
+    assert !run_main(w, mut s, mut l, r, 500, { s => is_frozen(r) || s.live.layer is .Some(_) || s.outcomes.len() > 1 })
+    hold_key(r, false)
+    // Now only the finger is there.
+    assert !run_main(w, mut s, mut l, r, 500, { s => s.outcomes.len() > 1 })
+    let away = std.sys.Clock.now()
+    r.with_mutex { mut x => x.frames.push(false) }
+    assert run_main(w, mut s, mut l, r, 2000, { s => s.outcomes.len() > 1 })
+    assert std.sys.Clock.now() - away >= 300 * MS
+    assert seen(r) == "press, free, clear; mac display_off, free, clear" && opens_again(w, mut s, mut l, r)
+}
+
+test "the pad is closed although nobody ever sees the key go up, as on a locked screen" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.KeyNeverUp)
+    }
+}
+
+priv fn check_key_never_up(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    act(w, .Mac(.LockScreen))
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > 0 })
+    assert !run_main(w, mut s, mut l, r, 1500, { s => is_frozen(r) || s.live.layer is .Some(_) })
+    // The display goes off all the same, after its longest wait.
+    act(w, .Mac(.DisplayOff))
+    assert !run_main(w, mut s, mut l, r, 4000, { s => s.outcomes.len() > 1 || is_frozen(r) })
+    assert run_main(w, mut s, mut l, r, 2500, { s => s.outcomes.len() > 1 }) && s.outcomes[0].how is .Ok && !is_frozen(r)
+}
+
+test "what can't be confirmed is refused, and the pointer is free all the same" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.Unsure)
+    }
+}
+
+priv fn check_unsure(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    // While a menu is open, the main thread hides nothing. The screen can be locked.
+    act(w, .Mac(.Screenshot))
+    has_open_menu()
+    assert !is_frozen(r) && seen(r) == ""
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > 0 }) && s.outcomes[0].how is .Refused && s.trouble.contains("popups")
+    // Such a refusal is shown at once.
+    assert s.overlay.card is .Some(.Note(_)) && stays_closed(w, mut s, mut l, r)
+    act(w, .Mac(.LockScreen))
+    has_open_menu(300)
+    assert !is_frozen(r) && seen(r).starts_with("mac lock_screen, free") && stays_closed(w, mut s, mut l, r)
+    // macOS doesn't free the pointer at once. The engine tries it again and again, and nothing is done before it worked.
+    let before = (s.outcomes.len(), seen(r))
+    r.with_mutex { mut x => x.is_stubborn = true }
+    act(w, .Mac(.LockScreen))
+    assert run_main(w, mut s, mut l, r, 1500, { s => s.outcomes.len() > before.0 }) && s.outcomes[0].how is .Refused && seen(r) == before.1
+    r.with_mutex { mut x => x.is_stubborn = false }
+    assert run_main(w, mut s, mut l, r, 500, { _ => !is_frozen(r) }) && stays_closed(w, mut s, mut l, r)
+    // The touch task hangs, so the pad can't close, but the pointer is free.
+    let n = s.outcomes.len()
+    r.with_mutex { mut x => x.is_hung = true }
+    act(w, .Mac(.LockScreen))
+    assert run_main(w, mut s, mut l, r, 200, { _ => !is_frozen(r) })
+    assert run_main(w, mut s, mut l, r, 1500, { s => s.outcomes.len() > n }) && s.outcomes[0].how is .Refused && s.trouble.contains("the pad didn't close")
+    r.with_mutex { mut x => x.is_hung = false }
+    assert !is_frozen(r) && run_main(w, mut s, mut l, r, 1000, { s => s.live.layer is .None }) && stays_closed(w, mut s, mut l, r)
+}
+
+test "the pointer stays free when macOS fails or never answers, and the popups come back" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.MacFails)
+    }
+}
+
+priv fn check_mac_fails(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    r.with_mutex { mut x => x.mac_fails = true }
+    act(w, .Mac(.Screenshot))
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.overlay.card is .Some(.Note(text)) && text.contains("said no") })
+    assert stays_closed(w, mut s, mut l, r)
+    r.with_mutex { mut x =>
+        x.mac_fails = false
+        x.mac_hangs = true
+    }
+    let n = s.outcomes.len()
+    act(w, .Mac(.ScreenshotArea))
+    assert run_main(w, mut s, mut l, r, 3000, { s => s.outcomes.len() > n || (is_frozen(r) && seen(r).contains("area")) }) && s.outcomes[0].how is .TimedOut
+    assert stays_closed(w, mut s, mut l, r)
+    // Nobody said that the picture is over, and popups come all the same.
+    assert run_main(w, mut s, mut l, r, 3000, { s => s.overlay.card is .Some(.Note(text)) && text.contains("too long") })
+    r.with_mutex { mut x => x.mac_hangs = false }
+}
+
+test "after a sleep the display stays on, and the engine may fail while an action waits" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.Sleeps)
+    }
+}
+
+priv fn check_sleeps(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    act(w, .Mac(.DisplayOff))
+    assert !run_main(w, mut s, mut l, r, 400, { s => s.outcomes.len() > 0 }) && !is_frozen(r)
+    r.with_mutex { mut x => x.asleep += 60_000 * MS }
+    hold_key(r, false)
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > 0 }) && s.outcomes[0].reason.contains("slept") && seen(r) == ""
+    // After a sleep the trackpad is started again, and until then a press opens nothing.
+    assert run_main(w, mut s, mut l, r, 2000, { _ => runs_of(r) == 2 }) && !run_main(w, mut s, mut l, r, 100, { _ => is_frozen(r) }) && opens_again(w, mut s, mut l, r)
+    act(w, .Mac(.DisplayOff))
+    assert !run_main(w, mut s, mut l, r, 400, { s => s.outcomes.len() > 1 })
+    r.with_mutex { mut x => x.is_broken = true }
+    // Without a run nothing can freeze, and nobody knows of any hands.
+    assert run_main(w, mut s, mut l, r, 1500, { s => s.outcomes.len() > 1 }) && s.outcomes[0].how is .Ok && !is_frozen(r)
+    r.with_mutex { mut x => x.is_broken = false }
+    hold_key(r, false)
+    assert starts(w, mut s, mut l)
+}
+
+test "Off and the panic shortcut end the wait for the hands at once" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for by_panic in [false, true] {
+            with_open_pad(.Ends(by_panic))
+        }
+    }
+}
+
+priv fn check_ends(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>, by_panic: bool) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    act(w, .Mac(.DisplayOff))
+    assert !run_main(w, mut s, mut l, r, 300, { s => s.outcomes.len() > 0 })
+    if by_panic { r.with_mutex { mut x => x.panics = true } } else { click_switch(w, mut s, mut l) }
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > 0 && !s.is_on }) && s.outcomes[0].reason == "cancelled"
+    r.with_mutex { mut x => x.panics = false }
+    hold_key(r, false)
+    assert !run_main(w, mut s, mut l, r, 600, { _ => is_frozen(r) }) && seen(r) == ""
+}
+
+priv fn click_awake(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } { let _ = s.catch_up(w, mut l, 1u64 << AWAKE.to_u64(), std.sys.Clock.now()) }
+
+test "the menu says while the Mac is kept awake, and a click, Off, a panic and an engine that fails end it" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.Awake)
+    }
+}
+
+priv fn check_awake(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    for way in 0..4u64 {
+        act(w, .Mac(.KeepAwake))
+        assert run_main(w, mut s, mut l, r, 2000, { s => s.menu_facts().awake })
+        // A panel only pauses the engine.
+        w.pause(l)
+        assert !run_main(w, mut s, mut l, r, 200, { s => !s.menu_facts().awake })
+        w.go_on(l, s)
+        match way {
+            0 => click_awake(w, mut s, mut l),
+            1 => click_switch(w, mut s, mut l),
+            2 => r.with_mutex { mut x => x.is_broken = true },
+            _ => r.with_mutex { mut x => x.panics = true },
+        }
+        assert run_main(w, mut s, mut l, r, 1500, { s => !s.menu_facts().awake }) && !r.with_mutex({ mut x => x.awake })
+        r.with_mutex { mut x =>
+            x.is_broken = false
+            x.panics = false
+        }
+        if way == 1 { click_switch(w, mut s, mut l) }
+        if way < 3 { assert run_main(w, mut s, mut l, r, 3000, { s => s.is_on && s.health is .Running }) }
+    }
+}
+
+test "Off wins over an action that is just turning keep awake on, and quitting ends it" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for quits in [false, true] {
+            with_open_pad(.AwakeRace(quits))
+        }
+    }
+}
+
+priv fn check_awake_race(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>, quits: bool) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    r.with_mutex { mut x => x.mac_hangs = !quits }
+    act(w, .Mac(.KeepAwake))
+    assert run_main(w, mut s, mut l, r, 1000, { _ => seen(r) != "" })
+    if quits { assert run_main(w, mut s, mut l, r, 1000, { s => s.menu_facts().awake }) } else {
+        click_switch(w, mut s, mut l)
+        r.with_mutex { mut x => x.mac_hangs = false }
+        // It may be on for an instant, but it doesn't stay so.
+        let _ = run_main(w, mut s, mut l, r, 500, { _ => false })
+        assert !r.with_mutex({ mut x => x.awake }) && !s.menu_facts().awake
+    }
+}
+
+test "a popup says what is new, once made visible, and none comes while a picture is taken" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.Says)
+    }
+}
+
+priv fn check_says(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    for (key, words) in [(bloodpad.core.MacKey.Microphone, "Microphone off"), (.SoundOutput, "Kopf<U+202E>h\u{f6}rer")] {
+        act(w, .Mac(key))
+        assert run_main(w, mut s, mut l, r, 1000, { s => s.overlay.card == .Some(.Note(words.clone())) })
+        // The pad is still open for the next one.
+        assert is_frozen(r) && s.live.layer is .Some(_)
+    }
+    // The last state of a macro, but not in its picture.
+    w.runner.set_macros([bloodpad.core.Macro { name: "m", timeout_ms: 5000, steps: [.Run(.Mac(.Microphone)), .Run(.Mac(.Screenshot))] }])
+    let n = s.outcomes.len()
+    act(w, .Macro("m"))
+    assert run_main(w, mut s, mut l, r, 2000, { s => s.outcomes.len() > n }) && seen(r).ends_with("mac screenshot, free, clear")
+    assert !run_main(w, mut s, mut l, r, 700, { s => s.overlay.card is .Some(_) })
+    assert run_main(w, mut s, mut l, r, 1000, { s => s.overlay.card == .Some(.Note("Microphone off")) })
+    // Without popups, or without those that say what was done, there is none.
+    for (overlay, cards) in [(false, true), (true, false)] {
+        s.settings.overlay = overlay
+        s.settings.cards = cards
+        s.overlay.card = .None
+        let n = s.outcomes.len()
+        act(w, .Mac(.Microphone))
+        assert run_main(w, mut s, mut l, r, 1000, { s => s.outcomes.len() > n }) && !run_main(w, mut s, mut l, r, 200, { s => s.overlay.card is .Some(_) })
+    }
+}
+
+test "locking the screen right after a picture doesn't bring the popups back into it" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.PictureThenLock)
+    }
+}
+
+priv fn check_picture_then_lock(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    w.runner.set_macros([bloodpad.core.Macro { name: "m", timeout_ms: 5000, steps: [.Run(.Mac(.Microphone)), .Run(.Mac(.Screenshot)), .Run(.Mac(.LockScreen))] }])
+    act(w, .Macro("m"))
+    assert run_main(w, mut s, mut l, r, 2000, { _ => seen(r).contains("mac screenshot, free, clear") })
+    let taken = std.sys.Clock.now()
+    assert run_main(w, mut s, mut l, r, 2000, { s => s.overlay.card is .Some(_) })
+    let waited = std.sys.Clock.now() - taken
+    assert waited >= 950 * MS && s.overlay.card == .Some(.Note("Microphone off")) && seen(r).contains("mac lock_screen, free") && s.outcomes[0].how is .Ok
+}
+
+/// What a worker gets for a picture. Without `is_hidden`, the main thread is busy.
+priv fn close_for_picture(w: Works, closer: Closer, is_hidden: bool) -> Option<bloodpad.actions.Quiet> needs { std.sys.Clock, std.tasks.Tasks } {
+    let stop = bloodpad.actions.Stop.new()
+    let before = w.hides()
+    let got: Option<bloodpad.actions.Quiet> = .None
+    scope {
+        let t = fork { closer.close_pad(true, stop)? }
+        while w.hides() == before { std.sys.Clock.sleep(std.time.millis(1)) }
+        if is_hidden { w.tell_hidden(w.hides()) }
+        if t.join() is .Ok(quiet) { got = .Some(quiet) }
+    }
+    got
+}
+
+test "a picture ends only the quiet time that it asked for itself" {
+    let looks: Vec<bool> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_state { mut s =>
+            let w = Works.new(s, "/nowhere", "/nowhere", bloodpad.config.Surroundings.read())
+            let closer = w.new_closer()
+            // Alone, it ends its time at once, or a second after the picture.
+            for is_coming in [false, true] {
+                if close_for_picture(w, closer, true) is .Some(q) { closer.end_picture(q, is_coming) }
+                let now = std.sys.Clock.now()
+                looks.push(w.is_quiet(now + 900 * MS) == is_coming && !w.is_quiet(now + 1100 * MS))
+            }
+            let first = close_for_picture(w, closer, true)
+            let is_refused = close_for_picture(w, closer, false) is .None
+            // The refused one left the time of the first alone.
+            looks.push(first is .Some(_) && is_refused && w.is_quiet(std.sys.Clock.now() + 1000 * MS))
+            // Locking the screen does so, too.
+            let stop = bloodpad.actions.Stop.new()
+            let is_closed = try { closer.close_pad(false, stop)? } is .Ok(_)
+            looks.push(is_closed && w.is_quiet(std.sys.Clock.now() + 1000 * MS))
+            // The first was given up, and says so only while the next one is being taken.
+            let next = close_for_picture(w, closer, true)
+            if first is .Some(q) { closer.end_picture(q, false) }
+            looks.push(next is .Some(_) && w.is_quiet(std.sys.Clock.now() + 2500 * MS))
+            if next is .Some(q) { closer.end_picture(q, true) }
+            let ended = std.sys.Clock.now()
+            if first is .Some(q) { closer.end_picture(q, false) }
+            looks.push(w.is_quiet(ended + 900 * MS))
+            Closer.close(move closer)
+            w.close()
+        }
+    }
+    assert looks == [true, true, true, true, true, true]
+}
+
+test "a pad that is open counts as hands that are there" {
+    let found: Vec<bool> = []
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let w = Works.new(s, "/nowhere", "/nowhere", bloodpad.config.Surroundings.read())
+            let closer = w.new_closer()
+            w.set_running(true)
+            for is_open in [true, false] {
+                // An answer to all questions, also those to come.
+                w.answer(std.u64.MAX, Situation { is_open })
+                found.push(closer.hands().is_busy)
+            }
+            w.set_running(false)
+            Closer.close(move closer)
+            w.close()
+        }
+    }
+    assert found == [true, false]
+}
+
+test "a picture of the pad that may be old doesn't tell whether it is closed" {
+    let lease = bloodpad.core.Lease.new(bloodpad.core.Lease.Limits.default())
+    let picture = bloodpad.session.Picture.new()
+    assert Situation.of(lease, picture) is .Some(now) && !now.is_open && !now.is_busy
+    picture.is_behind = true
+    assert Situation.of(lease, picture) is .None
+}
+
+test "while a shape is learned, no action for the Mac is done, and the demo closes its pad, too" {
+    provide { bloodpad.platform.Timer, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        with_open_pad(.Lesson)
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(folder) = a_folder(dir.path()) else {
+            assert false
+            return
+        }
+        let s = State.open(move folder)
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        defer w.close()
+        let closer = w.new_closer()
+        defer Closer.close(move closer)
+        let p = Player { session: w.connect() }
+        let remote = Link.new()
+        defer Link.close(move remote)
+        w.set_running(true)
+        hold(mut p, true)
+        let stop = bloodpad.actions.Stop.new()
+        scope {
+            let t = fork { closer.close_pad(false, stop)? }
+            assert remote.renew(w)
+            let n = Now {}
+            assert remote.look(mut n) && n.layer is .Some(_)
+            while w.questions().1 == 0 { rest(w, mut p, 50) }
+            answer(w, mut p)
+            assert t.join() is .Ok(_) && remote.look(mut n) && n.layer is .None
+        }
+        w.set_running(false)
+        let Player { session, .. } = move p
+        session.close()
+    }
+}
+
+priv fn check_lesson(w: Works, mut s: State, mut l: Link, r: Shared<Mutex<Rig>>) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    s.settings_open = true
+    s.page = .Shapes
+    s.lesson = .Some(Lesson {})
+    let _ = run_main(w, mut s, mut l, r, 50, { _ => false })
+    for key in [bloodpad.core.MacKey.LockScreen, .DisplayOff, .KeepAwake] { act(w, .Mac(key)) }
+    assert !run_main(w, mut s, mut l, r, 500, { _ => seen(r) != "" }) && is_frozen(r)
+}
+
+test "nothing that is said during a picture is shown before it is over, and nothing is lost" {
+    provide { std.sys.Host } {
+        let cards: Vec<Option<Card>> = []
+        let is_late = false
+        with_state { mut s =>
+            s.overlay.note("Something", 1)
+            for (quiet, words) in [(false, ""), (true, ""), (true, "Later"), (false, "")] {
+                s.overlay.quiet = quiet
+                if !words.is_empty() { s.overlay.note(words, 1) }
+                s.overlay.follow(s.live, s.settings, 1)
+                // The main loop goes on for it.
+                if !s.overlay.late.is_empty() { is_late = s.is_moving() }
+                cards.push(s.overlay.card.clone())
+            }
+        }
+        assert is_late && cards == [.Some(.Note { text: "Something" }), .None, .None, .Some(.Note { text: "Later" })]
+    }
+}
+
+test "an error that comes after a new state is the one that is shown, also when both waited for a picture" {
+    provide { std.sys.Host } {
+        let cards: Vec<Option<Card>> = []
+        with_state { mut s =>
+            for quiet in [false, true] {
+                s.overlay.quiet = quiet
+                s.take_outcome(bloodpad.actions.Outcome { action: "mac microphone", how: .Ok, reason: "", state: .Some("Microphone off") }, 1)
+                s.take_outcome(bloodpad.actions.Outcome { action: "mac dark_mode", how: .Failed, reason: "it is stuck" }, 1)
+                s.overlay.quiet = false
+                s.overlay.follow(s.live, s.settings, 1)
+                cards.push(s.overlay.card.clone())
+            }
+        }
+        assert cards == [.Some(.Note { text: "It is stuck" }), .Some(.Note { text: "It is stuck" })]
+    }
+}

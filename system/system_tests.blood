@@ -179,10 +179,10 @@ test "a stopped program ends with all it started" {
 test "the runner ends a real command that is late" {
     provide { std.Unsafe } {
         provide {
-            AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, std.os.Libc, std.sys.Clock.Live, std.sys.SystemFs,
-            std.sys.SystemProcess, std.tasks.PoolTasks,
+            AppKit, Audio, Ax, Cf, Displays, Events, FileFacts, Hidden, Loader, MainThread, Power, Prefs, std.os.Libc, std.sys.Clock.Live,
+            std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks,
         } {
-            provide { Mac, NoCallbacks } {
+            provide { Mac, NoCallbacks, Switches.Live } {
                 let r = bloodpad.actions.Runner.new(bloodpad.actions.Options { scripts: true, script_ms: 1000 }, "/")
                 let (ok, bad, hidden, late) = scope {
                     let work = fork { r.run() }
@@ -272,9 +272,15 @@ test "the command line" {
     assert parse_args(["do", "window", "first_third"]) == .Some(.Do { action: .Window("first_third"), scripts: false })
     assert parse_args(["windows", "larger", "0,0,60,100", "restore"]) == .Some(.Windows([.Window("larger"), .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 }, .Window("restore")]))
     assert parse_args(["do", "keys", "cmd+c"]) == .Some(.Do { action: .Keys("cmd+c"), scripts: false })
+    let mac: [(str, bloodpad.core.MacKey); 11] = [
+        ("lock_screen", .LockScreen), ("display_off", .DisplayOff), ("dark_mode", .DarkMode), ("keep_awake", .KeepAwake), ("screenshot", .Screenshot),
+        ("screenshot_area", .ScreenshotArea), ("screenshot_bar", .ScreenshotBar), ("next_desktop", .NextDesktop),
+        ("previous_desktop", .PreviousDesktop), ("microphone", .Microphone), ("sound_output", .SoundOutput),
+    ]
+    for (name, key) in mac { assert USAGE.contains(name) && parse_args(["do", "mac", name.clone()]) == .Some(.Do { action: .Mac(key), scripts: false }) }
     assert parse_args(["do", "shell", "true", "--scripts"]) == .Some(.Do { action: .Shell("true"), scripts: true })
     let all: Vec<Vec<str>> = [
-        [], ["do"], ["do", "macro", "x"], ["do", "media", "x"], ["slide", "x", "1"], ["slide", "volume", "x"], ["facts", "x"], ["--scripts"],
+        [], ["do"], ["do", "macro", "x"], ["do", "media", "x"], ["do", "mac", "x"], ["slide", "x", "1"], ["slide", "volume", "x"], ["facts", "x"], ["--scripts"],
         ["slide", "scroll", "1", "--whole"], ["slide", "volume", "1", "--x"], ["slide", "volume", "x", "--whole"],
         ["windows"], ["windows", "left_half", "x"], ["windows", "0,0,60"], ["do", "window", "50,0,60,100"],
         ["slide", "keys", "1"], ["slide", "keys", "1", "right"], ["slide", "keys", "x", "right", "left"], ["slide", "keys", "1", "rigth", "left"],

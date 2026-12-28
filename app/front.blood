@@ -24,6 +24,7 @@ pub fn run_front(w: Works, app: Obj, move state: State) -> bool needs { Cocoa, D
     let bits = (1u64 << NEWS.to_u64()) | (1u64 << DESK.to_u64())
     let had_window = false
     let told: Option<str> = .None
+    let hidden = w.hides()
     loop {
         // Every turn has its own pool: pkg/ui has none around the event loop.
         let pool = Cocoa.pool_push()
@@ -39,6 +40,7 @@ pub fn run_front(w: Works, app: Obj, move state: State) -> bool needs { Cocoa, D
             s.dark = dark
             bits |= 1u64 << NEWS.to_u64()
         }
+        let hides = w.hides()
         let changed = s.catch_up(w, mut link, bits, now)
         status.show(s.menu_facts())
         if s.overlay.card is .Some(_) { place_overlay(mut s, mut r) }
@@ -50,6 +52,8 @@ pub fn run_front(w: Works, app: Obj, move state: State) -> bool needs { Cocoa, D
             r.invalidate_all()
             r.wake_now()
         }
+        // The next turn hides the overlay before it waits for anything. An action waits for that.
+        if hides != hidden { r.wake_now() }
         let has_window = s.has_window()
         if is_new_window { observe_dock(app) }
         is_new_window = has_window != had_window || s.overlay_open != had_overlay
@@ -63,6 +67,10 @@ pub fn run_front(w: Works, app: Obj, move state: State) -> bool needs { Cocoa, D
             show_in_dock(app, in_dock)
         }
         let goes_on = r.next(mut s, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds) })
+        if hides != hidden {
+            hidden = hides
+            w.tell_hidden(hides)
+        }
         bits = take_pending(app)
         Cocoa.pool_pop(pool)
         if !goes_on { break }
@@ -134,6 +142,8 @@ fn State.finish(mut s: State) needs { std.sys.Fs } { let _ = s.commit() }
 /// One look at everything that may have changed. True when the windows have to be drawn again.
 fn State.catch_up(mut s: State, w: Works, mut l: Link, bits: u64, now: u64) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
     let changed = bits != 0
+    s.overlay.quiet = w.is_quiet(now)
+    s.awake = w.is_awake()
     // Hiding the Dock is not announced, so the displays are read again with every change of app.
     if has(bits, DESK) || has(bits, FRONT) {
         let desk = Desktop.desk()
@@ -189,6 +199,7 @@ fn State.obey_menu(mut s: State, w: Works, bits: u64) needs { std.sys.Fs } {
         // It could not be saved, and only the window says why.
         if !s.message.is_empty() { s.settings_open = true }
     }
+    if has(bits, AWAKE) { w.end_awake() }
     if has(bits, VIEWER) { s.viewer_open = true }
     if has(bits, PERMISSIONS) { s.welcome_open = true }
     if has(bits, LOGIN) { s.errands.push(.Login(!s.login.is_wanted())) }
@@ -233,6 +244,8 @@ pub fn State.take_outcome(mut s: State, ended: bloodpad.actions.Outcome, now: u6
     // What Off cancelled is no trouble.
     if went_well(o) {
         s.forget_trouble()
+        // It takes the place of the card that only has the action's name. The name of a device in it is foreign text.
+        if o.state is .Some(now_so) && s.is_on && s.settings.overlay && s.settings.cards { s.overlay.late = bloodpad.config.visible(now_so) }
     } else if s.is_on {
         s.add_trouble(outcome_words(o))
         s.say(sentence(o.reason), now)
@@ -272,8 +285,11 @@ fn State.end_trouble(mut s: State) {
 /// Something else happened. Without popups nobody has been told of the trouble yet, so it stays in the menu until it is clicked there.
 priv fn State.forget_trouble(mut s: State) { if s.settings.overlay { s.end_trouble() } }
 
-/// Shows a line on the screen, if the user wants popups at all.
-priv fn State.say(mut s: State, text: str, now: u64) { if s.settings.overlay { s.overlay.note(text, now) } }
+/// Shows a line on the screen, if the user wants popups at all. What still waits there is older.
+priv fn State.say(mut s: State, text: str, now: u64) {
+    s.overlay.late = ""
+    if s.settings.overlay { s.overlay.note(text, now) }
+}
 
 /// Permissions, the login item and the running apps, which nobody announces.
 priv fn State.look_around(mut s: State, now: u64) -> bool needs { Desktop } {

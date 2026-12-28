@@ -5,7 +5,7 @@ namespace bloodpad.app
 /// Counts what the actions wanted, and does none of it.
 priv struct Pretend {
     volume: f64 = 0.4, brightness: f64 = 0.7, calls: u64 = 0, level_keys: u64 = 0, can_press: bool = true, listen: bool = true, control: bool = false,
-    login: bool = false, macos: str = "27.2.1",
+    login: bool = false, macos: str = "27.2.1", awake: bool = false,
     /// The permissions that macOS was to ask for, and the addresses in System Settings that were to be opened.
     asked: Vec<Permission> = [], links: Vec<str> = [],
     /// The app that an action opened last is in front for the actions after it, as on a real Mac.
@@ -31,7 +31,16 @@ priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.Syste
     fn press(stroke: bloodpad.actions.Stroke) { count(p) }
     fn type_text(chunk: str) { count(p) }
     fn media(key: bloodpad.core.MediaKey) { count(p) }
-    fn mac(key: bloodpad.core.MacKey) { count(p) }
+    fn mac(key: bloodpad.core.MacKey) -> Option<str> {
+        count(p)
+        if !(key is .KeepAwake) { return .None }
+        .Some(p.with_mutex({ mut x =>
+            x.awake = !x.awake
+            if x.awake { "The Mac stays awake" } else { "The Mac may sleep again" }
+        }))
+    }
+    fn is_awake() -> bool { p.with_mutex { mut x => x.awake } }
+    fn end_awake() { p.with_mutex { mut x => x.awake = false } }
     fn scroll(pixels: i32) { count(p) }
     fn place(place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>) { count(p) }
     fn level(dial: bloodpad.actions.Dial) -> f64 { p.with_mutex { mut x => if dial is .Volume { x.volume } else { x.brightness } } }
@@ -108,10 +117,21 @@ priv layer DemoEngine(idle: bool): Engine needs { std.sys.Clock } {
     fn run(w: Works) { play(w, idle) }
 }
 
-priv struct Player { session: bloodpad.session.Session<AppSink>, down: bool = false }
+priv struct Player { session: bloodpad.session.Session<AppSink>, down: bool = false, closed: u64 = 0 }
+
+/// What the engine's run does for an action that wants the pad closed.
+priv fn answer(w: Works, mut p: Player) needs { std.sys.Clock } {
+    let (asked, closes) = w.questions()
+    if closes != p.closed {
+        p.closed = closes
+        let _ = bloodpad.platform.Consumer.revoked(mut p.session, .Closed, std.sys.Clock.now())
+    }
+    w.answer(asked, Situation { is_busy: p.down })
+}
 
 priv fn play(w: Works, idle: bool) needs { std.sys.Clock } {
     let p = Player { session: w.connect() }
+    w.set_running(true)
     w.tell(.Health(.Running))
     let round: u64 = 0
     // Time for the window to open.
@@ -119,6 +139,7 @@ priv fn play(w: Works, idle: bool) needs { std.sys.Clock } {
     while !w.is_stopping() {
         if idle {
             w.nap(1000 * MS)
+            answer(w, mut p)
             continue
         }
         // The map for almost a second, then the volume, a button or a check mark.
@@ -137,7 +158,8 @@ priv fn play(w: Works, idle: bool) needs { std.sys.Clock } {
         rest(w, mut p, 1800)
         round += 1
     }
-    let Player { session, down: _ } = move p
+    w.set_running(false)
+    let Player { session, down: _, closed: _ } = move p
     session.close()
 }
 
@@ -153,6 +175,7 @@ priv fn rest(w: Works, mut p: Player, ms: u64) needs { std.sys.Clock } {
         if w.is_stopping() { return }
         std.sys.Clock.sleep(std.time.millis(50))
         let _ = bloodpad.platform.Consumer.tick(mut p.session, std.sys.Clock.now())
+        answer(w, mut p)
     }
 }
 

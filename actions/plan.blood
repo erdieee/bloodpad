@@ -122,8 +122,9 @@ priv fn plan_step(app: str, action: bloodpad.core.Action, b: Setup) -> MacroStep
     MacroStep { app: app.clone(), opens, plan: .Some(plan_for(action, b)?), lane: lane_of(action), limit: limit_of(action, b.options) }
 }
 
-/// Does it. Looks at `stop` wherever it can. Whether scripts are allowed is asked again right before one would start.
-priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+/// Does it, and gives the new state of the Mac if there is one to show. Looks at `stop` wherever it can. Whether scripts are allowed is asked again
+/// right before one would start.
+priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
     check_stop(stop)?
     match plan {
         .Press(stroke) => System.press(stroke)?
@@ -139,12 +140,12 @@ priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) needs
             }
         }
         .Media(key) => System.media(key)?
-        .Mac(key) => System.mac(key)?
+        .Mac(key) => return use_mac(key, stop)?
         .Arrange(place) => System.place(place, screens)?
         .Start { first, second, problem, script } => {
             if script && !allows_scripts(r) { fail Trouble.refused(SCRIPTS_OFF) }
-            if run_well(first, stop)? { return }
-            if second is .Some(p) && run_well(p, stop)? { return }
+            if run_well(first, stop)? { return .None }
+            if second is .Some(p) && run_well(p, stop)? { return .None }
             fail Trouble.failed(problem)
         }
         .OpenFile { path, home } => {
@@ -154,6 +155,7 @@ priv fn carry_out(r: Runner, plan: Plan, screens: Vec<Screen>, stop: Stop) needs
         }
         .Call(id) => Callbacks.call(id)?
     }
+    .None
 }
 
 /// Whether the program ended without an error.
