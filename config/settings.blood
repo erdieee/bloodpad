@@ -17,6 +17,8 @@ pub struct Settings {
     /// How soon the second tap of a double tap has to follow, and how long a finger has to rest for a long press.
     pub double_ms: u64 = 300,
     pub long_ms: u64 = 500,
+    /// A window action for a half of the screen gives the next size when it is used again.
+    pub next_size: bool = true,
     /// The pointer is let go after this many seconds without a finger, and after this many in any case.
     pub idle_limit_s: u64 = MOST_IDLE_S,
     pub hold_limit_s: u64 = MOST_HOLD_S,
@@ -50,9 +52,9 @@ pub const MOST_MAP_MS: u64 = 3000
 
 priv const SOURCES: [str; 2] = ["toml", "blood"]
 priv const HAPTICS: [str; 4] = ["off", "light", "medium", "strong"]
-priv const SETTINGS: [str; 19] = [
+priv const SETTINGS: [str; 20] = [
     "version", "layout", "blood", "scripts", "haptics", "double_ms", "long_ms", "idle_limit_s", "hold_limit_s", "palm_size", "palm_width", "firm_on", "firm_off",
-    "overlay", "cards", "map", "map_ms", "blocks_input", "dock",
+    "overlay", "cards", "map", "map_ms", "blocks_input", "dock", "next_size",
 ]
 
 pub fn Settings.limits(s: Settings) -> bloodpad.core.Lease.Limits {
@@ -81,6 +83,7 @@ pub fn read_settings(text: str) -> Settings fails { Refused } {
         haptics: choice<bloodpad.core.HapticStrength>(mut r, t, "haptics", HAPTICS) ?? base.haptics,
         double_ms: in_range(mut r, t, "double_ms", LEAST_DOUBLE_MS, MOST_DOUBLE_MS) ?? base.double_ms,
         long_ms: in_range(mut r, t, "long_ms", LEAST_LONG_MS, MOST_LONG_MS) ?? base.long_ms,
+        next_size: flag(mut r, t, "next_size") ?? base.next_size,
         idle_limit_s: in_range(mut r, t, "idle_limit_s", 1, MOST_IDLE_S) ?? base.idle_limit_s,
         hold_limit_s: in_range(mut r, t, "hold_limit_s", 1, MOST_HOLD_S) ?? base.hold_limit_s,
         palm_size: positive(mut r, t, "palm_size") ?? base.palm_size,
@@ -126,6 +129,7 @@ priv fn setting_fields(s: Settings) -> Vec<Field> {
         Field { key: "haptics", value: toml.format_toml_string(pad.name_of(s.haptics)) },
         Field { key: "double_ms", value: "${s.double_ms}" },
         Field { key: "long_ms", value: "${s.long_ms}" },
+        Field { key: "next_size", value: "${s.next_size}" },
         Field { key: "idle_limit_s", value: "${s.idle_limit_s}" },
         Field { key: "hold_limit_s", value: "${s.hold_limit_s}" },
         Field { key: "palm_size", value: number_text(s.palm_size) },

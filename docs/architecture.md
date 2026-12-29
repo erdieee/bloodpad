@@ -73,7 +73,7 @@ Everything is in `~/.config/bloodpad/`:
 | File | What is in it |
 |---|---|
 | `layout.toml` | Layers (called pads in the windows), zones, shapes, apps and macros. Can be shared |
-| `settings.toml` | What belongs to this Mac: where the layout comes from, whether scripts may run, time limits, haptics, times for double tap and press and hold, popups, Dock icon, click blocking, palm and pressure numbers |
+| `settings.toml` | What belongs to this Mac: where the layout comes from, whether scripts may run, time limits, haptics, times for double tap and press and hold, the next size of a half, popups, Dock icon, click blocking, palm and pressure numbers |
 | `shapes.toml` | The shapes the user taught Bloodpad |
 | `config.blood` | Optional: the layout as a program, instead of `layout.toml` |
 | `first-run-done` | An empty file: the first-run screen was closed |

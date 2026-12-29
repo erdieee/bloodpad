@@ -86,6 +86,13 @@ priv fn plan_for(action: bloodpad.core.Action, b: Setup) -> Plan fails { Trouble
     }
 }
 
+/// The plan for what the user starts directly. Only then a half may go on to the next size: a step of a macro is always exact.
+priv fn plan_direct(action: bloodpad.core.Action, b: Setup) -> Plan fails { Trouble } {
+    let plan = plan_for(action, b)?
+    if b.options.next_size && plan is .Arrange(place) { return .Arrange(place.going_on()) }
+    plan
+}
+
 priv fn open_with(args: [str]) -> Program { Program { path: "/usr/bin/open", args: args.to_vec(), folder: "/" } }
 
 /// Whether `open_app` takes this as the name or the bundle id of an app. Not whether there is one.

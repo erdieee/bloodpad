@@ -47,7 +47,7 @@ pub enum Field {
 }
 
 @derive(Copy, Eq, std.Show)
-pub enum Flip { Fine, Reverse, Ticks, Scripts, Overlay, Cards, Map, Blocks, Dock, Login }
+pub enum Flip { Fine, Reverse, Ticks, Scripts, Overlay, Cards, Map, NextSize, Blocks, Dock, Login }
 
 /// A number in the general settings that goes up and down in steps.
 @derive(Copy, Eq, std.Show)

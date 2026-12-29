@@ -12,7 +12,7 @@ test "limits can only be shortened" {
         ("hold_limit_s = 60", "hold_limit_s = -1"), ("hold_limit_s = 60", "hold_limit_s = nan"), ("hold_limit_s = 60", "hold_limit_s = inf"),
         ("idle_limit_s = 10", "idle_limit_s = 99999999999999999999"), ("scripts = false", "scripts = \"true\""), ("layout = \"toml\"", "layout = \"tom\""),
         ("haptics = \"medium\"", "haptic = \"medium\""), ("map_ms = 1500", "map_ms = 199"), ("map_ms = 1500", "map_ms = 3001"), ("overlay = true", "overlay = 1"),
-        ("blocks_input = false", "blocks_input = \"no\""), ("version = 1", "version = 2"),
+        ("blocks_input = false", "blocks_input = \"no\""), ("version = 1", "version = 2"), ("next_size = true", "next_size = \"yes\""),
         ("haptics = \"medium\"", "haptics = true"), ("haptics = \"medium\"", "haptics = \"hard\""), ("double_ms = 300", "double_ms = 149"),
         ("double_ms = 300", "double_ms = 601"), ("long_ms = 500", "long_ms = 299"), ("long_ms = 500", "long_ms = 1201"),
     ] {
@@ -52,4 +52,18 @@ test "changing settings touches only their lines" {
     assert engine.double_ns == 600_000_000 && engine.long_ns == 1_200_000_000
     s.hold_limit_s = 61
     assert (try change_settings(text, s)) is .Err(_)
+}
+
+test "the next size is on unless the file says no, and changing it keeps everything else" {
+    assert Settings {}.next_size && read_settings("version = 1\n")?.next_size && !read_settings("next_size = false\n")?.next_size
+    let text = default_settings_text().replace("next_size = true", "next_size = true # mine")
+    let off = Settings { next_size: false }
+    let changed = change_settings(text, off)?
+    assert changed_lines(text, changed) == 1 && changed.contains("next_size = false # mine") && read_settings(changed)? == off
+    assert change_settings(changed, Settings {})? == text
+    // A file from before there was this setting.
+    let old = "version = 1\n# mine\nscripts = false # never\n"
+    assert read_settings(old)?.next_size && change_settings(old, Settings {})? == old
+    let added = change_settings(old, off)?
+    assert added.contains("# mine\nscripts = false # never\n") && added.contains("next_size = false") && read_settings(added)? == off
 }

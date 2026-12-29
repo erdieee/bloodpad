@@ -60,7 +60,7 @@ priv fn need_time(until: u64, answers: u64) needs { std.sys.Clock } fails { bloo
     if !has_time(until, answers) { fail bloodpad.actions.Trouble.failed("the app answers too slowly to move its window") }
 }
 
-/// Asks nothing any more after `until`.
+/// Asks nothing any more after `until`. A half that goes on gets its next size here, because only `moves` knows the last one.
 priv fn move_window(window: u64, pid: i32, place: bloodpad.actions.Place, screens: Vec<bloodpad.actions.Screen>, moves: Shared<Mutex<Moves>>, until: u64) needs {
     Windows, std.sys.Clock,
 } fails { bloodpad.actions.Trouble } {
@@ -74,33 +74,38 @@ priv fn move_window(window: u64, pid: i32, place: bloodpad.actions.Place, screen
     let now = Windows.frame(window)?
     let known = recall(moves, window, now)
     let before: Option<bloodpad.core.Rect> = if known is .Some(k) { .Some(k.before) } else { .None }
+    let last: Option<bloodpad.actions.Place> = if known is .Some(k) { k.place_at(now) } else { .None }
+    let step = place.after(last)
     let goal: Option<bloodpad.core.Rect> = .None
     if place == .Restore {
         let .Some(old) = before else { fail bloodpad.actions.Trouble.failed("there is no old place: Bloodpad didn't move this window, or you moved it since") }
         goal = bloodpad.actions.back_to(old, screens)
     } else {
-        goal = place.target(now, screens)
+        goal = step.target(now, screens)
     }
     let .Some(to) = goal else { fail bloodpad.actions.Trouble.failed("there is no other display") }
     let likely = if known is .Some(k) { k.likely_size(now, to) } else { to }
     let at = now
-    let done = try put_window(window, now, to, likely, screens, until, mut at)
+    let done = try put_window(window, step, now, to, likely, screens, until, mut at)
     // It may have broken off halfway.
     if done is .Err(_) && has_time(until, FRAME) && (try Windows.frame(window)) is .Ok(got) { at = got }
     if place == .Restore && done is .Ok(_) {
         forget_window(moves, window)
-    } else if before is .Some(_) || !bloodpad.actions.is_same_place(now, at) || (done is .Ok(_) && !has_size_of(at, to)) {
-        // A size that was refused is worth knowing, even if nothing moved.
-        remember(moves, window, pid, bloodpad.actions.Moved { before: before ?? now, asked: to, got: at }, until)
+    } else if before is .Some(_) || !bloodpad.actions.is_same_place(now, at) || (done is .Ok(_) && (step.goes_on() || !has_size_of(at, to))) {
+        // A size that was refused is worth knowing, even if nothing moved. So is a half that goes on from where the window was already.
+        // An app that refused the size with an error didn't do what was asked, even if the window moved.
+        let is_done = done is .Ok(is_sized) && (is_sized || has_size_of(at, to))
+        let by = if is_done { Option<bloodpad.actions.Place>.Some(step) } else { bloodpad.actions.place_after_failure(last, step, now, at) }
+        remember(moves, window, pid, bloodpad.actions.Moved { before: before ?? now, asked: to, got: at, place: by, tried: .Some(step) }, until)
     }
-    done?
+    let _ = done?
 }
 
 priv fn end_move(moves: Shared<Mutex<Moves>>) { moves.with_mutex { mut m => m.is_moving = false } }
 
 /// Moves the window from `now` to `to`, where it gets the size of `likely` as far as is known. `at` is where it is then, as far as the
-/// app said, also after a failure. An app may refuse a size, so nothing is tried without end.
-priv fn put_window(window: u64, now: bloodpad.core.Rect, to: bloodpad.core.Rect, likely: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>, until: u64, mut at: bloodpad.core.Rect) needs {
+/// app said, also after a failure. An app may refuse a size, so nothing is tried without end. False if it did so with an error.
+priv fn put_window(window: u64, place: bloodpad.actions.Place, now: bloodpad.core.Rect, to: bloodpad.core.Rect, likely: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>, until: u64, mut at: bloodpad.core.Rect) -> bool needs {
     Windows, std.sys.Clock,
 } fails { bloodpad.actions.Trouble } {
     // macOS cuts a window to the display it is on, so the size may only fit after the move. Some windows, such as
@@ -121,30 +126,31 @@ priv fn put_window(window: u64, now: bloodpad.core.Rect, to: bloodpad.core.Rect,
         if hope.h < now.h { hope.h = std.num.max(hope.h, seen.h) }
     }
     need_time(until, 1)?
-    let first = resting_place(to, hope, screens)
+    let first = resting_place(place, to, hope, screens)
     put_corner(window, first, mut at)?
     if is_sized {
         need_time(until, 1)?
         Windows.set_size(window, to.w, to.h)?
     }
-    if !has_time(until, FRAME) { return }
+    if !has_time(until, FRAME) { return is_sized }
     at = Windows.frame(window)?
     // An app that refused this size before gets no long looks.
     if is_sized && !watch_size(window, now, to, false, LOOKS_IF_OLD, LOOK_MS, patience, until, mut at)? && !has_size_of(likely, now) {
         if has_size_of(at, now) && !bloodpad.actions.is_on_screen(at, screens) && has_time(until, 1) {
-            let aside = resting_place(to, at, screens)
+            let aside = resting_place(place, to, at, screens)
             put_corner(window, aside, mut at)?
         }
         let _ = watch_size(window, now, to, false, LONG_LOOKS, LONG_LOOK_MS, patience, until, mut at)?
     }
     // With another size than it was meant to have, the window may stick out of the screen. The size may also come just now.
     for _ in 0..2 {
-        let rest = resting_place(to, at, screens)
-        if bloodpad.actions.is_same_place(rest, at) || !has_time(until, 1) { return }
+        let rest = resting_place(place, to, at, screens)
+        if bloodpad.actions.is_same_place(rest, at) || !has_time(until, 1) { return is_sized }
         put_corner(window, rest, mut at)?
-        if !has_time(until, FRAME) { return }
+        if !has_time(until, FRAME) { return is_sized }
         at = Windows.frame(window)?
     }
+    is_sized
 }
 
 /// Looks at the window until it has the size of `goal`, or one that the app chose. `at` is what was seen last. False if its size may still
@@ -170,8 +176,8 @@ priv fn is_done(at: bloodpad.core.Rect, now: bloodpad.core.Rect, goal: bloodpad.
 }
 
 /// Where the window belongs with the size it has at `at`.
-priv fn resting_place(to: bloodpad.core.Rect, at: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>) -> bloodpad.core.Rect {
-    if has_size_of(at, to) { bloodpad.core.Rect { x: to.x, y: to.y, ..at } } else { bloodpad.actions.fitted(to, at, screens) }
+priv fn resting_place(place: bloodpad.actions.Place, to: bloodpad.core.Rect, at: bloodpad.core.Rect, screens: Vec<bloodpad.actions.Screen>) -> bloodpad.core.Rect {
+    if has_size_of(at, to) { bloodpad.core.Rect { x: to.x, y: to.y, ..at } } else { place.fitted(to, at, screens) }
 }
 
 priv fn put_corner(window: u64, to: bloodpad.core.Rect, mut at: bloodpad.core.Rect) needs { Windows } fails { bloodpad.actions.Trouble } {

@@ -205,6 +205,10 @@ haptics = "medium"
 double_ms = 300
 long_ms = 500
 
+# Using left_half again on the same window gives it two thirds of the screen, then one third, then half again. The same goes for
+# the other halves. With next_size = false a half is always a half.
+next_size = true
+
 # The pointer comes back by itself after this many seconds without a finger on the trackpad (at most 10), and
 # after this many seconds in any case (at most 60).
 idle_limit_s = 10

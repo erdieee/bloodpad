@@ -160,7 +160,7 @@ priv fn any_msg(mut d: Dice, s: State) -> Msg {
         25 => .SetControl(CONTROLS[d.below(CONTROLS.len())]),
         26 => .SetPress(PRESSES[d.below(3)]),
         27 => .SetFingers(at),
-        28 => .Flip([Flip.Fine, .Reverse, .Ticks, .Scripts, .Overlay, .Map, .Blocks, .Login, .Cards, .Dock][d.below(10)]),
+        28 => .Flip([Flip.Fine, .Reverse, .Ticks, .Scripts, .Overlay, .Map, .Blocks, .Login, .Cards, .Dock, .NextSize][d.below(11)]),
         29 => .Turn { knob: [Knob.IdleLimit, .HoldLimit, .PalmSize, .PalmWidth, .MapDelay, .DoubleTime, .LongTime][d.below(7)], up: d.below(2) == 0 },
         30 => .SetAction { of: any_target(mut d, s), to: any_action(mut d, s) },
         31 => .SetAction { of: any_target(mut d, s), to: any_action(mut d, s) },

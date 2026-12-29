@@ -240,6 +240,8 @@ priv fn general_page(mut v: ui.View<Msg>, s: State, l: Look) {
         line(mut v, l, "haptics", .Ticks, "Ticks of the trackpad", "", SOLID) { mut v =>
             choice(mut v, l, "choice", STRENGTH_NAMES[..], STRENGTHS.find_index({ h => h == x.haptics }), |i| .SetHaptics(STRENGTHS[i]))
         }
+        rule(mut v, l, "r1")
+        switch(mut v, l, "next-size", .Place, "Tap again for the next size", "A window on half of the screen then gets two thirds, then one third, then half again.", x.next_size, .NextSize)
     }
     group(mut v, l, "advanced") { mut v => door(mut v, l, "open", .General, "Advanced", "", .Next, .ShowAdvanced(true)) }
 }

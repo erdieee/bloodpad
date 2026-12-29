@@ -222,6 +222,9 @@ An action is one of these. Several things at once need a [macro](#macros).
 | The whole Mac | `mission_control`, `app_expose`, `show_desktop` |
 
 - Thirds and fourths go from left to right, and on a screen that is higher than wide from top to bottom.
+- Use a half again, and the window gets the next size: first half of the screen, then two thirds, then one third, then half again. It stays at the
+  same edge, and `centre_half` stays in the middle. It starts at half again if you moved the window yourself or used another place in between. In
+  a macro a half is always a half. To turn this off, set `next_size = false` or switch off **Tap again for the next size** under General.
 - `larger` and `smaller` change width and height by a tenth of the screen, around the middle of the window. `smaller` stops at a fifth of the screen.
 - `restore` puts the window back where you had it before Bloodpad moved it. If you move it yourself, that is the new place to go back to. If its
   title bar would be out of reach there, for example because a display is gone, the window is moved inside a screen. Bloodpad remembers the
@@ -316,6 +319,7 @@ scripts = false
 haptics = "medium"
 double_ms = 300
 long_ms = 500
+next_size = true
 
 idle_limit_s = 10
 hold_limit_s = 60
@@ -343,6 +347,7 @@ Everything may be left out. These are the defaults.
 | `haptics` | How strong the small taps are that you feel at every step of a slider, and when press and hold works: `"off"`, `"light"`, `"medium"` or `"strong"` |
 | `double_ms` | The second tap of a double tap has to follow within this time, 150 to 600 milliseconds |
 | `long_ms` | Press and hold works after this time, 300 to 1200 milliseconds |
+| `next_size` | Using a window half again gives the next size, see [Windows](#actions). `false`: a half is always a half |
 | `idle_limit_s` | The pointer comes back after this many seconds without a finger on the trackpad, 1 to 10 |
 | `hold_limit_s` | The pointer comes back after this many seconds in any case, 1 to 60 |
 | `overlay` | Popups. `false`: Bloodpad never shows anything on the screen while a key is held, whatever the next three lines say. Problems are then in the menu bar menu |
@@ -409,6 +414,7 @@ fn layout(mut pad: Pad) {
 | In a macro | `run(action)`, `wait(ms)`, `if_app(bundle_id, action)` with the actions `open_app`, `open_url`, `open_file`, `press_keys`, `type_text`, `window`, `window_at`, `run_shortcut`, `mac` |
 
 A layer has the name of its keys here, and a slider the name of what it controls. The rules for zones, names and actions are those of `layout.toml`.
+If a button or shape does several things at once, a window half among them is always a half, as in a macro.
 
 Your code runs in a program of its own, without access to your files or the network. It has 2 seconds to start and 250 milliseconds for each answer;
 after that Bloodpad stops it. That protection comes from the compiler and not from macOS, and the memory it uses has no limit. So be as careful with a

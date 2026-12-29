@@ -14,7 +14,7 @@ impl OrderSink for Basket {
             return true
         }
         s.orders.push(match order {
-            .Act { action, cause, at_ns: _ } => "${std.json.encode(action)} by ${match cause {
+            .Act { action, cause, at_ns: _, exact: _ } => "${std.json.encode(action)} by ${match cause {
                 .Button(zone) => zone.clone(),
                 .Shape { name, score: _ } => "shape $name",
             }}",

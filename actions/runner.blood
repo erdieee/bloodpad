@@ -57,6 +57,8 @@ pub struct LeftOut {
 pub struct Options {
     /// From `settings.toml`, never from a layout: AppleScript and shell commands may run.
     pub scripts: bool = false,
+    /// Also from there: a half of the screen gets its next size when it is used again.
+    pub next_size: bool = false,
     /// How long a shortcut, an AppleScript or a shell command may take: 60 s at most.
     pub script_ms: u64 = 60_000,
     /// Anything but `Auto` is for comparing by hand with `system-check`.
@@ -93,7 +95,7 @@ priv enum Lane {
     Slider
 }
 
-priv struct Job { action: bloodpad.core.Action, at: u64 }
+priv struct Job { action: bloodpad.core.Action, at: u64, exact: bool = false }
 
 /// What a worker or a slider does now.
 priv struct Work {
@@ -247,7 +249,8 @@ pub fn Runner.set_desk(r: Runner, move desk: Desk) { r.board.with { mut b => b.d
 pub fn Runner.set_macros(r: Runner, move macros: Vec<bloodpad.core.Macro>) { r.board.with { mut b => b.macros = move macros } }
 
 /// Puts `action` at the end of the list. When that isn't possible it says why with an `Outcome`, and returns false.
-pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action) -> bool needs { std.sys.Clock } {
+/// If `exact`, a half of the screen never goes on to the next size.
+pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action, exact: bool = false) -> bool needs { std.sys.Clock } {
     let name = name_of(action)
     if r.stopping.load(.SeqCst) { return false }
     let at = std.sys.Clock.now()
@@ -257,7 +260,7 @@ pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action) -> bool needs
         } else if action is .Macro(m) && is_running(b, m) {
             "this macro is still running, so it was not started again"
         } else {
-            b.waiting.push(Job { action: action.clone(), at })
+            b.waiting.push(Job { action: action.clone(), at, exact })
             ""
         }
         (problem, problem.is_empty() && at.saturating_add(LONGEST_WAIT_NS) < b.clock_at)

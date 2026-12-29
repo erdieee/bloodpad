@@ -319,3 +319,23 @@ test "an action for the Mac says what is new, and only when it worked" {
     }
     f.release_mutex()
 }
+
+test "a change of the next size setting counts for the next action, and never for a macro" {
+    let f = fake()
+    let exact = "place ${Place.Half { half: .Left }} 0"
+    let again = "place ${Place.Half { half: .Left, goes_on: true }} 0"
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options { next_size: true }, { r =>
+            r.set_macros([new_macro("m", 5000, [.Run(.Window("left_half")), .Run(.Window("left_half"))])])
+            assert r.submit(.Window("left_half")) && ended(r) == "window \"left_half\": ok" && asked(f) == again
+            assert r.submit(.Macro("m")) && ended(r) == "macro \"m\": ok" && asked(f) == "$exact; $exact"
+            // One of several that belong together.
+            assert r.submit(.Window("left_half"), true) && ended(r) == "window \"left_half\": ok" && asked(f) == exact
+            r.set_options(Options {})
+            assert r.submit(.Window("left_half")) && ended(r) == "window \"left_half\": ok" && asked(f) == exact
+            r.set_options(Options { next_size: true })
+            assert r.submit(.Window("left_half")) && ended(r) == "window \"left_half\": ok" && asked(f) == again
+        })
+    }
+    f.release_mutex()
+}

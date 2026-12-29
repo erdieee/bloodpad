@@ -308,3 +308,23 @@ test "a comma works in every number, and a part of a second is not cut off in si
         }
     }
 }
+
+test "the switch for the next size is on the general page, and saves at once" {
+    provide { std.sys.Host } {
+        on_page { mut s =>
+            let d = Desk.new(mut s, TALL)
+            send(mut s, .Go(.General))
+            d.draw(s)
+            let switch = content().child("feel").child("next-size").child("switch")
+            assert s.settings.next_size && settings_on_disk(s).next_size && d.w.rect_of(switch) is .Some(_)
+            for is_on in [false, true] {
+                s.errands = []
+                d.click_on(mut s, switch)
+                // The actions get to know without the file watcher.
+                assert s.settings.next_size == is_on && settings_on_disk(s).next_size == is_on && s.errands.contains(.Apply)
+            }
+            send(mut s, .Undo)
+            assert !settings_on_disk(s).next_size && s.settings_text.contains("next_size = false")
+        }
+    }
+}

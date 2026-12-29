@@ -8,7 +8,8 @@ pub enum Cause { Button { zone: str }, Shape { name: str, score: f64 } }
 /// `at_ns` is the time of the touch, on the clock of `Machine.now_ns`.
 @derive(Eq, std.Show)
 pub enum Order {
-    Act { action: bloodpad.core.Action, cause: Cause, at_ns: u64 },
+    /// `exact` if it is one of several that belong together: then a half of the screen never goes on to the next size.
+    Act { action: bloodpad.core.Action, cause: Cause, at_ns: u64, exact: bool = false },
     /// `steps` steps of size `step`; more than 0 is up or right.
     Slide { control: bloodpad.core.Control, steps: i64, step: f64, at_ns: u64 },
     /// The same for a slider that presses keys: `up` or `down` once for each step, written as in `Action.Keys`. Within a hold,

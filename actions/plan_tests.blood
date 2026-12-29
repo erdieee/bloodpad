@@ -236,3 +236,17 @@ test "window places that don't exist or don't fit are refused before anything mo
     assert (try plan_for(.Window("first_thrid"), setup)) is .Err(t) && t.how == .Refused && t.reason == "there is no window place called \"first_thrid\""
     assert (try plan_for(.WindowAt { x: 50.0, y: 0.0, width: 60.0, height: 100.0 }, setup)) is .Err(t) && t.how == .Refused && t.reason.contains("more than 100")
 }
+
+test "a half only goes on when it is started directly and the setting is on" {
+    for next_size in [true, false] {
+        let setup = Setup { options: Options { next_size }, home: "/", desk: Desk { keys: KeyMap.us(), screens: [] } }
+        assert (try plan_direct(.Window("left_half"), setup)) is .Ok(.Arrange(p)) && p == .Half { half: .Left, goes_on: next_size }
+        assert (try plan_direct(.Window("first_third"), setup)) is .Ok(.Arrange(p)) && Place.parse("first_third") == .Some(p)
+        let steps = try plan_macro(new_macro("m", 5000, [.Run(.Window("left_half")), .IfApp { app: "com.apple.Notes", action: .Window("left_half") }]), setup)
+        assert steps is .Ok(all) && all.len() == 2
+        if steps is .Ok(all) {
+            for s in all { assert s.plan is .Some(.Arrange(p)) && p == .Half { half: .Left } }
+        }
+    }
+    assert !Options {}.next_size
+}

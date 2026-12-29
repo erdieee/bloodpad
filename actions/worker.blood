@@ -121,7 +121,7 @@ priv fn Runner.perform(r: Runner, me: u64, job: Job) needs { Callbacks, System, 
             let (left_out, state) = r.run_macro(me, m)?
             Outcome { action: name, how: .Ok, reason: "", left_out, state }
         } else {
-            Outcome { action: name, how: .Ok, reason: "", state: r.run_action(me, job.action)? }
+            Outcome { action: name, how: .Ok, reason: "", state: r.run_action(me, job.action, job.exact)? }
         }
     } catch {
         Trouble { how, reason } => Outcome { action: name, how, reason }
@@ -130,9 +130,10 @@ priv fn Runner.perform(r: Runner, me: u64, job: Job) needs { Callbacks, System, 
     if !finish(r, me, .Some(move outcome)) && job.action is .Mac(.KeepAwake) { System.end_awake() }
 }
 
-priv fn Runner.run_action(r: Runner, me: u64, action: bloodpad.core.Action) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
+priv fn Runner.run_action(r: Runner, me: u64, action: bloodpad.core.Action, exact: bool) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {
     let setup = r.setup()
-    carry_out(r, plan_for(action, setup)?, setup.desk.screens, r.stops[me])?
+    let plan = if exact { plan_for(action, setup)? } else { plan_direct(action, setup)? }
+    carry_out(r, plan, setup.desk.screens, r.stops[me])?
 }
 
 /// Only copies while it has the lock.

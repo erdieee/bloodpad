@@ -194,3 +194,56 @@ test "a side that was refused stays, unless it is to go the other way" {
     assert steps.likely_size(steps.got, rect(0.0, 0.0, 900.0, 900.0)) == rect(0.0, 0.0, 900.0, 893.0)
     assert steps.likely_size(steps.got, rect(0.0, 0.0, 750.0, 900.0)) == rect(0.0, 0.0, 737.0, 893.0)
 }
+
+test "the halves are the parts of the list, and other sizes keep their edge" {
+    for (name, half) in [("left_half", Half.Left), ("centre_half", .Centre), ("right_half", .Right), ("top_half", .Top), ("bottom_half", .Bottom)] {
+        let p = bloodpad.core.WINDOW_PLACES[bloodpad.core.window_place_at(name) ?? 0]
+        assert Place.parse(name) == .Some(.Half { half }) && p.area == .Some(half.area(SIZES[0])) && p.tall is .None
+        for size in SIZES {
+            let a = half.area(size)
+            let is_row = half == .Top || half == .Bottom
+            assert (if is_row { a.h } else { a.w }) == size && (if is_row { a.w } else { a.h }) == 1.0
+            let (from, to) = if is_row { (a.y, a.y + a.h) } else { (a.x, a.x + a.w) }
+            let is_kept = match half {
+                .Left | .Top => from == 0.0
+                .Right | .Bottom => (to - 1.0).abs() < 0.000001
+                .Centre => (from + to - 1.0).abs() < 0.000001
+            }
+            assert is_kept
+        }
+    }
+}
+
+test "only a half that goes on gets another size, and only after the same half" {
+    let left = Place.Half { half: .Left }
+    let tap = left.going_on()
+    assert !left.goes_on() && tap.goes_on() && tap.after(.None) == tap
+    assert tap.after(.Some(left)) == .Half { half: .Left, size: 1, goes_on: true } && tap.after(.Some(tap.after(.Some(tap)))) == .Half { half: .Left, size: 2, goes_on: true }
+    assert tap.after(.Some(.Half { half: .Left, size: 2 })) == tap
+    // An exact one, another half, and another place.
+    assert left.after(.Some(tap)) == left && tap.after(.Some(.Half { half: .Right })) == tap && tap.after(.Some(.Centre)) == tap
+    for p in bloodpad.core.WINDOW_PLACES {
+        let .Some(place) = Place.parse(p.name) else { assert false; return }
+        assert place.going_on().goes_on() == p.name.ends_with("_half") && (place.going_on() == place) != p.name.ends_with("_half")
+    }
+}
+
+test "a half that goes on keeps a much smaller window at the edge, and nothing else does" {
+    let s = two_screens()
+    let (right, bottom) = (rect(750.0, 40.0, 750.0, 900.0), rect(0.0, 490.0, 1500.0, 450.0))
+    let small = rect(5.0, 5.0, 400.0, 300.0)
+    let tap = Place.Half { half: .Right, goes_on: true }
+    assert tap.fitted(right, small, s) == rect(1100.0, 40.0, 400.0, 300.0) && Place.Half { half: .Bottom, goes_on: true }.fitted(bottom, small, s) == rect(0.0, 640.0, 400.0, 300.0)
+    // Steps of a size are no reason to move, and a window that is too wide is at the edge already.
+    for w in [711.0f64, 748.0, 1000.0] { assert tap.fitted(right, rect(0.0, 0.0, w, 900.0), s) == fitted(right, rect(0.0, 0.0, w, 900.0), s) }
+    for p in [Place.Half { half: .Right }, Place.own(50.0, 0.0, 50.0, 100.0), .Half { half: .Left, goes_on: true }, .Half { half: .Centre, goes_on: true }] {
+        assert p.fitted(right, small, s) == fitted(right, small, s)
+    }
+}
+
+test "a move that is carried out late counts for the place that was asked for" {
+    let (left, right) = (Place.Half { half: .Left }, Place.Half { half: .Right })
+    let (a, b) = (rect(0.0, 40.0, 750.0, 900.0), rect(750.0, 40.0, 750.0, 900.0))
+    let m = Moved { before: a, asked: b, got: a, place: .Some(left), tried: .Some(right) }
+    assert m.place_at(a) == .Some(left) && m.place_at(b) == .Some(right) && m.place_at(rect(300.0, 40.0, 750.0, 900.0)) is .None
+}

@@ -539,6 +539,7 @@ fn State.flip(mut s: State, what: Flip) needs { std.sys.Fs } {
         .Cards => { let _ = s.put_settings("cards", bloodpad.config.Settings { cards: !s.settings.cards, ..s.settings.clone() }) },
         .Dock => { let _ = s.put_settings("Dock", bloodpad.config.Settings { dock: !s.settings.dock, ..s.settings.clone() }) },
         .Map => { let _ = s.put_settings("zones while holding", bloodpad.config.Settings { map: !s.settings.map, ..s.settings.clone() }) },
+        .NextSize => { let _ = s.put_settings("next size", bloodpad.config.Settings { next_size: !s.settings.next_size, ..s.settings.clone() }) },
         .Blocks => { let _ = s.put_settings("click blocking", bloodpad.config.Settings { blocks_input: !s.settings.blocks_input, ..s.settings.clone() }) },
         .Login => s.errands.push(.Login(!s.login.is_wanted())),
     }

@@ -5,6 +5,8 @@ namespace bloodpad.actions
 pub enum Place {
     /// A part of the screen without the menu bar and the Dock, as fractions. `tall` is for one that is higher than wide.
     Part { area: bloodpad.core.Rect, tall: bloodpad.core.Rect }
+    /// `size` is an index in `SIZES`. If `goes_on`, using it again gives the next size, see `Place.after`.
+    Half { half: Half, size: u64 = 0, goes_on: bool = false }
     MaximiseHeight
     Larger
     Smaller
@@ -26,9 +28,35 @@ pub enum Place {
     ShowDesktop
 }
 
+/// Named after the edge where it stays in every size.
+@derive(Copy, Eq, std.Show)
+pub enum Half { Left, Centre, Right, Top, Bottom }
+
+/// How much of the screen a half gets when it is used again and again.
+priv const SIZES: [f64; 3] = [0.5, 2.0 / 3.0, 1.0 / 3.0]
+
+/// Like the halves in `core.WINDOW_PLACES`, it doesn't turn on a screen that is higher than wide.
+fn Half.area(h: Half, size: f64) -> bloodpad.core.Rect {
+    match h {
+        .Left => bloodpad.core.Rect { x: 0.0, y: 0.0, w: size, h: 1.0 }
+        .Centre => bloodpad.core.Rect { x: (1.0 - size) / 2.0, y: 0.0, w: size, h: 1.0 }
+        .Right => bloodpad.core.Rect { x: 1.0 - size, y: 0.0, w: size, h: 1.0 }
+        .Top => bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: size }
+        .Bottom => bloodpad.core.Rect { x: 0.0, y: 1.0 - size, w: 1.0, h: size }
+    }
+}
+
 /// `name` is one of `core.WINDOW_PLACES`, in British or American spelling.
 pub fn Place.parse(name: str) -> Option<Place> {
     let p = bloodpad.core.WINDOW_PLACES[bloodpad.core.window_place_at(name)?]
+    match p.name {
+        "left_half" => return .Some(.Half { half: .Left })
+        "centre_half" => return .Some(.Half { half: .Centre })
+        "right_half" => return .Some(.Half { half: .Right })
+        "top_half" => return .Some(.Half { half: .Top })
+        "bottom_half" => return .Some(.Half { half: .Bottom })
+        _ => {}
+    }
     if p.area is .Some(area) { return .Some(.Part { area, tall: p.tall ?? area }) }
     match p.name {
         "maximise_height" => .Some(.MaximiseHeight)
@@ -58,6 +86,22 @@ pub fn Place.own(x: f64, y: f64, width: f64, height: f64) -> Place {
     let area = bloodpad.core.Rect { x: x / 100.0, y: y / 100.0, w: width / 100.0, h: height / 100.0 }
     .Part { area, tall: area }
 }
+
+/// A half that gives the next size when it is used again. Every other place stays as it is.
+pub fn Place.going_on(p: Place) -> Place { if p is .Half { half, size, .. } { .Half { half, size, goes_on: true } } else { p } }
+
+pub fn Place.goes_on(p: Place) -> bool { p is .Half { goes_on: true, .. } }
+
+/// What `p` means for a window that `last` put where it is, see `Moved.place_at`: the next size if it goes on and that was the same half, or
+/// else `p` itself.
+pub fn Place.after(p: Place, last: Option<Place>) -> Place {
+    if p is .Half { half, goes_on: true, .. } && last is .Some(.Half { half: old, size, .. }) && old == half {
+        return .Half { half, size: (size + 1) % SIZES.len(), goes_on: true }
+    }
+    p
+}
+
+priv fn is_same_half(a: Place, b: Place) -> bool { a is .Half { half: x, .. } && b is .Half { half: y, .. } && x == y }
 
 /// Tabs have no call of their own. ctrl+tab changes them in nearly every app.
 pub fn Place.keys(p: Place) -> Option<Stroke> {
@@ -141,6 +185,7 @@ pub fn Place.target(p: Place, window: bloodpad.core.Rect, screens: Vec<Screen>) 
     let free = screens[at].free
     match p {
         .Part { area, tall } => .Some(inside(part_of(free, if free.h > free.w { tall } else { area }), free))
+        .Half { half, size, .. } => .Some(inside(part_of(free, half.area(SIZES[size])), free))
         .MaximiseHeight => .Some(inside(bloodpad.core.Rect { y: free.y, h: free.h, ..window }, free))
         .Larger => .Some(sized(window, stepped(window.w, free.w, SIZE_STEP), stepped(window.h, free.h, SIZE_STEP), free))
         .Smaller => .Some(sized(window, stepped(window.w, free.w, -SIZE_STEP), stepped(window.h, free.h, -SIZE_STEP), free))
@@ -172,6 +217,20 @@ pub fn fitted(to: bloodpad.core.Rect, got: bloodpad.core.Rect, screens: Vec<Scre
     let free = screens[screen_of(to, screens)].free
     bloodpad.core.Rect { x: fitted_side(to.x, to.w, got.w, free.x, free.w), y: fitted_side(to.y, to.h, got.h, free.y, free.h), w: got.w, h: got.h }
 }
+
+/// The same for a window that `p` sends to `to`. A half that goes on keeps a window that is much smaller at the edge of the screen, or the
+/// window would move with every size. A small difference is left as it is: the app may only take sizes in steps.
+pub fn Place.fitted(p: Place, to: bloodpad.core.Rect, got: bloodpad.core.Rect, screens: Vec<Screen>) -> bloodpad.core.Rect {
+    let at = fitted(to, got, screens)
+    if p is .Half { half, goes_on: true, .. } {
+        if half == .Right && is_much_smaller(got.w, to.w) { at.x = to.x + to.w - got.w }
+        if half == .Bottom && is_much_smaller(got.h, to.h) { at.y = to.y + to.h - got.h }
+    }
+    at
+}
+
+/// By `SIZE_GRID` or more, but for rounding.
+priv fn is_much_smaller(side: f64, wanted: f64) -> bool { wanted - side > SIZE_GRID - SAME }
 
 priv fn fitted_side(at: f64, wanted: f64, side: f64, from: f64, room: f64) -> f64 {
     let is_free = at - from >= SAME && from + room - at - wanted >= SAME
@@ -206,7 +265,7 @@ pub fn is_same_place(a: bloodpad.core.Rect, b: bloodpad.core.Rect) -> bool {
 }
 priv fn is_near(a: f64, b: f64) -> bool { (a - b).abs() <= 2.0 * SAME }
 
-/// What is remembered about one window that Bloodpad moved, for `Restore`. Never its title.
+/// What is remembered about one window that Bloodpad moved, for `Restore` and the next size of a half. Never its title.
 @derive(Eq, std.Show)
 pub struct Moved {
     /// Where the user had it.
@@ -214,6 +273,21 @@ pub struct Moved {
     /// Where Bloodpad put it, and where it then was. An app that rounds sizes makes a difference, now or a little later.
     pub asked: bloodpad.core.Rect,
     pub got: bloodpad.core.Rect,
+    /// The place that counts for a window at `got`. `None` if a move broke off halfway.
+    pub place: Option<Place> = .None,
+    /// The place that `asked` belongs to, also if it failed: the app may do it later all the same.
+    pub tried: Option<Place> = .None,
+}
+
+/// Which place put the window where it is `now`.
+pub fn Moved.place_at(m: Moved, now: bloodpad.core.Rect) -> Option<Place> {
+    if is_same_place(now, m.got) { m.place } else if is_same_place(now, m.asked) { m.tried } else { .None }
+}
+
+/// The place that counts after `tried` failed, where `last` had put the window at `now` and it is at `at` since. A size that failed is tried
+/// again the next time.
+pub fn place_after_failure(last: Option<Place>, tried: Place, now: bloodpad.core.Rect, at: bloodpad.core.Rect) -> Option<Place> {
+    if is_same_place(now, at) || (last is .Some(p) && is_same_half(p, tried)) { last } else { .None }
 }
 
 /// Whether the window is still where Bloodpad left it. If not, the user moved it, and `before` no longer counts.

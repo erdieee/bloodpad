@@ -146,6 +146,7 @@ For **Open an app**, a second list has your apps. Type the first letters of the 
 
 A tap or a shape can put the window in front where you want it: halves, thirds, quarters and more, larger or smaller, to the next display, or back to
 where it was. The list shows a small picture of each place. **Own place…** takes four numbers, in percent of the screen.
+Tap a half again, and the window gets two thirds of the screen, then one third.
 
 <p align="center">
   <picture>

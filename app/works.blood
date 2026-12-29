@@ -69,9 +69,12 @@ priv const SECOND: u64 = 1_000_000_000
 /// How long quitting may take. Then the process ends as it is; macOS frees the pointer by itself.
 pub const MOST_QUIT_NS: u64 = 4_500_000_000
 
+/// What the actions need to know of the settings.
+priv fn options_of(s: State) -> bloodpad.actions.Options { bloodpad.actions.Options { scripts: s.settings.scripts, next_size: s.settings.next_size } }
+
 pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.Surroundings) -> Works {
     Works {
-        runner: bloodpad.actions.Runner.new(bloodpad.actions.Options { scripts: s.settings.scripts }, home),
+        runner: bloodpad.actions.Runner.new(options_of(s), home),
         home: home.clone(),
         live: Shared.new(bloodpad.config.Live.new(s.folder.clone(), cache, move around)),
         front_app: Shared.new_mutex(""),
@@ -295,7 +298,7 @@ priv fn run_orders(w: Works) needs { std.sys.Clock } {
         }
         if w.learning.load(.SeqCst) || w.halted.load(.SeqCst) { continue }
         match order {
-            .Act { action, .. } => { let _ = w.runner.submit(action.clone()) },
+            .Act { action, exact, .. } => { let _ = w.runner.submit(action.clone(), exact) },
             .Slide { control, steps, step, .. } => w.runner.slide(control, steps, step),
             .SlideKeys { zone, up, down, steps, .. } => w.runner.slide_keys(zone, up, down, steps),
             .HoldEnded { .. } => {},
@@ -354,7 +357,7 @@ pub fn Link.look(mut l: Link, mut n: Now) -> bool { if l.remote is .Some(r) { n.
 /// Gives engine and actions the state as it is now. After every change of layout, settings, shapes or on and off.
 pub fn Works.apply(w: Works, l: Link, s: State) {
     if !s.is_on && !w.halted.load(.SeqCst) { w.halt() }
-    w.runner.set_options(bloodpad.actions.Options { scripts: s.settings.scripts })
+    w.runner.set_options(options_of(s))
     w.runner.set_macros(s.in_force.macros.clone())
     let needs_start = w.wanted.with { mut x =>
         let turned_on = s.is_on && !x.is_on
@@ -473,11 +476,16 @@ pub layer ConfigCalls(move files: Shared<bloodpad.config.Live>, move front: Shar
     fn call(id: str) fails { bloodpad.actions.Trouble } {
         match call_config(live, id, front_app.with_mutex({ mut f => f.clone() })) {
             .Err(e) => fail bloodpad.actions.Trouble.failed(first_problem(e)),
-            .Ok(actions) => for a in actions {
-                let order = bloodpad.session.Order.Act { action: a.clone(), cause: .Button(id.clone()), at_ns: std.sys.Clock.now() }
-                if orders.try_send(move order) is .Err(_) { fail bloodpad.actions.Trouble.failed("too many actions are waiting") }
-            },
+            .Ok(actions) => queue_answers(orders, id, actions)?,
         }
+    }
+}
+
+/// Several answers belong together like the steps of a macro, so their halves of the screen are exact.
+priv fn queue_answers(orders: std.sync.Sink<bloodpad.session.Order>, id: str, actions: Vec<bloodpad.core.Action>) needs { std.sys.Clock } fails { bloodpad.actions.Trouble } {
+    for a in actions {
+        let order = bloodpad.session.Order.Act { action: a.clone(), cause: .Button(id.clone()), at_ns: std.sys.Clock.now(), exact: actions.len() > 1 }
+        if orders.try_send(move order) is .Err(_) { fail bloodpad.actions.Trouble.failed("too many actions are waiting") }
     }
 }
 

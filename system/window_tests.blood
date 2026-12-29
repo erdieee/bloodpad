@@ -141,12 +141,22 @@ priv fn screens() -> Vec<bloodpad.actions.Screen> {
 
 /// Does `place` with pane `i`, whose element is another one each time. "" if it worked.
 priv fn go(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, i: u64, place: str) -> str needs { Windows, std.sys.Clock } {
-    let (element, pid) = d.with_mutex { mut d => (EVERY_WINDOW * (i + 1) + d.calls % 900, d.panes[i].pid) }
     let .Some(p) = bloodpad.actions.Place.parse(place) else { return "no such place" }
+    go_to(d, moves, i, p, screens())
+}
+
+/// The same, as when the user starts it directly and the setting `next_size` is on.
+priv fn tap(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, i: u64, place: str) -> str needs { Windows, std.sys.Clock } {
+    let .Some(p) = bloodpad.actions.Place.parse(place) else { return "no such place" }
+    go_to(d, moves, i, p.going_on(), screens())
+}
+
+priv fn go_to(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, i: u64, p: bloodpad.actions.Place, on: Vec<bloodpad.actions.Screen>) -> str needs { Windows, std.sys.Clock } {
+    let (element, pid) = d.with_mutex { mut d => (EVERY_WINDOW * (i + 1) + d.calls % 900, d.panes[i].pid) }
     let until = std.sys.Clock.now() + MOVE_NS
     // Which window it is was asked before.
     d.with_mutex { mut d => d.now += d.cost }
-    match try move_window(element, pid, p, screens(), moves, until) {
+    match try move_window(element, pid, p, on, moves, until) {
         .Ok(_) => "",
         .Err(t) => t.reason.clone(),
     }
@@ -463,4 +473,294 @@ test "an app that only takes some sizes doesn't jump when it grows" {
         }
         put_away(move d)
     }
+}
+
+/// Taps `place` once for each of `want`, and checks where the window is each time, but for rounding.
+priv fn tap_through(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, i: u64, place: str, want: [bloodpad.core.Rect]) needs { Windows, std.sys.Clock } {
+    for to in want {
+        assert tap(d, moves, i, place) == ""
+        assert bloodpad.actions.is_same_place(at_of(d, i), to)
+    }
+}
+
+test "a half that is tapped again gets two thirds, then a third, then half again" {
+    let whole: Vec<(str, [bloodpad.core.Rect; 3])> = [
+        ("left_half", [box(0.0, 40.0, 750.0, 900.0), box(0.0, 40.0, 1000.0, 900.0), box(0.0, 40.0, 500.0, 900.0)]),
+        ("right_half", [box(750.0, 40.0, 750.0, 900.0), box(500.0, 40.0, 1000.0, 900.0), box(1000.0, 40.0, 500.0, 900.0)]),
+        ("centre_half", [box(375.0, 40.0, 750.0, 900.0), box(250.0, 40.0, 1000.0, 900.0), box(500.0, 40.0, 500.0, 900.0)]),
+        ("top_half", [box(0.0, 40.0, 1500.0, 450.0), box(0.0, 40.0, 1500.0, 600.0), box(0.0, 40.0, 1500.0, 300.0)]),
+        ("bottom_half", [box(0.0, 490.0, 1500.0, 450.0), box(0.0, 340.0, 1500.0, 600.0), box(0.0, 640.0, 1500.0, 300.0)]),
+    ]
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for (place, want) in whole {
+            for _ in 0..2 { tap_through(d, moves, 0, place, want[..]) }
+        }
+        // Both spellings are the same place.
+        tap_through(d, moves, 0, "centre_half", [box(375.0, 40.0, 750.0, 900.0)])
+        tap_through(d, moves, 0, "center_half", [box(250.0, 40.0, 1000.0, 900.0)])
+        // Other places stay as they are.
+        for (place, to) in [("first_third", box(0.0, 40.0, 500.0, 900.0)), ("maximise", box(0.0, 40.0, 1500.0, 900.0)), ("top_left", box(0.0, 40.0, 750.0, 450.0))] {
+            tap_through(d, moves, 0, place, [to, to, to])
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "on a tall screen a half goes on in the direction it has there" {
+    let tall: Vec<bloodpad.actions.Screen> = [bloodpad.actions.Screen { full: box(0.0, 0.0, 900.0, 1600.0), free: box(0.0, 40.0, 900.0, 1500.0) }]
+    let whole: Vec<(bloodpad.actions.Half, [bloodpad.core.Rect; 4])> = [
+        (.Left, [box(0.0, 40.0, 450.0, 1500.0), box(0.0, 40.0, 600.0, 1500.0), box(0.0, 40.0, 300.0, 1500.0), box(0.0, 40.0, 450.0, 1500.0)]),
+        (.Right, [box(450.0, 40.0, 450.0, 1500.0), box(300.0, 40.0, 600.0, 1500.0), box(600.0, 40.0, 300.0, 1500.0), box(450.0, 40.0, 450.0, 1500.0)]),
+        (.Top, [box(0.0, 40.0, 900.0, 750.0), box(0.0, 40.0, 900.0, 1000.0), box(0.0, 40.0, 900.0, 500.0), box(0.0, 40.0, 900.0, 750.0)]),
+        (.Bottom, [box(0.0, 790.0, 900.0, 750.0), box(0.0, 540.0, 900.0, 1000.0), box(0.0, 1040.0, 900.0, 500.0), box(0.0, 790.0, 900.0, 750.0)]),
+    ]
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for (half, want) in whole {
+            for to in want { assert go_to(d, moves, 0, .Half { half, goes_on: true }, tall) == "" && bloodpad.actions.is_same_place(at_of(d, 0), to) }
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "the next size works on the second display, and starts at half after a move there" {
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: box(-900.0, 0.0, 600.0, 400.0) }, Pane { at: START }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        let half = box(-1000.0, -475.0, 1000.0, 1175.0)
+        tap_through(d, moves, 0, "right_half", [half, box(-1333.3, -475.0, 1333.3, 1175.0), box(-666.7, -475.0, 666.7, 1175.0), half])
+        tap_through(d, moves, 1, "left_half", [box(0.0, 40.0, 750.0, 900.0), box(0.0, 40.0, 1000.0, 900.0)])
+        assert tap(d, moves, 1, "next_display") == "" && at_of(d, 1).x < -500.0
+        tap_through(d, moves, 1, "left_half", [box(-2000.0, -475.0, 1000.0, 1175.0), box(-2000.0, -475.0, 1333.3, 1175.0)])
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "an app that only takes some sizes, or takes them late, gets every next size" {
+    // Whole steps of 17, as in a terminal.
+    for delay in [0u64, 2, LOOKS_IF_OLD + 3] {
+        let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, grid: 17.0, delay }] })
+        provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+            let moves = Shared.new_mutex(Moves {})
+            for _ in 0..2 {
+                tap_through(d, moves, 0, "right_half", [box(750.0, 40.0, 748.0, 884.0), box(500.0, 40.0, 986.0, 884.0), box(1000.0, 40.0, 493.0, 884.0)])
+                tap_through(d, moves, 0, "top_half", [box(0.0, 40.0, 1496.0, 442.0), box(0.0, 40.0, 1496.0, 595.0), box(0.0, 40.0, 1496.0, 289.0)])
+            }
+            close_moves(move moves)
+        }
+        put_away(move d)
+    }
+}
+
+test "a window whose smallest size is more than a third stays at its edge and goes on" {
+    let least = Pair { x: 800.0, y: 300.0 }
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, least }, Pane { at: START, least }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for _ in 0..2 {
+            tap_through(d, moves, 0, "left_half", [box(0.0, 40.0, 800.0, 900.0), box(0.0, 40.0, 1000.0, 900.0), box(0.0, 40.0, 800.0, 900.0)])
+            tap_through(d, moves, 1, "right_half", [box(700.0, 40.0, 800.0, 900.0), box(500.0, 40.0, 1000.0, 900.0), box(700.0, 40.0, 800.0, 900.0)])
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "after a move by hand or to another place, a half is a half again" {
+    let half = box(0.0, 40.0, 750.0, 900.0)
+    let more = box(0.0, 40.0, 1000.0, 900.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }, Pane { at: START }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        // Moved, and then made narrower by hand.
+        for hand in [box(300.0, 40.0, 1000.0, 900.0), box(0.0, 40.0, 900.0, 900.0)] {
+            tap_through(d, moves, 0, "left_half", [half, more])
+            d.with_mutex { mut d => d.panes[0].at = hand }
+        }
+        tap_through(d, moves, 0, "left_half", [half, more])
+        // Another place in between, also one that changes nothing.
+        for place in ["right_half", "maximise", "first_two_thirds", "move_left"] {
+            assert tap(d, moves, 0, place) == ""
+            tap_through(d, moves, 0, "left_half", [half, more])
+        }
+        // A place of the user's own is another one, even if it is the same part of the screen.
+        assert tap(d, moves, 0, "restore") == ""
+        tap_through(d, moves, 0, "left_half", [half])
+        assert go_to(d, moves, 0, bloodpad.actions.Place.own(0.0, 0.0, 50.0, 100.0), screens()) == "" && at_of(d, 0) == half
+        tap_through(d, moves, 0, "left_half", [half, more])
+        // Each window goes on by itself.
+        tap_through(d, moves, 1, "left_half", [half])
+        tap_through(d, moves, 0, "left_half", [box(0.0, 40.0, 500.0, 900.0)])
+        tap_through(d, moves, 1, "left_half", [more])
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "restore goes back to the place before the first tap, and then a half is a half" {
+    let half = box(0.0, 40.0, 750.0, 900.0)
+    let more = box(0.0, 40.0, 1000.0, 900.0)
+    // The user had put the second one on the left half already.
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }, Pane { at: half }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for i in 0..2u64 {
+            let from = at_of(d, i)
+            tap_through(d, moves, i, "left_half", [half, more, box(0.0, 40.0, 500.0, 900.0)])
+            assert tap(d, moves, i, "restore") == "" && at_of(d, i) == from
+            tap_through(d, moves, i, "left_half", [half, more])
+            assert tap(d, moves, i, "restore") == "" && at_of(d, i) == from
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a move that fails doesn't count as a tap" {
+    let half = box(0.0, 40.0, 750.0, 900.0)
+    let more = box(0.0, 40.0, 1000.0, 900.0)
+    let less = box(0.0, 40.0, 500.0, 900.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, yeses: 1 }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        // The first one breaks off halfway.
+        assert tap(d, moves, 0, "left_half") == "fixed"
+        d.with_mutex { mut d => d.panes[0].yeses = 1000 }
+        tap_through(d, moves, 0, "left_half", [half])
+        // Halfway to two thirds: it is still to come.
+        d.with_mutex { mut d => d.panes[0].yeses = 1 }
+        assert tap(d, moves, 0, "left_half") == "fixed"
+        d.with_mutex { mut d => d.panes[0].yeses = 1000 }
+        tap_through(d, moves, 0, "left_half", [more])
+        // Refused before anything moved, for this half and for another one.
+        d.with_mutex { mut d => d.panes[0].is_full = true }
+        assert tap(d, moves, 0, "left_half").contains("leave full screen") && tap(d, moves, 0, "right_half").contains("leave full screen")
+        d.with_mutex { mut d => d.panes[0].is_full = false }
+        moves.with_mutex { mut m => m.is_moving = true }
+        assert tap(d, moves, 0, "left_half").contains("still being moved") && at_of(d, 0) == more
+        end_move(moves)
+        tap_through(d, moves, 0, "left_half", [less])
+        // Another place that broke off halfway moved the window all the same.
+        d.with_mutex { mut d => d.panes[0].yeses = 1 }
+        assert tap(d, moves, 0, "right_half") == "fixed" && at_of(d, 0).x > 100.0
+        d.with_mutex { mut d => d.panes[0].yeses = 1000 }
+        tap_through(d, moves, 0, "left_half", [half, more])
+        assert tap(d, moves, 0, "restore") == "" && at_of(d, 0) == START
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a macro and the switched-off setting always give the exact half" {
+    let half = box(750.0, 40.0, 750.0, 900.0)
+    let more = box(500.0, 40.0, 1000.0, 900.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }, Pane { at: half }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for _ in 0..4 { assert go(d, moves, 0, "right_half") == "" && at_of(d, 0) == half }
+        // A tap goes on from there, and the next macro starts at half again.
+        tap_through(d, moves, 0, "right_half", [more])
+        assert go(d, moves, 0, "right_half") == "" && at_of(d, 0) == half
+        tap_through(d, moves, 0, "right_half", [more])
+        assert go(d, moves, 0, "restore") == "" && at_of(d, 0) == START
+        // As in 0.3.0: where nothing moved, there is nothing to go back from.
+        assert go(d, moves, 1, "right_half") == "" && go(d, moves, 1, "restore").contains("no old place")
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a window that keeps a smaller size stays at the same edge with every tap" {
+    let small = box(200.0, 200.0, 400.0, 300.0)
+    let large = box(200.0, 200.0, 800.0, 560.0)
+    let whole: Vec<(str, bloodpad.core.Rect, f64, f64)> = [
+        ("right_half", small, 1100.0, 40.0), ("bottom_half", small, 0.0, 640.0), ("centre_half", small, 550.0, 40.0), ("left_half", small, 0.0, 40.0), ("top_half", small, 0.0, 40.0),
+        ("right_half", large, 700.0, 40.0), ("bottom_half", large, 0.0, 380.0), ("centre_half", large, 350.0, 40.0), ("left_half", large, 0.0, 40.0), ("top_half", large, 0.0, 40.0),
+    ]
+    for (place, start, x, y) in whole {
+        // One says no to every size, the other says yes and does nothing.
+        let d = Shared.new_mutex(Desktop { panes: [Pane { at: start, is_fixed: true }, Pane { at: start, is_stubborn: true }] })
+        provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+            let moves = Shared.new_mutex(Moves {})
+            for i in 0..2u64 {
+                let to = box(x, y, start.w, start.h)
+                tap_through(d, moves, i, place, [to, to, to, to])
+                assert tap(d, moves, i, "restore") == "" && at_of(d, i) == start
+            }
+            close_moves(move moves)
+        }
+        put_away(move d)
+    }
+}
+
+test "an exact half puts a smaller window where it always did, and a terminal gets no extra jump" {
+    let small = box(200.0, 200.0, 400.0, 300.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: small, is_fixed: true }, Pane { at: small, is_stubborn: true }, Pane { at: START, grid: 17.0 }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for i in 0..2u64 {
+            for _ in 0..2 { assert go(d, moves, i, "right_half") == "" && at_of(d, i) == box(750.0, 40.0, 400.0, 300.0) }
+            assert go(d, moves, i, "bottom_half") == "" && at_of(d, i) == box(0.0, 490.0, 400.0, 300.0)
+        }
+        for place in ["right_half", "bottom_half"] {
+            for _ in 0..4 {
+                d.with_mutex { mut d => d.corners = [] }
+                assert tap(d, moves, 2, place) == ""
+                let x = at_of(d, 2).x
+                let corners = d.with_mutex { mut d => std.mem.replace(mut d.corners, []) }
+                assert corners.len() == 1 && corners[0].1 == x
+            }
+        }
+        close_moves(move moves)
+    }
+    put_away(move d)
+}
+
+test "a half that comes after its time counts for itself, not for the one before" {
+    let (left, right) = (box(0.0, 40.0, 750.0, 900.0), box(750.0, 40.0, 750.0, 900.0))
+    for (place, want) in [("left_half", left), ("right_half", box(500.0, 40.0, 1000.0, 900.0))] {
+        let d = Shared.new_mutex(Desktop { panes: [Pane { at: START }] })
+        provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+            let moves = Shared.new_mutex(Moves {})
+            tap_through(d, moves, 0, "left_half", [left])
+            d.with_mutex { mut d => d.cost = 900_000_000 }
+            assert tap(d, moves, 0, "right_half").contains("too slowly") && at_of(d, 0) == left
+            d.with_mutex { mut d =>
+                d.cost = 0
+                d.panes[0].at = right
+            }
+            tap_through(d, moves, 0, place, [want])
+            assert tap(d, moves, 0, "restore") == "" && at_of(d, 0) == START
+            close_moves(move moves)
+        }
+        put_away(move d)
+    }
+}
+
+test "a size that was refused with an error is asked for again, and a silent no goes on" {
+    let half = box(0.0, 40.0, 750.0, 900.0)
+    let more = box(0.0, 40.0, 1000.0, 900.0)
+    let d = Shared.new_mutex(Desktop { panes: [Pane { at: START, is_fixed: true }, Pane { at: START, is_stubborn: true }] })
+    provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+        let moves = Shared.new_mutex(Moves {})
+        for _ in 0..2 { assert tap(d, moves, 0, "left_half") == "" && at_of(d, 0) == box(0.0, 40.0, 600.0, 400.0) }
+        d.with_mutex { mut d => d.panes[0].is_fixed = false }
+        tap_through(d, moves, 0, "left_half", [half])
+        d.with_mutex { mut d => d.panes[0].is_fixed = true }
+        tap_through(d, moves, 0, "left_half", [half])
+        d.with_mutex { mut d => d.panes[0].is_fixed = false }
+        tap_through(d, moves, 0, "left_half", [more])
+        assert tap(d, moves, 0, "restore") == "" && at_of(d, 0) == START
+        assert tap(d, moves, 1, "left_half") == ""
+        d.with_mutex { mut d => d.panes[1].is_stubborn = false }
+        tap_through(d, moves, 1, "left_half", [more])
+        close_moves(move moves)
+    }
+    put_away(move d)
 }
