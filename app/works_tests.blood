@@ -50,35 +50,53 @@ priv fn follow(w: Works, mut s: State, mut l: Link, most_ms: u64, done: (State) 
     false
 }
 
-test "fingers reach actions, overlay and files, and quitting is quick" {
+// Three tests for the whole wiring, each with an app of its own. In one they came too close to the time limit of a test.
+
+test "fingers reach actions and overlay, and quitting is quick" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let .Some(folder) = a_folder(dir.path()) else {
-            assert false
-            return
-        }
-        let s = State.open(move folder)
-        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
-        defer w.close()
-        let mac = Shared.new_mutex(Pretend {})
-        defer Shared.release_mutex(move mac)
-        let calls = Shared.new_mutex(Calls {})
-        defer Shared.release_mutex(move calls)
-        let idle = false
-        let quit_ns: u64 = 0
-        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
-            check_wiring(w, mut s, mut quit_ns)
-        }
-        assert quit_ns < 2_500 * MS
-        let (wakes, exits) = calls.with_mutex { mut c => (c.wakes, c.exits) }
-        assert wakes > 0 && exits == 0
+        let mac = wire(.Fingers)
         let (volume, pressed) = mac.with_mutex { mut m => (m.volume, m.calls) }
         assert volume != 0.4 && pressed > 0
+        Shared.release_mutex(move mac)
     }
 }
 
-priv fn check_wiring(w: Works, mut s: State, mut quit_ns: u64) needs {
+test "another hold key reaches the engine through the file, and quitting is quick" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { Shared.release_mutex(move wire(.HoldKey)) } }
+
+test "a broken file is reported and mended again, and quitting is quick" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { Shared.release_mutex(move wire(.Files)) } }
+
+priv enum Wiring { Fingers, HoldKey, Files }
+
+/// Runs one part of the check with a whole app, in a folder of its own. Gives the pretend Mac as it is at the end.
+priv fn wire(what: Wiring) -> Shared<Mutex<Pretend>> needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let mac = Shared.new_mutex(Pretend {})
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return mac
+    }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let .Some(folder) = a_folder(dir.path()) else {
+        assert false
+        return mac
+    }
+    let s = State.open(move folder)
+    let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+    defer w.close()
+    let calls = Shared.new_mutex(Calls {})
+    defer Shared.release_mutex(move calls)
+    let idle = false
+    let quit_ns: u64 = 0
+    provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
+        check_wiring(w, mut s, what, mut quit_ns)
+    }
+    assert quit_ns < 2_500 * MS
+    let (wakes, exits) = calls.with_mutex { mut c => (c.wakes, c.exits) }
+    assert wakes > 0 && exits == 0
+    mac
+}
+
+priv fn check_wiring(w: Works, mut s: State, what: Wiring, mut quit_ns: u64) needs {
     Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
 } {
     let l = Link.new()
@@ -87,41 +105,59 @@ priv fn check_wiring(w: Works, mut s: State, mut quit_ns: u64) needs {
     let quit_at: u64 = 0
     w.run() { =>
         s.start(w, l)
-        assert follow(w, mut s, mut l, 8000, { s => s.overlay.card == .Some(.Map) })
-        assert s.health == .Running && s.live.volume is .Some(_)
-        // macOS shows its own bar for the volume, so the finger ends the map, and no card comes.
-        assert follow(w, mut s, mut l, 5000, { s => s.live.slides > 0 && s.live.volume != .Some(0.4) }) && s.overlay.card is .None
-        assert follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Press { done: true, .. }) })
-        assert follow(w, mut s, mut l, 3000, { s => s.outcomes.len() > 0 && s.outcomes[0].how is .Ok })
-        assert follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Stroke { good: true, .. }) })
-        // A change in the window reaches the engine through the file.
-        let cmds = ui.Cmds.new<Msg>()
-        update(mut s, .HoldKey(.Fn), mut cmds)
-        assert follow(w, mut s, mut l, 5000, { s => s.in_force.layers[0].hold.len() == 2 })
-        // Now the key alone opens nothing.
-        assert follow(w, mut s, mut l, 6000, { s => s.live.layer is .None && s.overlay.card is .None })
-        let opened = s.live.opened
-        assert !follow(w, mut s, mut l, 5500, { s => s.live.opened != opened })
-        // A broken file is reported, and mended again.
-        let text = s.layout_text.clone()
-        let path = std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)
-        assert (try std.sys.write_text(path, "version = ")).is_ok()
-        assert follow(w, mut s, mut l, 5000, { s => s.problems.len() > 0 && s.menu_facts().icon is .Error })
-        assert (try std.sys.write_text(path, text)).is_ok()
-        assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() && s.menu_facts().icon is .Plain })
-        // Without readable settings, no script may run.
-        let settings = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
-        let old = s.settings_text.clone()
-        update(mut s, .Flip(.Scripts), mut cmds)
-        assert follow(w, mut s, mut l, 5000, { s => s.settings.scripts && s.errands.is_empty() })
-        std.sys.Clock.sleep(std.time.millis(500))
-        assert (try std.sys.write_text(settings, "scripts = = true")).is_ok()
-        assert follow(w, mut s, mut l, 5000, { s => !s.settings.scripts })
-        assert (try std.sys.write_text(settings, old)).is_ok()
-        assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() })
+        match what {
+            .Fingers => check_fingers(w, mut s, mut l),
+            .HoldKey => check_hold_key(w, mut s, mut l),
+            .Files => check_files(w, mut s, mut l),
+        }
         quit_at = std.sys.Clock.now()
     }
     quit_ns = std.sys.Clock.now() - quit_at
+}
+
+priv fn check_fingers(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert follow(w, mut s, mut l, 8000, { s => s.overlay.card == .Some(.Map) })
+    assert s.health == .Running && s.live.volume is .Some(_)
+    // macOS shows its own bar for the volume, so the finger ends the map, and no card comes.
+    assert follow(w, mut s, mut l, 5000, { s => s.live.slides > 0 && s.live.volume != .Some(0.4) }) && s.overlay.card is .None
+    assert follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Press { done: true, .. }) })
+    assert follow(w, mut s, mut l, 3000, { s => s.outcomes.len() > 0 && s.outcomes[0].how is .Ok })
+    assert follow(w, mut s, mut l, 8000, { s => s.overlay.card is .Some(.Stroke { good: true, .. }) })
+}
+
+priv fn check_hold_key(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    // The key opens the pad now, or it would prove nothing that it doesn't later.
+    assert follow(w, mut s, mut l, 8000, { s => s.live.layer is .Some(_) }) && s.live.opened > 0 && s.in_force.layers[0].hold.len() == 1
+    // A change in the window reaches the engine through the file.
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .HoldKey(.Fn), mut cmds)
+    assert follow(w, mut s, mut l, 5000, { s => s.in_force.layers[0].hold.len() == 2 })
+    // Now the key alone opens nothing.
+    assert follow(w, mut s, mut l, 6000, { s => s.live.layer is .None && s.overlay.card is .None })
+    let opened = s.live.opened
+    assert !follow(w, mut s, mut l, 5500, { s => s.live.opened != opened })
+}
+
+priv fn check_files(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert follow(w, mut s, mut l, 8000, { s => s.health == .Running && s.problems.is_empty() && s.menu_facts().icon is .Plain })
+    // A broken file is reported, and mended again.
+    let text = s.layout_text.clone()
+    let path = std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML)
+    assert (try std.sys.write_text(path, "version = ")).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.problems.len() > 0 && s.menu_facts().icon is .Error })
+    assert (try std.sys.write_text(path, text)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() && s.menu_facts().icon is .Plain })
+    // Without readable settings, no script may run.
+    let settings = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
+    let old = s.settings_text.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Flip(.Scripts), mut cmds)
+    assert follow(w, mut s, mut l, 5000, { s => s.settings.scripts && s.errands.is_empty() })
+    std.sys.Clock.sleep(std.time.millis(500))
+    assert (try std.sys.write_text(settings, "scripts = = true")).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => !s.settings.scripts })
+    assert (try std.sys.write_text(settings, old)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() })
 }
 
 test "an action that macOS never answers can't keep the app from ending" {
