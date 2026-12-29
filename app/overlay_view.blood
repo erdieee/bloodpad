@@ -64,13 +64,13 @@ pub fn draw_overlay(s: State, mut v: ui.View<Msg>) {
                 }
             },
             .Apps { apps, at } => {
-                let (first, count) = shown_apps(apps.len(), at)
+                let (first, count) = shown_apps(apps.len(), at ?? 0)
                 let width = std.num.max(count.to_f32() * APP_CELL + 16.0, 236.0)
-                let name = if at < apps.len() { bloodpad.config.visible(apps[at].name) } else { "" }
+                let name = if at is .Some(i) && i < apps.len() { bloodpad.config.visible(apps[i].name) } else { "No change" }
                 v.col("card", ui.Box { style: st, w: .Fixed(width), pad: ui.Insets.xy(8.0, 10.0), gap: 7.0, align: .Center }) { mut v =>
                     v.row("apps", ui.Box { w: .Hug }) { mut v =>
                         for i in first..first + count {
-                            let cell = v.style(if i == at {
+                            let cell = v.style(if at == .Some(i) {
                                 ui.Style { bg: .Some(l.lift(l.surface, 0.16)), radius: 10.0, border_w: 2.0, border: .Some(l.accent) }
                             } else { ui.Style { radius: 10.0 } })
                             v.row_ix(i, ui.Box { style: cell, w: .Fixed(APP_CELL), h: .Fixed(APP_CELL), align: .Center, justify: .Center }) { mut v =>

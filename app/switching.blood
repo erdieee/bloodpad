@@ -9,27 +9,36 @@ namespace bloodpad.app
 @derive(Eq, std.Show)
 pub struct OpenApp { pub name: str, pub path: str, pub pid: i32 = 0 }
 
-/// A slide through the apps. `apps` is the list as it was when the slide began, and `at` a place in it.
+/// A slide through the apps. `apps` is the list as it was when the slide began, and `at` how many steps it is away from the app in front.
 @derive(Eq, std.Show)
 pub struct AppSlide {
     /// As in `bloodpad.session.Order.SlideApps`.
     pub id: u64,
     pub apps: Vec<OpenApp>,
     pub at: u64 = 0,
+    /// Whether `apps` begins with the app in front. One without an icon in the Dock isn't in the list.
+    pub has_front: bool = true,
     /// How many keys had been pressed when it began, as in `bloodpad.actions.System.key_downs`.
     keys: u32 = 0,
 }
 
 struct Switcher {
-    /// The app in front, then the others, the one used last first.
+    /// The app in front, if it `has_front`, then the others, the one used last first.
     now: Vec<OpenApp> = [],
+    has_front: bool = false,
     slide: Option<AppSlide> = .None,
     /// The number of the last slide that began.
     newest: u64 = 0,
 }
 
-/// The open apps in a new order: `front` first, then those of `old` as they were, then the new ones. Each path only once. `front` is a path, or "" when
-/// the app in front has no icon in the Dock. Then the first one is the one that was used last.
+/// The place in `apps` that is chosen now. None at the start when the app in front isn't in the list: then the first step goes to the first app.
+fn AppSlide.chosen(s: AppSlide) -> Option<u64> {
+    if s.has_front { return .Some(s.at) }
+    if s.at == 0 { .None } else { .Some(s.at - 1) }
+}
+
+/// The open apps in a new order: `front` first, then those of `old` as they were, then the new ones. Each path only once. `front` is a path, or "". When
+/// it isn't one of `open`, the first one is the one that was used last.
 fn in_new_order(old: Vec<OpenApp>, open: Vec<OpenApp>, front: str) -> Vec<OpenApp> {
     let out: Vec<OpenApp> = []
     let paths: Vec<str> = [front.clone()]
@@ -52,15 +61,20 @@ fn by_windows(open: Vec<OpenApp>, pids: Vec<i32>) -> Vec<OpenApp> {
 
 /// For the start, when nobody has seen yet which app was used when.
 fn Works.start_apps(w: Works) needs { Desktop } {
-    let open = Desktop.open_apps()
-    let order = in_new_order(by_windows(open, Desktop.window_apps()), open, Desktop.front_path())
-    w.switcher.with { mut x => x.now = move order }
+    let (open, front) = (Desktop.open_apps(), Desktop.front_path())
+    let order = in_new_order(by_windows(open, Desktop.window_apps()), open, front)
+    w.switcher.with { mut x => x.take(move order, front) }
 }
 
 /// An app came to the front, started or quit. A slide that goes on keeps its own copy.
 fn Works.renew_apps(w: Works) needs { Desktop } {
     let (open, front) = (Desktop.open_apps(), Desktop.front_path())
-    w.switcher.with { mut x => x.now = in_new_order(x.now, open, front) }
+    w.switcher.with { mut x => x.take(in_new_order(x.now, open, front), front) }
+}
+
+priv fn Switcher.take(mut x: Switcher, move order: Vec<OpenApp>, front: str) {
+    x.has_front = !order.is_empty() && order[0].path == front
+    x.now = move order
 }
 
 /// The slide that goes on, for the card.
@@ -73,11 +87,11 @@ fn Works.slide_apps(w: Works, id: u64, steps: i64, keys: u32) {
         if id < x.newest { return }
         if id > x.newest {
             x.newest = id
-            x.slide = .Some(AppSlide { id, apps: x.now.clone(), keys })
+            x.slide = .Some(AppSlide { id, apps: x.now.clone(), has_front: x.has_front, keys })
         }
         let taken = std.mem.replace(mut x.slide, .None)
         if move taken is .Some(s) {
-            let last = s.apps.len().saturating_sub(1)
+            let last = if s.has_front { s.apps.len().saturating_sub(1) } else { s.apps.len() }
             let way = std.num.min(steps.unsigned_abs(), s.apps.len())
             s.at = if steps > 0 { std.num.min(s.at + way, last) } else { s.at.saturating_sub(way) }
             x.slide = .Some(move s)
@@ -92,8 +106,9 @@ fn Works.end_app_slide(w: Works, id: u64, chosen: bool, keys: u32) -> Option<Ope
         if !(x.slide is .Some(s) && s.id == id) { return .None }
         let taken = std.mem.replace(mut x.slide, .None)
         let .Some(s) = move taken else { return .None }
-        if !chosen || s.keys != keys || s.at == 0 || s.at >= s.apps.len() { return .None }
-        let path = s.apps[s.at].path.clone()
+        let .Some(at) = s.chosen() else { return .None }
+        if !chosen || s.keys != keys || s.at == 0 || at >= s.apps.len() { return .None }
+        let path = s.apps[at].path.clone()
         // Its process as it is now.
         if x.now.find_index({ a => a.path == path }) is .Some(i) { .Some(x.now[i].clone()) } else { .None }
     }

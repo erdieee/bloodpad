@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 119] = [
+priv const SCENES: [Scene; 120] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -123,6 +123,7 @@ priv const SCENES: [Scene; 119] = [
     Scene { name: "overlay-switch-many", window: .Overlay, dark: true },
     Scene { name: "overlay-switch-last", window: .Overlay, dark: true },
     Scene { name: "overlay-switch-one", window: .Overlay, dark: true },
+    Scene { name: "overlay-switch-none", window: .Overlay, dark: true },
 ]
 
 /// Points of a check mark, as fractions of the trackpad.
@@ -416,7 +417,9 @@ fn State.pose(mut s: State, name: str) {
         "shapes" | "shapes-light" => s.page = .Shapes,
         "letters" | "letters-light" | "letters-list" => {
             s.page = .Shapes
-            let used = [bloodpad.core.Shape { shape: n.clone(), action: .OpenApp("Safari") } for n in ["letter_m", "letter_v"]]
+            // The list has only those that the pad doesn't use yet. With these gone, the other letters are in view.
+            let names: Vec<str> = if name == "letters-list" { ["letter_c", "letter_l", "letter_m", "letter_n", "letter_s", "letter_u"] } else { ["letter_m", "letter_v"] }
+            let used = [bloodpad.core.Shape { shape: n.clone(), action: .OpenApp("Safari") } for n in names]
             for l in mut s.layout.layers { for x in used { l.shapes.push(x.clone()) } }
             s.find_mixed()
             if name == "letters-list" { s.open_from(.MoreShapes, top().child("more").child("action")) }
@@ -489,15 +492,16 @@ fn State.pose(mut s: State, name: str) {
             s.overlay.card = .Some(.Stroke { label: "Not clear. Caret?", what: "", good: false })
         },
         "overlay-map" => s.overlay.card = .Some(.Map),
-        "overlay-switch" => s.overlay.card = .Some(.Apps { apps: open_apps(5), at: 1 }),
-        "overlay-switch-many" => s.overlay.card = .Some(.Apps { apps: open_apps(16), at: 8 }),
+        "overlay-switch" => s.overlay.card = .Some(.Apps { apps: open_apps(5), at: .Some(1) }),
+        "overlay-switch-many" => s.overlay.card = .Some(.Apps { apps: open_apps(16), at: .Some(8) }),
         // A name that is too long.
         "overlay-switch-last" => {
             let apps = open_apps(12)
             apps[11].name = "The Very Long Name of an App That Nobody Can Read in One Line"
-            s.overlay.card = .Some(.Apps { apps, at: 11 })
+            s.overlay.card = .Some(.Apps { apps, at: .Some(11) })
         },
-        "overlay-switch-one" => s.overlay.card = .Some(.Apps { apps: open_apps(1), at: 0 }),
+        "overlay-switch-one" => s.overlay.card = .Some(.Apps { apps: open_apps(1), at: .Some(0) }),
+        "overlay-switch-none" => s.overlay.card = .Some(.Apps { apps: open_apps(5), at: .None }),
         "overlay-note" => s.overlay.card = .Some(.Note("Scripts are off. Turn them on in the settings.")),
         _ => {},
     }

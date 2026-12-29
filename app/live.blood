@@ -92,7 +92,7 @@ pub enum Card {
     Map,
     Note { text: str },
     /// The open apps, and which one is chosen now. A slider for apps can't be used without this, so it comes also when the user wants no popups.
-    Apps { apps: Vec<OpenApp>, at: u64 },
+    Apps { apps: Vec<OpenApp>, at: Option<u64> },
 }
 
 @derive(Eq)
@@ -213,7 +213,7 @@ pub fn Overlay.follow(mut o: Overlay, n: Now, x: bloodpad.config.Settings, at: u
     }
     // It stays as long as the finger is down, also when that rests, and wins over any other card.
     if n.switching is .Some(way) && way.id == n.app_slide && !way.apps.is_empty() {
-        o.card = .Some(.Apps { apps: way.apps.clone(), at: way.at })
+        o.card = .Some(.Apps { apps: way.apps.clone(), at: way.chosen() })
         o.until = at + APPS_STAY
     } else if !o.quiet && !o.late.is_empty() { o.note(std.mem.replace(mut o.late, ""), at) }
     if o.quiet || at >= o.until || !x.may_show(o.card) { o.card = .None }

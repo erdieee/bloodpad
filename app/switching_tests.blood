@@ -183,6 +183,42 @@ test "with no app or a single one there is nothing to switch to" {
     }
 }
 
+test "when the app in front has no icon in the Dock, one step goes to the app that was used last" {
+    provide { std.sys.Host } {
+        on_works { w, mut s, mut l, mac =>
+            // At the start and later. "" is what macOS says when no app is in front.
+            for (id, front, at_start) in [(1u64, "Agent", true), (2, "Agent", false), (3, "", false)] {
+                if front.is_empty() { mac.with_mutex { mut m => m.front_path = "" } } else { to_front(mac, front) }
+                if at_start { provide { DemoDesktop(mac.share()) } { w.start_apps() } } else { hear(w, mut s, mut l, mac, FRONT) }
+                assert list_of(w) == "C A B D"
+                w.slide_apps(id, 1, 7)
+                assert w.app_slide() is .Some(x) && x.chosen() == .Some(0) && !x.has_front
+                // Back at the start nothing is chosen, and the other end is the last app.
+                w.slide_apps(id, -3, 7)
+                assert w.app_slide() is .Some(x) && x.chosen() is .None
+                w.slide_apps(id, 9, 7)
+                assert w.app_slide() is .Some(x) && x.chosen() == .Some(3)
+                w.slide_apps(id, -3, 7)
+                assert chosen_at_end(w, id) == "C"
+                w.slide_apps(id + 10 * id, 1, 7)
+                w.slide_apps(id + 10 * id, -1, 7)
+                assert chosen_at_end(w, id + 10 * id) == ""
+                w.switcher.with { mut x => x.newest = 0 }
+            }
+            // With an icon again, the first place is the app in front again.
+            to_front(mac, "C")
+            hear(w, mut s, mut l, mac, FRONT)
+            w.slide_apps(100, 1, 7)
+            assert w.app_slide() is .Some(x) && x.has_front && x.chosen() == .Some(1) && chosen_at_end(w, 100) == "A"
+        }
+    }
+    // The row says so, and marks none.
+    let n = Now { switching: .Some(AppSlide { id: 5, apps: open_apps(4), has_front: false }), app_slide: 5 }
+    let o = Overlay {}
+    o.follow(n, bloodpad.config.Settings {}, at_ms(0))
+    assert o.card == .Some(.Apps { apps: open_apps(4), at: .None })
+}
+
 priv fn a_slide(id: u64, count: u64, at: u64) -> AppSlide { AppSlide { id, apps: open_apps(count), at } }
 
 test "the row of apps stays while the finger rests, comes without popups too, and goes soon after the slide" {
@@ -203,11 +239,11 @@ test "the row of apps stays while the finger rests, comes without popups too, an
         n.app_slide = 5
         for ms in [16u64, 900, 1000, 5000, 9000] {
             o.follow(n, p, at_ms(ms))
-            assert o.card == .Some(.Apps { apps: open_apps(4), at: 1 }) && o.is_busy(n)
+            assert o.card == .Some(.Apps { apps: open_apps(4), at: .Some(1) }) && o.is_busy(n)
         }
         n.switching = .Some(a_slide(5, 4, 2))
         o.follow(n, p, at_ms(9016))
-        assert o.card == .Some(.Apps { apps: open_apps(4), at: 2 })
+        assert o.card == .Some(.Apps { apps: open_apps(4), at: .Some(2) })
         // The slide is over, whatever ended it. The order with its end may be lost.
         n.app_slide = 0
         n.touches = []
@@ -258,7 +294,7 @@ test "the row says the name of the chosen app, and a long name is cut" {
     assert cut.ends_with("…") && long.starts_with(cut.replace("…", "")) && cut.len() > 15 && cut.len() < 40
     provide { std.sys.Host } {
         with_state { mut s =>
-            for name in ["overlay-switch", "overlay-switch-many", "overlay-switch-last", "overlay-switch-one"] {
+            for name in ["overlay-switch", "overlay-switch-many", "overlay-switch-last", "overlay-switch-one", "overlay-switch-none"] {
                 s.pose(name)
                 let .Some(.Apps { apps, at }) = s.overlay.card else {
                     assert false
@@ -268,7 +304,7 @@ test "the row says the name of the chosen app, and a long name is cut" {
                 let sh = ui.FakeShell {}
                 let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_overlay)
                 let card = ui.key("root").child("card")
-                assert w.a11y.speak(card.child("name")).contains(apps[at].name)
+                assert w.a11y.speak(card.child("name")).contains(if at is .Some(i) { apps[i].name.clone() } else { "No change" })
                 assert w.rect_of(card) is .Some(r) && r.x >= 0.0 && r.x + r.w <= OVERLAY_W && r.y >= 0.0 && r.y + r.h <= OVERLAY_H
             }
         }
@@ -353,7 +389,7 @@ priv fn rests(w: Works, mut s: State, mut l: Link, mut p: Player, x: f64) -> str
     touch_at(mut p, x, 0.9, 90.0, true)
     let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
     std.sys.Clock.sleep(std.time.millis(8))
-    if s.overlay.card is .Some(.Apps { apps, at }) { apps[at].name.clone() } else { "" }
+    if s.overlay.card is .Some(.Apps { apps, at: .Some(at) }) { apps[at].name.clone() } else { "" }
 }
 
 priv fn switched(mac: Shared<Mutex<Pretend>>) -> str {
