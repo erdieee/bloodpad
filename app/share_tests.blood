@@ -539,30 +539,39 @@ test "the buttons of both pages work with the pointer" {
     }
 }
 
-test "while a panel is open no pad opens, one that is open closes, and Bloodpad goes on after it, whatever comes back" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let .Some(folder) = a_folder(dir.path()) else {
-            assert false
-            return
-        }
-        let s = State.open(move folder)
-        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
-        defer w.close()
-        let mac = Shared.new_mutex(Pretend { panel_ms: 700 })
-        defer Shared.release_mutex(move mac)
-        let calls = Shared.new_mutex(Calls {})
-        defer Shared.release_mutex(move calls)
-        let idle = false
-        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
-            check_panels(w, mut s, mac, dir.path())
-        }
-        assert mac.with_mutex({ mut m => m.panels.len() }) == 4
+// Two tests, because one came too close to the time limit of a test.
+
+test "while a panel is open no pad opens, one that is open closes, and Bloodpad goes on after it, whatever comes back" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert with_panels(true) == 3 } }
+
+test "after a panel, Bloodpad stays off if it was off or the emergency shortcut was pressed" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert with_panels(false) == 1 } }
+
+/// Runs one part of the check with a whole app, and gives how many panels were open.
+priv fn with_panels(goes_on: bool) -> u64 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return 0
     }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let .Some(folder) = a_folder(dir.path()) else {
+        assert false
+        return 0
+    }
+    let s = State.open(move folder)
+    let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+    defer w.close()
+    let mac = Shared.new_mutex(Pretend { panel_ms: 700 })
+    defer Shared.release_mutex(move mac)
+    let calls = Shared.new_mutex(Calls {})
+    defer Shared.release_mutex(move calls)
+    let idle = false
+    provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
+        check_panels(w, mut s, mac, dir.path(), goes_on)
+    }
+    mac.with_mutex { mut m => m.panels.len() }
 }
 
-priv fn check_panels(w: Works, mut s: State, mac: Shared<Mutex<Pretend>>, folder: str) needs {
+priv fn check_panels(w: Works, mut s: State, mac: Shared<Mutex<Pretend>>, folder: str, goes_on: bool) needs {
     Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
 } {
     let l = Link.new()
@@ -570,38 +579,47 @@ priv fn check_panels(w: Works, mut s: State, mac: Shared<Mutex<Pretend>>, folder
     s.welcomed = true
     w.run() { =>
         s.start(w, l)
-        for (picks, errand) in [
-            (Option<str>.None, Errand.OpenPad), (.Some("/nowhere/x.toml"), .OpenPad), (.Some(std.path.join(folder, "ok.toml")), .SavePad { name: "a", text: "x" }),
-        ] {
-            // A key is held, and its pad is open.
-            assert follow(w, mut s, mut l, 9000, { s => s.live.layer is .Some(_) && s.overlay.card is .Some(.Map) })
-            let opened = s.live.opened
-            mac.with_mutex { mut m => m.picks = picks.clone() }
-            s.errands.push(errand.clone())
-            turn(w, mut s, mut l)
-            let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
-            assert s.live.layer is .None && s.live.opened == opened && s.is_on
-            // The next press opens it again.
-            assert follow(w, mut s, mut l, 9000, { s => s.live.opened > opened && s.live.layer is .Some(_) })
-        }
-        // Off, or a panic that the main thread knows of, stays.
-        s.is_on = false
-        w.apply(l, s)
-        s.errands.push(.OpenPad)
-        turn(w, mut s, mut l)
-        let opened = s.live.opened
-        assert !follow(w, mut s, mut l, 5500, { s => s.live.opened != opened }) && s.live.layer is .None
-        // The shortcut for emergencies, while a panel is open: the engine's task hears of it, the main loop only later.
-        s.is_on = true
-        w.resume()
-        w.apply(l, s)
-        w.pause(l)
-        w.panic()
-        w.go_on(l, s)
-        assert w.halted.load(.SeqCst) && !w.is_wanted_again()
-        turn(w, mut s, mut l)
-        assert !s.is_on && s.health is .Panic && w.halted.load(.SeqCst) && !w.is_wanted_again()
+        if goes_on { check_going_on(w, mut s, mut l, mac, folder) } else { check_staying_off(w, mut s, mut l) }
     }
+}
+
+priv fn check_going_on(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, folder: str) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    for (picks, errand) in [
+        (Option<str>.None, Errand.OpenPad), (.Some("/nowhere/x.toml"), .OpenPad), (.Some(std.path.join(folder, "ok.toml")), .SavePad { name: "a", text: "x" }),
+    ] {
+        // A key is held, and its pad is open.
+        assert follow(w, mut s, mut l, 9000, { s => s.live.layer is .Some(_) && s.overlay.card is .Some(.Map) })
+        let opened = s.live.opened
+        mac.with_mutex { mut m => m.picks = picks.clone() }
+        s.errands.push(errand.clone())
+        turn(w, mut s, mut l)
+        let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+        assert s.live.layer is .None && s.live.opened == opened && s.is_on
+        // The next press opens it again.
+        assert follow(w, mut s, mut l, 9000, { s => s.live.opened > opened && s.live.layer is .Some(_) })
+    }
+}
+
+priv fn check_staying_off(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    // The key opens the pad now, or it would prove nothing that it doesn't later.
+    assert follow(w, mut s, mut l, 9000, { s => s.live.opened > 0 && s.live.layer is .Some(_) })
+    // Off, or a panic that the main thread knows of, stays.
+    s.is_on = false
+    w.apply(l, s)
+    s.errands.push(.OpenPad)
+    turn(w, mut s, mut l)
+    let opened = s.live.opened
+    assert !follow(w, mut s, mut l, 5500, { s => s.live.opened != opened }) && s.live.layer is .None
+    // The shortcut for emergencies, while a panel is open: the engine's task hears of it, the main loop only later.
+    s.is_on = true
+    w.resume()
+    w.apply(l, s)
+    w.pause(l)
+    w.panic()
+    w.go_on(l, s)
+    assert w.halted.load(.SeqCst) && !w.is_wanted_again()
+    turn(w, mut s, mut l)
+    assert !s.is_on && s.health is .Panic && w.halted.load(.SeqCst) && !w.is_wanted_again()
 }
 
 test "after many new starts of the engine and much news during a panel, the last ones count" {
