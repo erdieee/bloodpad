@@ -12,9 +12,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/demo.webp" width="760" alt="Animation: hold the left Option key and the trackpad becomes sliders, buttons and a place to draw. A slide sets the volume to 73, a tap pauses the music and plays it again, and a circle opens a whole setup: editor, terminal and music. Then: 47 window moves, undo and redo with a slide, a pad of its own for every app, and your own shapes. Let go, and it is a normal trackpad again.">
+  <img src="docs/images/demo.webp" width="760" alt="Animation: hold the left Option key and the trackpad becomes sliders, buttons and a place to draw. A slide turns the volume up, a tap pauses the music and plays it again, and a circle opens a whole setup: editor, terminal and music. A slide along the bottom row switches apps. The same button, tapped three times, makes a window one half, two thirds and one third of the screen. The letters S, N and W each open an app. Then: undo and redo with a slide, a pad of its own for every app, and your own shapes. Let go, and it is a normal trackpad again.">
   <br>
-  <sub>An animation, made in Blood with <a href="https://github.com/anomalyco/bloodshot">Bloodshot</a>, not a screen recording. Your trackpad doesn't light up; Bloodpad shows the zones on the screen. The two sliders and the music buttons work from the start; the rest is yours to set up.</sub>
+  <sub>An animation, made in Blood with <a href="https://github.com/anomalyco/bloodshot">Bloodshot</a>, not a screen recording. Your trackpad doesn't light up; Bloodpad shows the zones on the screen. The sliders for volume and apps and the music buttons work from the start; the rest is yours to set up.</sub>
 </p>
 
 ## What you can do with it
