@@ -109,10 +109,11 @@ priv fn Engine.refresh(mut e: Engine) {
 priv fn Engine.keys(mut e: Engine, held: Mods, at_ns: u64, mut out: Vec<Output>) {
     if held == e.held { return }
     let grew = held.contains_all(e.held)
-    // Only a hold that ends because a key goes up, and nothing else, still gives the tap that waits for a second one.
-    if e.held.contains_all(held) && e.open is .Some(i) && i < e.layers.len() { send_waiting(mut e.pad, e.layers[i].zones.view_of(), mut out) }
+    // Only a hold that ends because a key goes up, and nothing else, still gives the tap that waits for a second one, and chooses what a slide is at.
+    let is_up = e.held.contains_all(held)
+    if is_up && e.open is .Some(i) && i < e.layers.len() { send_waiting(mut e.pad, e.layers[i].zones.view_of(), mut out) }
     e.held = held
-    e.close(if grew { .OtherModifier } else { .KeyUp }, mut out)
+    e.close(if grew { .OtherModifier } else { .KeyUp }, is_up, mut out)
     // Only adding keys can open a layer, so letting go of fn+left_option one by one doesn't open "fn".
     if held.is_empty() { e.is_spoiled = false } else if !grew { e.is_spoiled = true }
     if held.is_empty() || e.is_spoiled { return }
@@ -131,12 +132,13 @@ priv fn Engine.keys(mut e: Engine, held: Mods, at_ns: u64, mut out: Vec<Output>)
 priv fn Engine.spoil(mut e: Engine, reason: CloseReason, mut out: Vec<Output>) {
     if e.held.is_empty() { return }
     e.is_spoiled = true
-    e.close(reason, mut out)
+    e.close(reason, false, mut out)
 }
 
-priv fn Engine.close(mut e: Engine, reason: CloseReason, mut out: Vec<Output>) {
+/// `chosen` is for a slide that is still under way: whether the hold ended in the usual way.
+priv fn Engine.close(mut e: Engine, reason: CloseReason, chosen: bool, mut out: Vec<Output>) {
     let .Some(layer) = e.open else { return }
-    cancel_all(mut e.pad, mut out)
+    cancel_all(mut e.pad, chosen, mut out)
     e.pad.waiting = .None
     e.open = .None
     out.push(.LayerClosed { layer, reason })

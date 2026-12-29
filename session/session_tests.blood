@@ -514,3 +514,49 @@ test "a slider that presses keys gives its steps with its own keys, before the e
     }
     end(move r)
 }
+
+test "a slider for tabs gives its steps as keys, in both directions and with reverse" {
+    for reverse in [false, true] {
+        let l = test_layout()
+        l.layers[0].zones[0].controls = .Some(.Tabs)
+        l.layers[0].zones[0].reverse = reverse
+        let r = rig_with(Setup { layout: l, pressure: .Force }, 1000)
+        keys(mut r, [.RightCmd])
+        for (path, is_up) in [([(0.95f64, 0.9f64), (0.95, 0.2)], !reverse), ([(0.95, 0.1), (0.95, 0.8)], reverse)] {
+            trace_path(mut r, path, true)
+            assert look(mut r) && r.picture.lost == 0 && r.picture.slide is .Some(s) && s.control == .Tabs
+            let got = orders(mut r)
+            assert !got.is_empty() && got.all({ o => o.starts_with(if is_up { "keys of 0.0 1" } else { "keys of 0.0 -1" }) && o.ends_with(" x ctrl+tab | ctrl+shift+tab") })
+        }
+        keys(mut r, [])
+        assert orders(mut r).is_empty() && r.s.sink.ends == [0] && r.s.sink.slid == [true, true]
+        end(move r)
+    }
+}
+
+test "whatever ends a hold in the middle of a slide, only the key that goes up chooses, and the pointer is free at once" {
+    // The key goes up, one more comes, another key, switched off, and then everything that lets go of the pointer: idle, the longest hold, a stall and more.
+    for i in 0..4 + bloodpad.core.Lease.REASONS.len() {
+        let r = rig()
+        keys(mut r, [.RightCmd])
+        trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], false)
+        assert r.frozen && steps_in(orders(mut r)) == 6 && r.s.sink.slid.is_empty()
+        match i {
+            0 => keys(mut r, []),
+            1 => keys(mut r, [.RightCmd, .LeftShift]),
+            2 => other_key(mut r),
+            3 => {
+                r.remote.set_on(false)
+                tick(mut r)
+            },
+            _ => revoke(mut r, bloodpad.core.Lease.REASONS[i - 4]),
+        }
+        // No order for it yet, and the end of the hold comes in the same step.
+        assert !r.frozen && r.s.sink.slid == [i == 0] && orders(mut r).is_empty() && r.s.sink.ends == [0]
+        touch(mut r, [])
+        tick(mut r)
+        keys(mut r, [])
+        assert r.s.sink.slid.len() == 1 && r.s.sink.ends.len() == 1
+        end(move r)
+    }
+}

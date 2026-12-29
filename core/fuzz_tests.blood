@@ -125,23 +125,52 @@ priv fn random_keys(mut d: Dice) -> Mods {
 }
 
 /// What has to be true after every step.
-@derive(Copy)
-priv struct Watcher { open: Option<u64>, drawing: Option<ZoneId>, points: u64, seen: u64 }
+priv struct Watcher {
+    open: Option<u64>, drawing: Option<ZoneId>, points: u64, seen: u64,
+    /// The zones that a slide moved after the last step, one bit for each.
+    sliding: u64 = 0,
+    /// How many gestures there were after the last step.
+    gestures: u64 = 0,
+    ended: u64 = 0,
+}
+
+/// The zones that a gesture slides in now, one bit for each. No two gestures slide in the same one.
+priv fn sliding_in(e: Engine) -> u64 {
+    let out: u64 = 0
+    for g in e.pad.gestures {
+        if !(g.stage is .Sliding) { continue }
+        let bit = 1u64 << (zone_of(g) ?? 63)
+        assert out & bit == 0
+        out |= bit
+    }
+    out
+}
 
 priv fn Watcher.check(mut w: Watcher, e: Engine, box: Outbox, most_points: u64) {
     assert box.events.len() <= 128 && box.live.touches.len() <= 16
+    let ended: u64 = 0
+    let ends: u64 = 0
+    let has_closed = false
     for o in box.events {
-        w.seen += 1
+        if !(o is .SlideEnded { .. }) { w.seen += 1 }
         match o {
             .LayerOpened(layer) => {
                 assert w.open is .None && w.drawing is .None && e.layer(layer) is .Some(_)
                 w.open = .Some(layer)
             },
-            .LayerClosed { layer, .. } => {
+            .LayerClosed { layer, reason } => {
                 assert w.open == .Some(layer) && w.drawing is .None
                 w.open = .None
+                has_closed = true
+                // What ended a slide is told before its layer closes, and only a key that goes up can have chosen.
+                for x in box.events { if x is .SlideEnded { chosen, .. } { assert !chosen || reason is .KeyUp } }
             },
             .Slid { zone, steps, .. } => assert w.open == .Some(zone.layer) && e.zone(zone) is .Some(_) && steps != 0 && steps.abs() <= 1000,
+            .SlideEnded { zone, .. } => {
+                assert w.open == .Some(zone.layer) && e.zone(zone) is .Some(z) && z.kind is .Slider
+                ended |= 1 << zone.zone
+                ends += 1
+            },
             .HapticTick => assert w.open is .Some(_),
             .Pressed { zone, action, how } => {
                 assert w.open == .Some(zone.layer)
@@ -172,6 +201,15 @@ priv fn Watcher.check(mut w: Watcher, e: Engine, box: Outbox, most_points: u64) 
             },
         }
     }
+    // No slide goes away without its end, and none is left when a layer closes.
+    let now = sliding_in(e)
+    assert w.sliding & ~ended & ~now == 0 && (!has_closed || now == 0)
+    // One gesture has one end at most. Two of them can end in one zone, when the second one begins as the first one lifts.
+    assert ends <= w.gestures
+    w.sliding = now
+    w.ended += ends
+    w.gestures = 0
+    for g in e.pad.gestures { if !(g.stage is .Idle) { w.gestures += 1 } }
     assert box.live.layer == w.open
     // No tap waits for longer than its layer.
     if w.open is .None { assert e.pad.waiting is .None }
@@ -182,8 +220,10 @@ priv fn random_time(mut d: Dice, now: u64, bad: u64) -> u64 {
     now.saturating_add(d.below(16) * TEST_MS)
 }
 
-/// Runs `count` random inputs, checks every step, and answers how much came out.
-priv fn check_garbage(seed: u64, bad: u64, count: u64) -> u64 {
+/// Runs `count` random inputs, checks every step, and answers how much came out, without the ends of slides.
+priv fn check_garbage(seed: u64, bad: u64, count: u64) -> u64 { watch_garbage(seed, bad, count).seen }
+
+priv fn watch_garbage(seed: u64, bad: u64, count: u64) -> Watcher {
     let d = Dice { state: seed }
     let settings = random_settings(mut d, bad * 4)
     let most_points = settings.stroke_points
@@ -215,8 +255,15 @@ priv fn check_garbage(seed: u64, bad: u64, count: u64) -> u64 {
     }
     e.step(Input { at_ns: now, event: .Keys(Mods.none()) }, mut box)
     w.check(e, box, most_points)
-    assert w.open is .None && w.drawing is .None
-    w.seen
+    assert w.open is .None && w.drawing is .None && w.sliding == 0
+    w
+}
+
+test "every slide ends once, also with random layouts and garbage" (seed: u64) {
+    let ended: u64 = 0
+    for i in 0..20u64 { ended += watch_garbage(seed * 1000 + 300 + i, i % 2 * 5, 2000).ended }
+    // Nearly nothing would mean that the test is blind.
+    assert ended > 10
 }
 
 test "sane fingers with random layouts" (seed: u64) {

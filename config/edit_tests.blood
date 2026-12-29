@@ -290,3 +290,25 @@ test "a window place of one's own is written as it is, and back gives the same b
     let bad = bloodpad.core.Zone { action: .Some(.WindowAt { x: 50.0, y: 0.0, width: 60.0, height: 100.0 }), ..old.clone() }
     assert (try change_zone(before, at("next"), bad)) is .Err(e) && e.problems[0].reason.contains("more than 100")
 }
+
+test "a slider can begin and stop going through tabs, and the file has nothing left of the keys" {
+    let before = default_layout_text()
+    let old = layout_of(before)?.layers[0].zones[1].clone()
+    for (step, fine) in [(0.05f64, false), (0.05, true), (0.02, true), (0.1, false)] {
+        let tabs = bloodpad.core.Zone { controls: .Some(.Tabs), step, fine, ..old.clone() }
+        let keys = bloodpad.core.Zone { controls: .Some(.Keys), up: .Some("right"), down: .Some("left"), ..tabs.clone() }
+        let after = change_zone(before, at("volume"), tabs)?
+        assert after.contains("controls = \"tabs\"") && layout_of(after)?.layers[0].zones[1] == tabs
+        let with_keys = change_zone(after, at("volume"), keys)?
+        assert layout_of(with_keys)?.layers[0].zones[1] == keys
+        let back = change_zone(with_keys, at("volume"), tabs)?
+        assert layout_of(back)?.layers[0].zones[1] == tabs && !back.contains("\nup = ") && !back.contains("\ndown = ")
+        assert layout_of(change_zone(back, at("volume"), old)?)?.layers[0].zones[1] == old
+    }
+    let c = bloodpad.core.ZoneChange { name: "volume", controls: .Some(.Tabs) }
+    assert layout_of(change_app_zone(before, "safari", "media", c)?)?.apps[0].layers[0].zones.contains(c)
+    // A new one: the usual step needs no line.
+    let zone = bloodpad.core.Zone { name: "tabs", kind: .Slider, rect: bloodpad.core.Rect { x: 0.1, y: 0.2, w: 0.1, h: 0.8 }, controls: .Some(.Tabs), step: 0.05, fine: false }
+    let more = add_zone(before, "media", zone)?
+    assert layout_of(more)?.layers[0].zones.contains(zone) && more.contains("controls = \"tabs\"\n") && !more.contains("step = 0.05")
+}

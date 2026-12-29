@@ -110,11 +110,11 @@ Only for sliders:
 
 | Setting | Values | If left out |
 |---|---|---|
-| `controls` | `"volume"`, `"brightness"`, `"scroll"`, `"zoom"` or `"keys"` | has to be there |
+| `controls` | `"volume"`, `"brightness"`, `"scroll"`, `"zoom"`, `"tabs"` or `"keys"` | has to be there |
 | `up`, `down` | Only with `"keys"`: what one step up or right presses, and one step down or left. Written like the action [`keys`](#actions) | have to be there |
-| `step` | How much one tick changes, 0.001 to 1. `0.02` is 2 %. With `"keys"`: the part of the zone's length for one press | `0.02`, with `"keys"` `0.05` |
+| `step` | How much one tick changes, 0.001 to 1. `0.02` is 2 %. With `"keys"` and `"tabs"`: the part of the zone's length for one press | `0.02`, with `"keys"` and `"tabs"` `0.05` |
 | `sensitivity` | 0.01 to 100. `2.0` needs half the finger movement | `1.0` |
-| `fine` | Slow fingers make smaller changes | `true`, with `"keys"` `false` |
+| `fine` | Slow fingers make smaller changes | `true`, with `"keys"` and `"tabs"` `false` |
 | `reverse` | Turns the direction around | `false` |
 | `ticks` | A small tap at every step, unless `haptics` is `"off"` in `settings.toml` | `true` |
 
@@ -130,6 +130,16 @@ controls = "keys"
 up = "cmd+shift+z"
 down = "cmd+z"
 step = 0.1
+```
+
+A slider for tabs goes to the next tab for every step up or right, and back for every step down or left. It presses ⌃⇥ and ⌃⇧⇥, which change tabs in
+nearly every app:
+
+```toml
+[layer.windows.zone.tabs]
+kind = "slider"
+rect = [0.22, 0.0, 0.78, 0.2]
+controls = "tabs"
 ```
 
 Zones may overlap. A button can share its place with a slider or a drawing area: a tap or a firm press is for the button, a movement for the other one.
@@ -420,7 +430,7 @@ fn layout(mut pad: Pad) {
 | Where | What there is |
 |---|---|
 | `pad` | `layer(hold)`, `app(bundle_id, hold)`, `steps(name, .{ timeout_ms })` |
-| In a layer | `slider(controls, rect, ..)`, `key_slider(name, rect, up, down, ..)`, `button(name, rect)`, `button_with(name, rect, .{ fingers, press })`, `double_tap(button)`, `long_press(button)`, `draw_area(rect)`, `shape(name)` |
+| In a layer | `slider(controls, rect, ..)`, `key_slider(name, rect, up, down, ..)`, `tab_slider(name, rect, ..)`, `button(name, rect)`, `button_with(name, rect, .{ fingers, press })`, `double_tap(button)`, `long_press(button)`, `draw_area(rect)`, `shape(name)` |
 | Options of a slider | `fingers`, `press`, `step`, `sensitivity`, `fine`, `reverse`, `ticks`, as in `layout.toml` |
 | In an app | `remove(zone)`, `button(name)`, `double_tap(button)`, `long_press(button)`, `zone(change)`, `shape(name)` |
 | In a button or shape (`ctx`) | `front_app()`, `open_app`, `open_url`, `open_file`, `keys`, `text`, `media`, `mac`, `window`, `window_at(x, y, width, height)`, `shortcut`, `run_macro`, `applescript`, `shell` |
@@ -461,8 +471,8 @@ steps = [
 - The drawings of recorded shapes aren't in the file. Record them under **Shapes**, with the same name.
 - A file can have up to 256 kB, and a pad in it can do up to 1,000 things.
 - Characters that can't be seen are written out in the preview, for example `<line break>` or `<U+202E>`.
-- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later, and one with a built-in letter such as
-  `letter_w` needs 0.4.0 or later. The file says so in a comment at the top.
+- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later. One with a slider for tabs, or with a built-in letter
+  such as `letter_w`, needs 0.4.0 or later. The file says so in a comment at the top.
 - Actions that need `config.blood` can't be in a file.
 
 Only add pads you trust. A pad can press keys and type text, and that can control any app, even Terminal. A pad that types, opens files or runs scripts

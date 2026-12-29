@@ -230,3 +230,31 @@ test "what is wrong with keys on every keyboard" {
         assert (try parse_keys(bad, KeyMap.us())) is .Err(t) && t.reason == (keys_problem(bad) ?? "")
     }
 }
+
+test "a slider for tabs presses what the places for the next and the previous tab press" {
+    let f = fake()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            let (up, down) = (bloodpad.core.NEXT_TAB_KEYS, bloodpad.core.PREVIOUS_TAB_KEYS)
+            let (next, previous) = ("press 48 262144", "press 48 393216")
+            r.slide_keys(zone_at(4), up, down, 2)
+            assert asks(f, "$next; $next")
+            r.slide_keys(zone_at(4), up, down, -1)
+            assert asks(f, previous)
+            for (place, want) in [("next_tab", next.clone()), ("previous_tab", previous.clone())] {
+                assert Place.parse(place) is .Some(p) && p.keys() is .Some(k) && "press ${k.code} ${k.flags}" == want
+            }
+            // Its steps wait and are dropped like those of any other keys.
+            stick(f, "press")
+            r.slide_keys(zone_at(4), up, down, 8)
+            assert saw(f, next)
+            r.end_slides()
+            stick(f, "")
+            assert asks(f, next) && is_quiet(r)
+            r.slide(.Tabs, 5, 0.05)
+            r.ask_level(.Tabs)
+            assert asks(f, "") && r.level(.Tabs) is .None && r.bar(.Tabs) is .None && is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}

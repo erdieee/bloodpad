@@ -384,7 +384,7 @@ priv fn lift_finger(mut p: Pad, i: u64, now: u64, zones: [Zone], s: Settings, mu
     if t.travel_mm > s.tap_mm || index >= zones.len() || !zones[index].rect.contains(t.at) { g.is_tap = false }
     g.left = g.left.saturating_sub(1)
     if g.stage is .Drawing { end_stroke(mut p, mut g, .Lifted, mut out) }
-    if g.stage is .Sliding { g.stage = .Done }
+    if g.stage is .Sliding { end_slide(p, mut g, true, mut out) }
     if g.stage is .Waiting && g.left == 0 && g.is_tap && now.saturating_sub(g.born) < s.tap_ns && !g.has_fired && index < zones.len() {
         finish_tap(mut p, mut g, index, now, zones, s, mut out)
     }
@@ -392,10 +392,18 @@ priv fn lift_finger(mut p: Pad, i: u64, now: u64, zones: [Zone], s: Settings, mu
     put_gesture(mut p, slot, move g)
 }
 
-priv fn cancel_gesture(mut p: Pad, slot: u64, mut out: Vec<Output>) {
+/// The only way out of `Sliding`, so that each slide ends once.
+priv fn end_slide(p: Pad, mut g: Gesture, chosen: bool, mut out: Vec<Output>) {
+    g.stage = .Done
+    out.push(.SlideEnded { zone: zone_id(p, zone_of(g) ?? 0), chosen })
+}
+
+/// `chosen` is for a slide: whether the user ended it in the usual way.
+priv fn cancel_gesture(mut p: Pad, slot: u64, chosen: bool, mut out: Vec<Output>) {
     let g = gesture_at(p, slot)
     if g.stage is .Idle { return }
     if g.stage is .Drawing { end_stroke(mut p, mut g, .Cancelled, mut out) }
+    if g.stage is .Sliding { end_slide(p, mut g, chosen, mut out) }
     for t in mut p.touches {
         if t.slot == .Some(slot) { t.slot = .None }
     }

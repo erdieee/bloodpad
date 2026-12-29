@@ -3,8 +3,8 @@ namespace bloodpad.session
 
 priv const MS: u64 = 1_000_000
 
-/// Keeps the first `room` orders as text. `ends` says after how many of them a hold ended.
-priv struct Basket { room: u64, orders: Vec<str>, log: Vec<str>, ends: Vec<u64> = [] }
+/// Keeps the first `room` orders as text. `ends` says after how many of them a hold ended, and `slid` whether each slide that ended was chosen.
+priv struct Basket { room: u64, orders: Vec<str>, log: Vec<str>, ends: Vec<u64> = [], slid: Vec<bool> = [] }
 
 impl OrderSink for Basket {
     fn offer(mut s: Self, move order: Order) -> bool {
@@ -23,6 +23,9 @@ impl OrderSink for Basket {
             .HoldEnded { .. } => "",
         })
         true
+    }
+    fn saw(mut s: Self, at_ns: u64, engine: bloodpad.core.Engine, output: bloodpad.core.Output) {
+        if output is .SlideEnded { chosen, .. } { s.slid.push(chosen) }
     }
     fn judged(mut s: Self, at_ns: u64, result: bloodpad.core.StrokeResult) {
         s.log.push(match result {

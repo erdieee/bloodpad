@@ -24,6 +24,7 @@ pub fn push_output(mut out: str, e: Engine, o: Output) {
         .LayerOpened(layer) => out.push("open ${layer_name(e, layer)}"),
         .LayerClosed { layer, reason } => out.push("close ${layer_name(e, layer)} ${word_for(reason)}"),
         .Slid { zone, control, steps, step } => out.push("slide ${zone_name(e, zone)} ${word_for(control)} $steps x $step"),
+        .SlideEnded { zone, chosen } => out.push("slide_end ${zone_name(e, zone)} ${if chosen { "chosen" } else { "cancelled" }}"),
         .HapticTick => out.push("haptic"),
         .Pressed { zone, action, how } => {
             let what = match how {

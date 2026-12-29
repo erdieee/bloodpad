@@ -293,7 +293,7 @@ priv fn decode_picture(mut p: Picture) {
 }
 
 priv const CLOSINGS: [bloodpad.core.CloseReason; 4] = [.KeyUp, .OtherModifier, .OtherKey, .Revoked]
-priv const CONTROLS: [bloodpad.core.Control; 5] = [.Volume, .Brightness, .Scroll, .Zoom, .Keys]
+priv const CONTROLS: [bloodpad.core.Control; 6] = [.Volume, .Brightness, .Scroll, .Zoom, .Keys, .Tabs]
 
 priv fn closing_code(r: bloodpad.core.CloseReason) -> u64 {
     match r {
@@ -311,5 +311,6 @@ priv fn control_code(c: bloodpad.core.Control) -> u64 {
         .Scroll => 2,
         .Zoom => 3,
         .Keys => 4,
+        .Tabs => 5,
     }
 }

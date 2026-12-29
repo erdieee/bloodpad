@@ -64,7 +64,7 @@ priv fn track_frame(mut p: Pad, contacts: [Contact], now: u64, layer: Option<vie
     tick_pad(mut p, now, zones, s, mut out)
     p.last_frame = now
     if p.is_crowded || contacts.len() > MOST_CONTACTS {
-        cancel_all(mut p, mut out)
+        cancel_all(mut p, false, mut out)
         p.waiting = .None
         p.touches.clear()
         p.is_crowded = contacts.len() > 0
@@ -88,7 +88,7 @@ priv fn track_frame(mut p: Pad, contacts: [Contact], now: u64, layer: Option<vie
 priv fn tick_pad(mut p: Pad, now: u64, zones: [Zone], s: Settings, mut out: Vec<Output>) {
     // Frames stopped coming, so all touches are given up.
     if now.saturating_sub(p.last_frame) > s.lost_ns {
-        cancel_all(mut p, mut out)
+        cancel_all(mut p, false, mut out)
         // With a finger down, frames should have come. Without one, a tap may well be waiting.
         if !p.touches.is_empty() { p.waiting = .None }
     }
@@ -100,9 +100,9 @@ priv fn tick_pad(mut p: Pad, now: u64, zones: [Zone], s: Settings, mut out: Vec<
     for slot in 0..MOST_CONTACTS { press_long(mut p, slot, now, zones, s, mut out) }
 }
 
-/// Ends every gesture. Its touches are ignored until they lift.
-priv fn cancel_all(mut p: Pad, mut out: Vec<Output>) {
-    for slot in 0..MOST_CONTACTS { cancel_gesture(mut p, slot, mut out) }
+/// Ends every gesture. Its touches are ignored until they lift. `chosen` as for `cancel_gesture`.
+priv fn cancel_all(mut p: Pad, chosen: bool, mut out: Vec<Output>) {
+    for slot in 0..MOST_CONTACTS { cancel_gesture(mut p, slot, chosen, mut out) }
 }
 
 priv fn show_touches(p: Pad, now: u64, zones: [Zone], s: Settings, mut out: Vec<LiveTouch>) {
@@ -152,7 +152,7 @@ priv fn Pad.reject(mut p: Pad, i: u64, s: Settings, mut out: Vec<Output>) {
         put_gesture(mut p, slot, move g)
         restart(mut p, slot, s)
     } else {
-        cancel_gesture(mut p, slot, mut out)
+        cancel_gesture(mut p, slot, false, mut out)
     }
 }
 

@@ -242,11 +242,17 @@ priv fn Overlay.count_steps(mut o: Overlay, x: bloodpad.session.Slide) {
     o.steps = x.steps
 }
 
-/// A slider that presses keys has no level: its card shows both keys, and the one it pressed last.
+/// A slider that presses keys has no level: its card shows both keys, and the one it pressed last. The one for tabs says it in words.
 priv fn Overlay.slide_card(o: Overlay, n: Now, z: bloodpad.core.Zone, control: bloodpad.core.Control) -> Card {
-    if !(control is .Keys) { return .Slide { name: label(z.name), control } }
-    let key = if o.slid is .None || o.slid != n.touched_at() { "" } else { key_signs((if o.went_up { z.up.clone() } else { z.down.clone() }) ?? "") }
-    .Slide { name: label(z.name), control, keys: slide_signs(z), key }
+    let has_moved = o.slid is .Some(_) && o.slid == n.touched_at()
+    match control {
+        .Keys => {
+            let key = if has_moved { key_signs((if o.went_up { z.up.clone() } else { z.down.clone() }) ?? "") } else { "" }
+            .Slide { name: label(z.name), control, keys: slide_signs(z), key }
+        },
+        .Tabs => .Slide { name: label(z.name), control, keys: if !has_moved { "" } else if o.went_up { "Next tab" } else { "Previous tab" } },
+        .Volume | .Brightness | .Scroll | .Zoom => .Slide { name: label(z.name), control },
+    }
 }
 
 priv fn shape_action(n: Now, name: str) -> Option<bloodpad.core.Action> {
@@ -266,7 +272,7 @@ priv fn Now.needs_card(n: Now, control: bloodpad.core.Control) -> bool {
     match control {
         .Volume => n.own_volume,
         .Brightness => n.own_brightness,
-        .Scroll | .Zoom | .Keys => true,
+        .Scroll | .Zoom | .Keys | .Tabs => true,
     }
 }
 
@@ -275,6 +281,6 @@ pub fn Now.level(n: Now, control: bloodpad.core.Control) -> Option<f64> {
     match control {
         .Volume => n.volume,
         .Brightness => n.brightness,
-        .Scroll | .Zoom | .Keys => .None,
+        .Scroll | .Zoom | .Keys | .Tabs => .None,
     }
 }

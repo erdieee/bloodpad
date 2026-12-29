@@ -121,11 +121,13 @@ priv fn Session.step<S: ?Discard + OrderSink>(mut s: Session<S>, move event: blo
                 s.shown.slide = .Some(Slide { zone: zone.zone, control, steps: before.wrapping_add(steps), step })
                 s.shown.slides = s.shown.slides.wrapping_add(1)
                 let order = Order.Slide { control, steps, step, at_ns }
-                if control is .Keys && s.ready.engine.zone(zone) is .Some(z) {
-                    order = .SlideKeys { zone, up: z.up.clone() ?? "", down: z.down.clone() ?? "", steps, at_ns }
+                if s.ready.engine.zone(zone) is .Some(z) && z.slide_keys() is .Some((up, down)) {
+                    order = .SlideKeys { zone, up, down, steps, at_ns }
                 }
                 if !s.pay_end(at_ns) || !s.sink.offer(move order) { s.shown.lost = s.shown.lost.wrapping_add(1) }
             },
+            // Every step was handed over already, so there is nothing left to do.
+            .SlideEnded { .. } => {},
             .HapticTick => {
                 let id = bloodpad.platform.tick_for(s.ready.haptics)
                 if id is .Some(_) {

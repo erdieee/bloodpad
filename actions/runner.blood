@@ -4,7 +4,7 @@
 /// `Runner.run` has the tasks that do the work:
 ///
 ///     8 workers   actions and macros, one each
-///     5 sliders   one for each control, so that a stuck one only stops itself
+///     5 sliders   one for each control, so that a stuck one only stops itself. All that press keys share one
 ///     1 clock     ends what takes too long
 ///
 /// An action that is over its limit is reported at once, and others go on without it. The worker that has it comes back
@@ -287,9 +287,9 @@ priv fn is_running(b: Board, macro_name: str) -> bool {
 }
 
 /// Adds slider steps, as `Slid` of the engine has them. Steps that come faster than macOS takes them become one change.
-/// For `Control.Keys` there is `Runner.slide_keys`; here it does nothing.
+/// For a slider that presses keys there is `Runner.slide_keys`; here it does nothing.
 pub fn Runner.slide(r: Runner, control: bloodpad.core.Control, steps: i64, step: f64) {
-    if control is .Keys { return }
+    if control.presses_keys() { return }
     let change = steps.to_f64() * step
     if r.stopping.load(.SeqCst) || !change.is_finite() { return }
     let at = slider_index(control)
@@ -362,7 +362,7 @@ pub fn Runner.bar(r: Runner, control: bloodpad.core.Control) -> Option<Bar> {
 
 /// Reads the volume or brightness again, for the overlay. `Runner.level` has it shortly after.
 pub fn Runner.ask_level(r: Runner, control: bloodpad.core.Control) {
-    if control is .Keys { return }
+    if control.presses_keys() { return }
     let at = slider_index(control)
     r.board.with { mut b => b.pending[at].wanted = true }
     ring(r.slider_bells[at])
@@ -380,7 +380,7 @@ priv fn slider_index(control: bloodpad.core.Control) -> u64 {
         .Brightness => 1
         .Scroll => 2
         .Zoom => 3
-        .Keys => 4
+        .Keys | .Tabs => 4
     }
 }
 

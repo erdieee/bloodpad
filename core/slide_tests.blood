@@ -1,0 +1,134 @@
+/// How a slide ends: once, and with the right word on whether the user chose where to stop.
+namespace bloodpad.core
+
+/// A rig with the slider "s" and the button "b" beside it.
+priv fn slide_rig() -> Rig { open_rig([Zone { step: 0.01, ..slider("s", left()) }, button("b", rect(0.5, 0.0, 0.3, 0.3), .Any)]) }
+
+/// Finger 1 slides on "s", and is at 0.4.
+priv fn sliding() -> Rig {
+    let r = slide_rig()
+    start_slide(mut r, 1, point(0.05, 0.5))
+    frame(mut r, [finger(1, 0.05, 0.4)])
+    assert said(mut r) == "slide s volume 10 x 0.01"
+    r
+}
+
+/// Lifts everything, lets time pass and lets go of the keys.
+priv fn finish(mut r: Rig) {
+    frame(mut r, [])
+    for _ in 0..20u64 {
+        r.now += 50 * TEST_MS
+        send(mut r, .Tick)
+    }
+    hold(mut r, [])
+}
+
+test "a slide ends once, and is chosen only when the finger lifts or the hold key goes up" {
+    for (end, want) in [
+        ("lift", "slide_end s chosen"),
+        ("key up", "slide_end s chosen; close pad key_up"),
+        // The pump saw the hold key go up and another one down in one go.
+        ("other hold key", "slide_end s cancelled; close pad key_up"),
+        ("one key more", "slide_end s cancelled; close pad other_modifier"),
+        ("other key", "slide_end s cancelled; close pad other_key"),
+        ("revoked", "slide_end s cancelled; close pad revoked"),
+        ("palm", "slide_end s cancelled"),
+        ("jump", "slide_end s cancelled"),
+        ("too many", "slide_end s cancelled"),
+        ("stall, seen by a tick", "slide_end s cancelled"),
+        ("stall, seen by a frame", "slide_end s cancelled"),
+    ] {
+        let r = sliding()
+        match end {
+            "lift" => frame(mut r, []),
+            "key up" => hold(mut r, []),
+            "other hold key" => hold(mut r, [.Fn]),
+            "one key more" => hold(mut r, [.RightCmd, .Fn]),
+            "other key" => send(mut r, .OtherKey),
+            "revoked" => send(mut r, .HoldRevoked),
+            "palm" => frame(mut r, [palm(1, 0.05, 0.4)]),
+            "jump" => frame(mut r, [finger(1, 0.95, 0.9)]),
+            "too many" => {
+                let many = [finger(i, 0.05, 0.4) for i in 1..18i32]
+                frame(mut r, many.view_of())
+            },
+            "stall, seen by a tick" => {
+                r.now += 300 * TEST_MS
+                send(mut r, .Tick)
+            },
+            _ => {
+                r.now += 300 * TEST_MS
+                frame(mut r, [finger(1, 0.05, 0.4)])
+            },
+        }
+        assert "$end: ${said(mut r)}" == "$end: $want"
+        finish(mut r)
+        assert count_of(said(mut r), "slide") == 0
+    }
+}
+
+test "a slide without a step ends too" {
+    let r = slide_rig()
+    start_slide(mut r, 1, point(0.05, 0.5))
+    assert said(mut r) == ""
+    frame(mut r, [])
+    assert said(mut r) == "slide_end s chosen"
+}
+
+test "what never began to slide has no end" {
+    // A tap, also on the slider, and a finger that rests there and then lifts.
+    let r = slide_rig()
+    tap(mut r, 0.6, 0.1)
+    tap(mut r, 0.05, 0.5)
+    rest(mut r, [finger(1, 0.05, 0.5)], 400)
+    frame(mut r, [])
+    assert said(mut r) == "press b $NEXT"
+    // It rests there when the hold ends.
+    for end in ["up", "key", "revoked"] {
+        rest(mut r, [finger(1, 0.05, 0.5)], 400)
+        match end {
+            "up" => hold(mut r, []),
+            "key" => send(mut r, .OtherKey),
+            _ => send(mut r, .HoldRevoked),
+        }
+        assert said(mut r).starts_with("close pad ")
+        finish(mut r)
+        hold(mut r, [.RightCmd])
+        assert said(mut r) == "open pad"
+    }
+    // Pushed aside by the finger that slides there already.
+    start_slide(mut r, 1, point(0.05, 0.5))
+    for i in 0..=20u64 { frame(mut r, [finger(1, 0.05, 0.5), finger(2, 0.05, 0.6 + i.to_f64() * 0.01)]) }
+    frame(mut r, [finger(1, 0.05, 0.5)])
+    assert said(mut r) == ""
+    frame(mut r, [])
+    assert said(mut r) == "slide_end s chosen"
+}
+
+test "two slides side by side end each for itself" {
+    let r = open_rig([Zone { step: 0.01, ..slider("a", left()) }, Zone { step: 0.01, ..slider("b", rect(0.9, 0.0, 0.1, 1.0)) }])
+    for y in [0.2f64, 0.25, 0.35] { frame(mut r, [finger(1, 0.05, y), finger(2, 0.95, y)]) }
+    let _ = said(mut r)
+    frame(mut r, [finger(2, 0.95, 0.35)])
+    assert said(mut r) == "slide_end a chosen"
+    send(mut r, .OtherKey)
+    assert said(mut r) == "slide_end b cancelled; close pad other_key"
+}
+
+test "a slider for tabs has steps in both directions, with reverse too, and keys of its own" {
+    for (reverse, up) in [(false, 1i64), (true, -1)] {
+        for (at, from, to, sign) in [
+            (left(), point(0.05, 0.9), point(0.05, 0.4), up), (left(), point(0.05, 0.1), point(0.05, 0.6), -up),
+            (rect(0.0, 0.0, 1.0, 0.2), point(0.2, 0.1), point(0.7, 0.1), up), (rect(0.0, 0.0, 1.0, 0.2), point(0.8, 0.1), point(0.3, 0.1), -up),
+        ] {
+            let r = open_rig([Zone { controls: .Some(.Tabs), reverse, ..slider("t", at) }])
+            slide_to(mut r, 1, from, to, 30)
+            let log = said(mut r)
+            assert log.starts_with("slide t tabs ") && total_steps(log) * sign >= 4 && total_steps(log) * sign <= 5
+        }
+    }
+    assert Zone { controls: .Some(.Tabs), ..slider("t", left()) }.slide_keys() == .Some(("ctrl+tab", "ctrl+shift+tab"))
+    assert Zone { controls: .Some(.Keys), up: .Some("a"), down: .Some("b"), ..slider("t", left()) }.slide_keys() == .Some(("a", "b"))
+    assert slider("t", left()).slide_keys() is .None && button("b", left(), .Any).slide_keys() is .None
+    assert Control.Tabs.usual_step() == Control.Keys.usual_step() && !Control.Tabs.usual_fine()
+}

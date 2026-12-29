@@ -311,3 +311,31 @@ test "Record ends when another window or app gets the keyboard" {
         }
     }
 }
+
+test "a slider for tabs can be chosen beside the others, for all apps and for one" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            send(mut s, .PickZone(0))
+            send(mut s, .SetControl(.Tabs))
+            let z = zone_now(s)
+            assert s.message == "" && z.controls == .Some(.Tabs) && z.up is .None && z.down is .None && z.step == 0.05 && !z.fine
+            assert control_glyph(.Tabs) == .Tabs && !CONTROLS.any({ c => c != .Tabs && control_glyph(c) == .Tabs })
+            // Keys mean the same by a step, so it stays.
+            type_in(mut s, .Step, "10")
+            send(mut s, .SetControl(.Keys))
+            assert zone_now(s).step == 0.1 && zone_now(s).up == .Some("up")
+            send(mut s, .SetControl(.Tabs))
+            assert s.message == "" && zone_now(s).step == 0.1 && zone_now(s).up is .None && zone_now(s).down is .None
+            send(mut s, .SetControl(.Volume))
+            assert zone_now(s).step == 0.02 && zone_now(s).fine
+            send(mut s, .AppMode { zone: "volume", mode: 1 })
+            send(mut s, .AppControl { zone: "volume", control: .Keys })
+            send(mut s, .AppControl { zone: "volume", control: .Tabs })
+            let c = s.app_zone("volume")
+            assert s.message == "" && c.controls == .Some(.Tabs) && c.up is .None && c.down is .None
+            let layer = on_disk(s).layers_for("com.apple.Safari")[0].clone()
+            let there = layer.zones[layer.zones.find_index({ z => z.name == "volume" }) ?? 0].clone()
+            assert there.controls == .Some(.Tabs) && there.step == 0.05 && !there.fine
+        }
+    }
+}

@@ -806,3 +806,18 @@ test "the page names every action for the Mac, and asks for no switch" {
         }
     }
 }
+
+test "the page names a slider for tabs, and which Bloodpad others need for it" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let text = "$HEAD${button_text("a", "{ media = \"next\" }")}[layer.small.zone.t]\nkind = \"slider\"\nrect = [0.5, 0.0, 0.5, 0.2]\ncontrols = \"tabs\"\n"
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), text)
+            s.read_layout()
+            send(mut s, .Go(.Layers))
+            send(mut s, .ShowSaving)
+            assert s.message == "" && page_text(s).starts_with("Bloodpad version\nOthers need Bloodpad 0.4.0 or later for this pad.\n") && page_text(s).contains("Slide on T | Changes: Tabs")
+            s.show_opened(std.bytes.of_str(text), "x.toml")
+            assert s.message == "" && page_text(s).contains("Slide on T | Changes: Tabs") && s.parcel is .Some(p) && !p.pad.needs_trust()
+        }
+    }
+}

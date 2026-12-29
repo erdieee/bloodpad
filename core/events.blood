@@ -55,8 +55,11 @@ pub struct ZoneId { pub layer: u64, pub zone: u64 }
 pub enum Output {
     LayerOpened { layer: u64 },
     LayerClosed { layer: u64, reason: CloseReason },
-    /// `steps` steps of size `step`; more than 0 is up or right. For `Control.Keys` the zone says which key each step presses.
+    /// `steps` steps of size `step`; more than 0 is up or right. `Zone.slide_keys` says which keys a step presses, if any.
     Slid { zone: ZoneId, control: Control, steps: i64, step: f64 },
+    /// Comes once for each slide that began, also for one without a step, and before the `LayerClosed` that ends it. `chosen` is true when the
+    /// finger lifted or the hold key went up, and false when anything else ended it.
+    SlideEnded { zone: ZoneId, chosen: bool },
     HapticTick,
     /// A `Single` of a button with `double` comes later than its tap: when no second one came, or when the key goes up.
     Pressed { zone: ZoneId, action: Action, how: TapKind },

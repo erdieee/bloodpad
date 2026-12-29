@@ -44,6 +44,8 @@ watchdog task: looks at the lease every 20 ms and needs none of the others
   the same kind the one written last wins, and the settings window gives a hint.
 - A button with a double tap keeps a single tap back until no second one can come. A slider that presses keys gives out steps, and `actions` presses the
   keys one after the other: only a few are ever waiting, and none is left when the layer closes.
+- Each slide that began ends with exactly one event. It says that the user chose where to stop when the finger lifts or the hold key goes up, and that
+  they did not when anything else ends the slide.
 - Pressing any other key closes the layer until the hold key is up, so left Option still works for shortcuts and for characters such as @ or [. No key
   press is held back. Only macOS's count of key presses is read, never which key it was.
 - The callbacks in `shim.c` only copy a touch frame or a key event into a ring and wake the task that waits for it. All decisions are in Blood.

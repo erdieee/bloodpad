@@ -430,3 +430,24 @@ test "the card of an action that opens an app knows which one" {
     o.follow(n, p, at_ms(1500))
     assert o.card is .Some(.Press { .. }) && o.app == ""
 }
+
+test "a slider for tabs says which way it went last" {
+    let n = Now {}
+    let o = Overlay {}
+    let p = bloodpad.config.Settings {}
+    open_layer(mut n)
+    if n.layer is .Some(l) {
+        let own = l.clone()
+        own.zones[0].controls = .Some(.Tabs)
+        n.layer = .Some(move own)
+    }
+    n.touches = [finger(0)]
+    o.follow(n, p, at_ms(0))
+    assert o.card == .Some(.Slide { name: "Volume", control: .Tabs }) && n.level(.Tabs) is .None && control_name(.Tabs) == "Tabs"
+    for (steps, words) in [(2i64, "Next tab"), (1, "Previous tab"), (-1, "Previous tab"), (0, "Next tab")] {
+        n.slides += 1
+        n.slide = .Some(bloodpad.session.Slide { zone: 0, control: .Tabs, steps, step: 0.05 })
+        o.follow(n, p, at_ms(16))
+        assert o.card == .Some(.Slide { name: "Volume", control: .Tabs, keys: words.clone() })
+    }
+}

@@ -169,7 +169,7 @@ priv fn Runner.turn(r: Runner, mut s: Slide, control: bloodpad.core.Control, p: 
     let change = p.change
     match control {
         // Has a task of its own, `run_key_slider`.
-        .Keys => .None
+        .Keys | .Tabs => .None
         .Volume => r.turn_level(mut s, .Volume, p, recent, now)?
         .Brightness => r.turn_level(mut s, .Brightness, p, recent, now)?
         .Scroll => {

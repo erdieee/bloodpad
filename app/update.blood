@@ -428,22 +428,24 @@ pub fn is_wide(r: bloodpad.core.Rect) -> bool {
 /// The arrow keys that fit a slider of this shape: for a step up or right, and for one down or left.
 priv fn usual_keys(r: bloodpad.core.Rect) -> (str, str) { if is_wide(r) { ("right", "left") } else { ("up", "down") } }
 
-/// Pressing keys needs two of them, and other steps than the rest.
+/// Pressing keys of one's own needs two of them, and all that press keys need other steps than the rest.
 priv fn set_control(mut z: bloodpad.core.Zone, to: bloodpad.core.Control) {
     let had_keys = z.controls is .Some(.Keys)
+    if z.presses_keys() != to.presses_keys() {
+        z.step = to.usual_step()
+        z.fine = to.usual_fine()
+    }
     z.controls = .Some(to)
     if had_keys == (to is .Keys) { return }
     let (up, down) = usual_keys(z.rect)
     z.up = if had_keys { .None } else { .Some(up) }
     z.down = if had_keys { .None } else { .Some(down) }
-    z.step = to.usual_step()
-    z.fine = to.usual_fine()
 }
 
 /// The same for what an app changes in the zone `base`.
 priv fn with_control(c: bloodpad.core.ZoneChange, base: bloodpad.core.Zone, to: bloodpad.core.Control) -> bloodpad.core.ZoneChange {
     let now = c.over(base)
-    let changes = (now.controls is .Some(.Keys)) != (to is .Keys)
+    let changes = now.presses_keys() != to.presses_keys()
     set_control(mut now, to)
     let out = bloodpad.core.ZoneChange { controls: .Some(to), up: .None, down: .None, ..c.clone() }
     if to is .Keys {

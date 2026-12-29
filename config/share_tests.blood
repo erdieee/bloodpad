@@ -617,3 +617,21 @@ test "mutated pads never trap, and what is read can be added, listed and written
     }
     assert sound > 20 && broken > 20
 }
+
+test "a pad with a slider for tabs goes into a file and back, with one line in the preview and no switch" {
+    let z = bloodpad.core.Zone {
+        name: "t", kind: .Slider, rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.2 }, controls: .Some(.Tabs), step: 0.1, sensitivity: 1.5, fine: true, reverse: true, ticks: false,
+    }
+    let l = layout_with([z, button("a", .Media(.Next))], [])
+    let text = pad_text(l, "p")?
+    assert text.starts_with("$PAD_HEAD# It needs Bloodpad 0.4.0 or later.\n") && text.contains("controls = \"tabs\"")
+    let p = pad_of(text)?
+    assert p.layer == l.layers[0] && p.needs_version() == "0.4.0" && !p.needs_trust() && !p.needs_scripts() && pad_text(alone(p), "p")? == text
+    let items = p.contents()
+    assert items.len() == 2 && items[0].way is .Slide && items[0].deed is .Slider && items[0].value == "tabs" && !items[0].can_run && !items[0].presses_return
+    let added = add_pad(default_layout_text(), p, [.Fn])?
+    assert layout_of(added.text)?.layers.any({ x => x.zones == l.layers[0].zones })
+    // Also together with an action that alone needs less.
+    l.layers[0].zones.push(button("lock", .Mac(.LockScreen)))
+    assert pad_of(pad_text(l, "p")?)?.needs_version() == "0.4.0"
+}

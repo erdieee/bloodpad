@@ -6,7 +6,7 @@ pub enum Glyph {
     Zones, Shapes, Apps, Macros, General, Problems, Viewer, Lock,
     Name, Power, Dock, Card, Done, Ring, Map, Clock, Ticks, More,
     Tap, DoubleTap, LongTap, Firm, Fingers, Palm, Pointer, Block, Script, Source, Globe, Folder, Reset, Trash,
-    Slider, Button, Volume, Brightness, Scroll, Zoom, Keys, Place, Steps, Speed, Slow, Turned,
+    Slider, Button, Volume, Brightness, Scroll, Zoom, Keys, Tabs, Place, Steps, Speed, Slow, Turned,
     /// A screen with this part of it filled, and what else a window can do on one.
     Area { rect: bloodpad.core.Rect },
     FullHeight, Larger, Smaller, ToLeft, ToRight, ToTop, ToBottom, NextScreen, LastScreen, NextTab, LastTab, AllWindows, AppWindows,
@@ -239,6 +239,12 @@ priv fn paint_glyph(mut c: ui.canvas.Ctx, g: Glyph, size: f32, color: ui.Color) 
             for x in [4.4f32, 6.8, 9.2, 11.6] { p.dot(mut c, x, 6.8, 1.3) }
             p.path(mut c, [(5.4, 9.8), (10.6, 9.8)])
         },
+        .Tabs => {
+            // The first tab is the open one.
+            p.path(mut c, [(1.6, 13.0), (1.6, 3.0), (14.4, 3.0), (14.4, 13.0), (1.6, 13.0)])
+            p.path(mut c, [(6.4, 3.0), (6.4, 6.6), (14.4, 6.6)])
+            p.path(mut c, [(10.4, 3.0), (10.4, 6.6)])
+        },
         .Place => {
             p.path(mut c, [(2.4, 5.2), (2.4, 2.8), (4.8, 2.8)])
             p.path(mut c, [(11.2, 2.8), (13.6, 2.8), (13.6, 5.2)])
@@ -430,6 +436,7 @@ priv fn control_glyph(c: bloodpad.core.Control) -> Glyph {
         .Scroll => .Scroll,
         .Zoom => .Zoom,
         .Keys => .Keys,
+        .Tabs => .Tabs,
     }
 }
 

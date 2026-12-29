@@ -235,12 +235,12 @@ test "a button over a slider works whichever is written last" {
         for i in 0..=14u64 { frame(mut r, [finger(1, 0.05, 0.05 + i.to_f64() * 0.005)]) }
         assert said(mut r) == "slide s volume -1 x 0.01; slide s volume -1 x 0.01; slide s volume -1 x 0.01"
         frame(mut r, [])
-        assert said(mut r) == ""
+        assert said(mut r) == "slide_end s chosen"
         // Fast: it doesn't wait for the landing time, although there is a button.
         for i in 0..=2u64 { frame(mut r, [finger(2, 0.05, 0.05 + i.to_f64() * 0.1)]) }
         assert said(mut r) == "slide s volume -10 x 0.01"
         frame(mut r, [])
-        assert said(mut r) == ""
+        assert said(mut r) == "slide_end s chosen"
         // Beside the slider there is only the button, and below it only the slider.
         tap(mut r, 0.2, 0.05)
         tap(mut r, 0.05, 0.5)
@@ -334,7 +334,7 @@ test "a finger that wandered on a button before it draws keeps the way right bef
 test "between 1.5 and 4 mm it is a tap, but only up to 3 mm where something can slide or draw" {
     // 2.5 or 3.5 mm down and back, so that the finger lifts where it landed.
     for (under, mm, want) in [
-        (Vec.new<Zone>(), 2.5f64, "press b $NEXT"), (Vec.new<Zone>(), 3.5, "press b $NEXT"), ([slider("s", left())], 2.5, "press b $NEXT"), ([slider("s", left())], 3.5, ""),
+        (Vec.new<Zone>(), 2.5f64, "press b $NEXT"), (Vec.new<Zone>(), 3.5, "press b $NEXT"), ([slider("s", left())], 2.5, "press b $NEXT"), ([slider("s", left())], 3.5, "slide_end s chosen"),
     ] {
         let zones = under.clone()
         zones.push(button("b", rect(0.0, 0.0, 0.33, 0.18), .Any))
@@ -359,7 +359,7 @@ test "a finger that rests on a button over a slider presses nothing, but can sti
         frame(mut r, [finger(1, 0.05, 0.1)])
         frame(mut r, [finger(1, 0.05, 0.2)])
         frame(mut r, [])
-        assert said(mut r) == "slide s volume -10 x 0.01"
+        assert said(mut r) == "slide s volume -10 x 0.01; slide_end s chosen"
     }
 }
 
@@ -375,7 +375,7 @@ test "a firm press on a button over a slider is all that the finger does" {
         // Going firm on the way doesn't press.
         frame(mut r, [firm_finger(1, 0.05, 0.1)])
         frame(mut r, [])
-        assert said(mut r) == "slide s volume -10 x 0.01; slide s volume 10 x 0.01"
+        assert said(mut r) == "slide s volume -10 x 0.01; slide s volume 10 x 0.01; slide_end s chosen"
         rest(mut r, [finger(1, 0.05, 0.05)], 80)
         frame(mut r, [firm_finger(1, 0.05, 0.05)])
         assert said(mut r) == "press b $NEXT"
@@ -403,7 +403,7 @@ test "a light button over a slider that went firm presses nothing, and the slide
         frame(mut r, [firm_finger(1, 0.05, 0.1)])
         frame(mut r, [firm_finger(1, 0.05, 0.2)])
         frame(mut r, [])
-        assert said(mut r) == "slide s volume -10 x 0.01"
+        assert said(mut r) == "slide s volume -10 x 0.01; slide_end s chosen"
     }
 }
 
@@ -420,7 +420,7 @@ test "light and firm switch the button and the slider each for itself" {
         for y in [0.05f64, 0.1, 0.2] { frame(mut r, [if finger_of { firm_finger(1, 0.05, y) } else { finger(1, 0.05, y) }]) }
         frame(mut r, [])
         // A firm finger is counted with its first movement too.
-        assert said(mut r) == "slide $want volume -10 x 0.01"
+        assert said(mut r) == "slide $want volume -10 x 0.01; slide_end $want chosen"
     }
 }
 
@@ -661,6 +661,8 @@ test "a resting finger doesn't block the sample layout" {
             for i in 0..=40u64 { frame(mut r, [still, finger(2, 0.95, 0.9 - i.to_f64() * 0.02)]) }
             assert total_steps(said(mut r)) == 40
             // The slider's finger lifts, and the next one taps, twice.
+            frame(mut r, [still])
+            assert said(mut r) == "slide_end volume chosen"
             for id in [3i32, 4] {
                 rest(mut r, [still], 80)
                 rest(mut r, [still, finger(id, 0.5, 0.1)], 80)
@@ -732,6 +734,7 @@ test "a slider starts with the first real movement and without a jump" {
     for i in 0..=10u64 { frame(mut r, [finger(1, 0.05, 0.9 - i.to_f64() * 0.005)]) }
     assert said(mut r) == "slide s volume 1 x 0.01; slide s volume 1 x 0.01; slide s volume 1 x 0.01"
     frame(mut r, [])
+    assert said(mut r) == "slide_end s chosen"
     // Fast: it goes on in the frame after the first movement, long before 60 ms.
     for i in 0..=2u64 { frame(mut r, [finger(2, 0.05, 0.9 - i.to_f64() * 0.1)]) }
     assert said(mut r) == "slide s volume 10 x 0.01"
@@ -784,7 +787,7 @@ test "a slider with two fingers stops when one lifts" {
     }
     assert total_steps(said(mut r)) == 4
     slide_to(mut r, 2, point(0.2, 0.4), point(0.2, 0.1), 20)
-    assert said(mut r) == ""
+    assert said(mut r) == "slide_end s chosen"
     // One lifts before they moved.
     frame(mut r, [])
     rest(mut r, [finger(1, 0.05, 0.8), finger(2, 0.2, 0.8)], 80)

@@ -36,7 +36,7 @@ hold = "left_option"
 [layer.media.zone.brightness]
 kind = "slider"
 rect = [0.0, 0.0, 0.1, 1.0]
-controls = "brightness"     # volume, brightness, scroll, zoom or keys
+controls = "brightness"     # volume, brightness, scroll, zoom, tabs or keys
 step = 0.02                 # how much one tick changes: 0.02 is 2 %
 
 # Right edge.

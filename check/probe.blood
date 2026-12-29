@@ -37,6 +37,7 @@ impl bloodpad.session.OrderSink for Reporter {
                 s.slid.with { n => n.store(zone.zone, .Relaxed) }
                 s.wire.send(.Said(.Slid { zone: zone_name(engine, zone), control, steps, step }))
             },
+            .SlideEnded { .. } => {},
             .HapticTick => s.wire.send(.Said(.Tick)),
             .Pressed { zone, action, how: _ } => s.wire.send(.Said(.Pressed { zone: zone_name(engine, zone), action: action.clone() })),
             .StrokeStarted { zone, at: _ } => {

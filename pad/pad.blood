@@ -83,7 +83,7 @@ pub struct SliderOptions {
     pub ticks: bool = true,
 }
 
-/// The same for a slider that presses keys. `step` is the part of its length for one press.
+/// The same for a slider that presses keys or goes through tabs. `step` is the part of its length for one press.
 @derive(Copy)
 pub struct KeySliderOptions {
     pub fingers: u64 = 1,
@@ -107,6 +107,10 @@ pub fn Layer.slider(mut l: Layer, controls: str, r: bloodpad.core.Rect, o: Slide
         l.desk.mistakes.push("${l.layer.name}: a slider for \"keys\" has to say which ones. Use key_slider.")
         return
     }
+    if known is .Some(.Tabs) {
+        l.desk.mistakes.push("${l.layer.name}: a slider for \"tabs\" needs a name. Use tab_slider.")
+        return
+    }
     if known is .None { l.desk.mistakes.push("${l.layer.name}: a slider can't control \"$controls\". Use volume, brightness, scroll or zoom.") }
     l.layer.zones.push(bloodpad.core.Zone {
         name: controls.clone(), kind: .Slider, rect: r, controls: known, fingers: o.fingers, press: o.press,
@@ -119,6 +123,14 @@ pub fn Layer.key_slider(mut l: Layer, name: str, r: bloodpad.core.Rect, up: str,
     l.layer.zones.push(bloodpad.core.Zone {
         name: name.clone(), kind: .Slider, rect: r, controls: .Some(.Keys), up: .Some(up.clone()), down: .Some(down.clone()), fingers: o.fingers,
         press: o.press, step: o.step, sensitivity: o.sensitivity, fine: o.fine, reverse: o.reverse, ticks: o.ticks,
+    })
+}
+
+/// A slider that goes through the tabs of the app in front: to the next one for every step up or right, back for every step down or left.
+pub fn Layer.tab_slider(mut l: Layer, name: str, r: bloodpad.core.Rect, o: KeySliderOptions = KeySliderOptions {}) {
+    l.layer.zones.push(bloodpad.core.Zone {
+        name: name.clone(), kind: .Slider, rect: r, controls: .Some(.Tabs), fingers: o.fingers, press: o.press, step: o.step,
+        sensitivity: o.sensitivity, fine: o.fine, reverse: o.reverse, ticks: o.ticks,
     })
 }
 

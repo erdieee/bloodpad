@@ -52,7 +52,7 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
 
             // Everything a zone can have, and a mistake with it.
             let area = "        media.draw_area("
-            let rich = default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n        media.shape(\"line_down\") { ctx => ctx.mac(\"dark_mode\") }\n$area")
+            let rich = default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.tab_slider(\"tabs\", rect(0.2, 0.0, 0.6, 0.1), .{ reverse: true })\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n        media.shape(\"line_down\") { ctx => ctx.mac(\"dark_mode\") }\n$area")
                 .replace("it.wait(400)", "it.run(window(\"center_third\"))\n        it.run(mac(\"screenshot\"))\n        it.if_app(\"com.apple.Notes\", mac(\"lock_screen\"))")
                 .replace("        safari.remove(\"next\")", "        safari.long_press(\"play_pause\") { ctx => ctx.text(\"hi\") }\n        safari.remove(\"next\")")
             write(f, CONFIG_BLOOD, rich)
@@ -62,6 +62,7 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
             }
             let zones = got.layers[0].zones.clone()
             assert zones.any({ z => z.name == "seek" && z.controls == .Some(.Keys) && z.up == .Some("right") && z.down == .Some("left") && z.step == 0.1 && !z.fine })
+            assert zones.any({ z => z.name == "tabs" && z.controls == .Some(.Tabs) && z.up is .None && z.down is .None && z.step == 0.05 && !z.fine && z.reverse })
             assert zones.any({ z => z.name == "next" && z.double == .Some(.Callback("left_option/double/next")) && z.long == .Some(.Media(.Mute)) })
             assert got.layers[0].shapes.any({ s => s.shape == "caret" && s.action == .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 } })
             assert got.layers[0].shapes.any({ s => s.shape == "line_down" && s.action == .Mac(.DarkMode) })
@@ -75,6 +76,8 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
 
             write(f, CONFIG_BLOOD, rich.replace("ctx.mac(\"dark_mode\")", "ctx.mac(\"dark\")"))
             assert notes_say(live, "\"dark\" is not a mac action")
+            write(f, CONFIG_BLOOD, rich.replace("media.tab_slider(\"tabs\", ", "media.slider(\"tabs\", "))
+            assert notes_say(live, "Use tab_slider")
             for (from, to) in [("mac(\"screenshot\")", "mac(\"screen_shot\")"), ("mac(\"lock_screen\")", "mac(\"lock\")")] {
                 write(f, CONFIG_BLOOD, rich.replace(from, to))
                 assert notes_say(live, "new_note: ${part_of(to, "(", ")")} is not a mac action.")

@@ -414,7 +414,7 @@ pub fn change_zone(text: str, at: ZoneAt, z: bloodpad.core.Zone) -> str fails { 
     let (i, k) = zone_at(want, at)?
     let old = want.layers[i].zones[k].clone()
     let (have, plain) = (fields(as_change(old)), plain_fields(z))
-    if z.kind is .Slider && (old.controls is .Some(.Keys)) != (z.controls is .Some(.Keys)) {
+    if z.kind is .Slider && old.presses_keys() != z.presses_keys() {
         // What `step` and `fine` are without a line of their own is about to change, so they get one.
         for f in mut have { if f.key == "step" || f.key == "fine" { f.value = "" } }
         plain = [f.clone() for f in plain if f.key != "step" && f.key != "fine"]

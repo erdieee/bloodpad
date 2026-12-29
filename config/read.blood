@@ -22,7 +22,7 @@ priv const SLIDER_ONLY: [str; 8] = ["controls", "up", "down", "step", "sensitivi
 priv const BUTTON_ONLY: [str; 2] = ["double", "long"]
 priv const KINDS: [str; 3] = ["slider", "button", "draw"]
 priv const PRESSES: [str; 3] = ["any", "light", "firm"]
-priv const CONTROLS: [str; 5] = ["volume", "brightness", "scroll", "zoom", "keys"]
+priv const CONTROLS: [str; 6] = ["volume", "brightness", "scroll", "zoom", "keys", "tabs"]
 /// In percent.
 priv const OWN_PLACE: [str; 4] = ["x", "y", "width", "height"]
 priv const MEDIA: [str; 6] = ["previous", "play_pause", "next", "mute", "volume_up", "volume_down"]

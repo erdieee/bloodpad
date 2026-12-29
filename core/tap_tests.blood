@@ -110,7 +110,7 @@ test "whatever else happens first sends the waiting tap before it" {
     tap(mut r, 0.2, 0.2)
     for y in [0.2f64, 0.3, 0.5] { frame(mut r, [finger(1, 0.95, y)]) }
     frame(mut r, [])
-    assert kinds(mut r) == "press slide"
+    assert kinds(mut r) == "press slide slide_end"
     tap(mut r, 0.2, 0.2)
     slide_to(mut r, 1, point(0.4, 0.6), point(0.4, 0.9), 12)
     assert kinds(mut r).starts_with("press stroke point")
