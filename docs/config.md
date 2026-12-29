@@ -156,7 +156,7 @@ controls = "apps"
   If the app in front has no such icon, the row begins with the app you used last, and one step chooses it.
 - A row of icons shows which app is chosen. It also comes when `overlay` or `cards` is `false` in [settings.toml](#settingstoml), because you
   can't use the slider without it.
-- Lift the finger or let go of the key, and the chosen app comes to the front. Go back to the first icon, or press any other key, and nothing changes.
+- Lift the finger or let go of the key, and the chosen app comes to the front. Go back to where you began, or press any other key, and nothing changes.
 - Bloodpad never starts an app this way. If the app has quit meanwhile, nothing happens.
 
 Zones may overlap. A button can share its place with a slider or a drawing area: a tap or a firm press is for the button, a movement for the other one.
@@ -196,7 +196,8 @@ So do nine capital letters: `letter_c`, `letter_l`, `letter_m`, `letter_n`, `let
 one stroke, without lifting the finger. For O, use `circle`.
 
 - **C** starts at the top. Leave it clearly open: a C that is nearly closed is a circle, and the default pad uses the circle.
-- **M and N** may start at the bottom, or with a stroke down and up again.
+- **M and N** may start at the bottom, or with a stroke down and up again. Begin inside the drawing area: in the bottom row of the default pad, the
+  same movement switches apps.
 - **U** ends at the top, without a last stroke down.
 
 Some shapes look alike. If a layer uses two of them, Bloodpad may take one for the other, or do nothing. So don't use `letter_v` and `check` in the same

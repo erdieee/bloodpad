@@ -106,7 +106,7 @@ Hold the **left ⌥ (Option) key**. The pointer stands still, and the trackpad d
 </p>
 
 **To switch apps**, slide along the bottom row. A row of icons shows your open apps, the one you used last next to the one in front. Lift the finger, and
-the chosen app comes to the front. If you don't want to switch after all, slide back to the first icon, or press any other key. A tap in the same place
+the chosen app comes to the front. If you don't want to switch after all, slide back to where you began, or press any other key. A tap in the same place
 still takes a screenshot. If you had Bloodpad before, your pad stays as it is: add a slider, and choose **Switch apps** for it.
 **Tabs** in the same list goes through the tabs of the app in front.
 
@@ -230,6 +230,7 @@ screen can't be moved, and the macro stops there. To make your own, click **New 
 
 The letters C, L, M, N, S, U, V, W and Z work at once, like the circle and the check mark. Write a capital letter in one stroke, without lifting your
 finger. To use one, open **Shapes**, click **Use a shape** and choose **Letter C**, **Letter L** and so on.
+Begin inside the drawing area: in the bottom row of the default pad, the same movement switches apps.
 
 V looks a lot like a check mark. If a pad uses both, Bloodpad may take one for the other, or do nothing. The settings window warns you about that.
 
