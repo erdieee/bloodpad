@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/erdieee/bloodpad.svg)](https://bloodpkg.org/pkg/erdieee/bloodpad/)
+
 <p align="center">
   <img src="assets/logo/header.svg" width="760" alt="Bloodpad">
 </p>
