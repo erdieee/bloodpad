@@ -19,11 +19,15 @@ pub struct Session<S> {
     priv result: Option<bloodpad.core.StrokeResult>,
     /// The end of the last hold has not been handed over yet, for want of room.
     priv owes_end: bool,
-    /// The slides through the apps that go on now: their zones and numbers. At most one for each finger.
-    priv app_slides: Vec<(bloodpad.core.ZoneId, u64)>,
+    /// The slides through the apps that go on now. At most one for each finger.
+    priv app_slides: Vec<AppsNow>,
     /// The number of the last one.
     priv last_app_slide: u64,
 }
+
+/// A slide through the apps. Once a step of it was lost, nobody knows which app the user means, so it is no longer `whole` and chooses none.
+@derive(Copy)
+priv struct AppsNow { zone: bloodpad.core.ZoneId, number: u64, whole: bool = true }
 
 /// What the picture needs beside the engine's own live state.
 priv struct Shown {
@@ -100,18 +104,20 @@ priv fn Session.pay_end<S: ?Discard + OrderSink>(mut s: Session<S>, at_ns: u64) 
     !s.owes_end
 }
 
-/// Hands over an order that belongs to a hold: not before the end of the last one. If there is no room, it is lost.
-priv fn Session.hand_over<S: ?Discard + OrderSink>(mut s: Session<S>, move order: Order, at_ns: u64) {
-    if !s.pay_end(at_ns) || !s.sink.offer(move order) { s.shown.lost = s.shown.lost.wrapping_add(1) }
+/// Hands over an order that belongs to a hold: not before the end of the last one. If there is no room, it is lost, and this is false.
+priv fn Session.hand_over<S: ?Discard + OrderSink>(mut s: Session<S>, move order: Order, at_ns: u64) -> bool {
+    if s.pay_end(at_ns) && s.sink.offer(move order) { return true }
+    s.shown.lost = s.shown.lost.wrapping_add(1)
+    false
 }
 
 /// The number of the slide through the apps that goes on in `zone`, a new one if there is none. Numbers only grow, also from one session to the
 /// next, because the time is in them.
 priv fn Session.app_slide<S: ?Discard + OrderSink>(mut s: Session<S>, zone: bloodpad.core.ZoneId, at_ns: u64) -> u64 {
-    for (there, slide) in s.app_slides { if there == zone { return slide } }
+    for x in s.app_slides { if x.zone == zone { return x.number } }
     s.last_app_slide = std.num.max(s.last_app_slide.saturating_add(1), at_ns)
     // There are never more slides than fingers.
-    if s.app_slides.len() < bloodpad.core.MOST_CONTACTS { s.app_slides.push((zone, s.last_app_slide)) }
+    if s.app_slides.len() < bloodpad.core.MOST_CONTACTS { s.app_slides.push(AppsNow { zone, number: s.last_app_slide }) }
     s.last_app_slide
 }
 
@@ -152,13 +158,15 @@ priv fn Session.step<S: ?Discard + OrderSink>(mut s: Session<S>, move event: blo
                     order = .SlideKeys { zone, up, down, steps, at_ns }
                 }
                 if control is .Apps { order = .SlideApps { slide: s.app_slide(zone, at_ns), steps, at_ns } }
-                s.hand_over(move order, at_ns)
+                if !s.hand_over(move order, at_ns) && control is .Apps {
+                    for x in mut s.app_slides { if x.zone == zone { x.whole = false } }
+                }
             },
             // For the other sliders every step was handed over already, so there is nothing left to do.
-            .SlideEnded { zone, chosen } => if s.app_slides.find_index({ x => x.0 == zone }) is .Some(i) {
-                let slide = s.app_slides[i].1
+            .SlideEnded { zone, chosen } => if s.app_slides.find_index({ x => x.zone == zone }) is .Some(i) {
+                let AppsNow { number, whole, .. } = s.app_slides[i]
                 let _ = try s.app_slides.remove(i)
-                s.hand_over(.AppsEnded { slide, chosen, at_ns }, at_ns)
+                let _ = s.hand_over(.AppsEnded { slide: number, chosen: chosen && whole, at_ns }, at_ns)
             },
             .HapticTick => {
                 let id = bloodpad.platform.tick_for(s.ready.haptics)
@@ -236,7 +244,7 @@ priv fn Session.publish<S: ?Discard + OrderSink>(mut s: Session<S>) {
     if s.box.live.layer is .None { s.shown.app = s.front_app.0 }
     let shown = s.shown
     let app_slide: u64 = 0
-    for (_, slide) in s.app_slides { app_slide = std.num.max(app_slide, slide) }
+    for x in s.app_slides { app_slide = std.num.max(app_slide, x.number) }
     s.board.with { b =>
         b.revision.store(s.ready.revision, .SeqCst)
         b.app.store(shown.app, .SeqCst)

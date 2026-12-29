@@ -674,3 +674,26 @@ test "a run that ends in the middle of a slide leaves none in the picture" {
     assert remote.look(mut picture) && picture.app_slide == 0
     Remote.close(move remote)
 }
+
+test "a slide through the apps that lost a step chooses none, and the next one does again" {
+    for (lost, chosen) in [(true, false), (false, true)] {
+        let r = rig_with(Setup { layout: apps_layout(), pressure: .Force }, 1000)
+        keys(mut r, [.RightCmd])
+        // On to older apps, and all the way back. Those last steps are lost, and then there is room again.
+        trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], false)
+        assert orders(mut r).len() > 3 && look(mut r)
+        let number = r.picture.app_slide
+        r.s.sink.room = if lost { 0 } else { 1000 }
+        trace_path(mut r, [(0.95, 0.2), (0.95, 0.9)], false)
+        r.s.sink.room = 1000
+        assert look(mut r) && (r.picture.lost > 0) == lost
+        let _ = orders(mut r)
+        touch(mut r, [])
+        assert orders(mut r) == ["apps #$number over $chosen"]
+        // The loss belongs to that slide only.
+        trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], true)
+        let next = orders(mut r)
+        assert next[next.len() - 1].ends_with(" over true") && number_in(next[next.len() - 1]) > number
+        end(move r)
+    }
+}
