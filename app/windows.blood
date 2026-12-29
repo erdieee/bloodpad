@@ -64,7 +64,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     }
     if s.overlay_open {
         sh.window_with(.Overlay, "Bloodpad overlay", ui.app.WindowSpec {
-            kind: .OverlayHud { size: ui.app.Size.new(OVERLAY_W, OVERLAY_H), origin: s.overlay_at, ignores_mouse: true, visible: s.settings.overlay && s.overlay.card is .Some(_) && s.overlay_at is .Some(_) },
+            kind: .OverlayHud { size: ui.app.Size.new(OVERLAY_W, OVERLAY_H), origin: s.overlay_at, ignores_mouse: true, visible: s.may_pop_up() && s.overlay.card is .Some(_) && s.overlay_at is .Some(_) },
         })
     }
 }

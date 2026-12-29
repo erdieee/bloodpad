@@ -95,6 +95,18 @@ pub struct KeySliderOptions {
     pub ticks: bool = true,
 }
 
+/// The same for a slider that switches apps. `step` is the part of its length for one app.
+@derive(Copy)
+pub struct AppSliderOptions {
+    pub fingers: u64 = 1,
+    pub press: bloodpad.core.Press = .Any,
+    pub step: f64 = 0.1,
+    pub sensitivity: f64 = 1.0,
+    pub fine: bool = false,
+    pub reverse: bool = false,
+    pub ticks: bool = true,
+}
+
 @derive(Copy)
 pub struct ButtonOptions { pub fingers: u64 = 1, pub press: bloodpad.core.Press = .Any }
 
@@ -109,6 +121,10 @@ pub fn Layer.slider(mut l: Layer, controls: str, r: bloodpad.core.Rect, o: Slide
     }
     if known is .Some(.Tabs) {
         l.desk.mistakes.push("${l.layer.name}: a slider for \"tabs\" needs a name. Use tab_slider.")
+        return
+    }
+    if known is .Some(.Apps) {
+        l.desk.mistakes.push("${l.layer.name}: a slider for \"apps\" needs a name. Use app_slider.")
         return
     }
     if known is .None { l.desk.mistakes.push("${l.layer.name}: a slider can't control \"$controls\". Use volume, brightness, scroll or zoom.") }
@@ -130,6 +146,15 @@ pub fn Layer.key_slider(mut l: Layer, name: str, r: bloodpad.core.Rect, up: str,
 pub fn Layer.tab_slider(mut l: Layer, name: str, r: bloodpad.core.Rect, o: KeySliderOptions = KeySliderOptions {}) {
     l.layer.zones.push(bloodpad.core.Zone {
         name: name.clone(), kind: .Slider, rect: r, controls: .Some(.Tabs), fingers: o.fingers, press: o.press, step: o.step,
+        sensitivity: o.sensitivity, fine: o.fine, reverse: o.reverse, ticks: o.ticks,
+    })
+}
+
+/// A slider that goes through the open apps, the one used last first: on for every step up or right, back for every step down or left. The chosen app
+/// comes to the front when the finger lifts or the hold key goes up.
+pub fn Layer.app_slider(mut l: Layer, name: str, r: bloodpad.core.Rect, o: AppSliderOptions = AppSliderOptions {}) {
+    l.layer.zones.push(bloodpad.core.Zone {
+        name: name.clone(), kind: .Slider, rect: r, controls: .Some(.Apps), fingers: o.fingers, press: o.press, step: o.step,
         sensitivity: o.sensitivity, fine: o.fine, reverse: o.reverse, ticks: o.ticks,
     })
 }

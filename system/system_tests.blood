@@ -288,3 +288,17 @@ test "the command line" {
     ]
     for bad in all { assert parse_args(bad) is .None }
 }
+
+test "a process is there or not, and the apps with windows come in their order" {
+    provide { Ax, Cf, Events } {
+        assert is_there(Ax.own_pid()) && !is_there(0) && !is_there(-1) && !is_there(std.i32.MAX)
+        // It only reads. How many keys were pressed can't be known here, but it never gets less.
+        let before = Events.counter(HID_SOURCE, KEY_DOWN)
+        assert Events.counter(HID_SOURCE, KEY_DOWN).wrapping_sub(before) < 100
+        let pids = window_apps()
+        for i in 0..pids.len() { assert pids[i] > 0 && [p for p in pids if p == pids[i]].len() == 1 }
+    }
+    let at = bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    let all = [(5i32, 25i64), (3, 0), (4, 0), (3, 0), (6, -20), (4, 3), (2, 0)]
+    assert apps_in([Shown { pid, layer, frame: at } for (pid, layer) in all]) == [3, 4, 2] && apps_in([]).is_empty()
+}

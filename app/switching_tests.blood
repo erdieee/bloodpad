@@ -1,0 +1,526 @@
+/// Switching apps: the list, the slide through it, the row of icons, and the way from a finger to the app that comes to the front.
+namespace bloodpad.app
+
+priv fn an_app(name: str, pid: i32) -> OpenApp { OpenApp { name: name.clone(), path: "/Applications/$name.app", pid } }
+
+priv fn names_of(apps: Vec<OpenApp>) -> str { std.text.join([a.name.clone() for a in apps], " ") }
+
+priv fn list_of(w: Works) -> str { names_of(w.switcher.with({ mut x => x.now.clone() })) }
+
+/// Four apps, A in front. C has the next window, then A and B; D has none.
+priv fn four() -> Pretend {
+    Pretend { apps: [an_app("A", 1), an_app("B", 2), an_app("C", 3), an_app("D", 4)], front_path: "/Applications/A.app", windows: [3, 1, 2, 3, 77] }
+}
+
+/// `body` with everything but the tasks.
+priv fn on_works(body: (Works, mut State, mut Link, Shared<Mutex<Pretend>>) -> ()) needs { std.sys.Host } {
+    let ran = false
+    with_state { mut s =>
+        let w = Works.new(s, s.folder.path, s.folder.path, bloodpad.config.Surroundings.read())
+        let l = Link.new()
+        let mac = Shared.new_mutex(four())
+        body(w, mut s, mut l, mac)
+        Shared.release_mutex(move mac)
+        Link.close(move l)
+        w.close()
+        ran = true
+    }
+    assert ran
+}
+
+/// What macOS announces, as the main thread takes it.
+priv fn hear(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, tag: i64) needs { std.sys.Clock, std.sys.Fs } {
+    provide { DemoDesktop(mac.share()) } { let _ = s.catch_up(w, mut l, 1u64 << tag.to_u64(), std.sys.Clock.now()) }
+}
+
+priv fn to_front(mac: Shared<Mutex<Pretend>>, name: str) { mac.with_mutex { mut m => m.front_path = "/Applications/$name.app" } }
+
+test "the apps are in the order of their windows at the start, then in the order in which they come to the front" {
+    provide { std.sys.Host } {
+        on_works { w, mut s, mut l, mac =>
+            provide { DemoDesktop(mac.share()) } { s.start(w, l) }
+            // The one in front, even if another window lies above. An app without a window comes last.
+            assert list_of(w) == "A C B D"
+            to_front(mac, "D")
+            hear(w, mut s, mut l, mac, FRONT)
+            assert list_of(w) == "D A C B"
+            to_front(mac, "C")
+            hear(w, mut s, mut l, mac, FRONT)
+            assert list_of(w) == "C D A B"
+            // One starts, and isn't in front yet.
+            mac.with_mutex { mut m => m.apps.push(an_app("E", 5)) }
+            hear(w, mut s, mut l, mac, APPS)
+            assert list_of(w) == "C D A B E"
+            // Two quit, and one of them comes back as another process.
+            mac.with_mutex { mut m => m.apps = [a.clone() for a in m.apps if a.pid != 4 && a.pid != 1] }
+            hear(w, mut s, mut l, mac, APPS)
+            assert list_of(w) == "C B E"
+            mac.with_mutex { mut m => m.apps.push(an_app("A", 9)) }
+            hear(w, mut s, mut l, mac, APPS)
+            assert list_of(w) == "C B E A" && w.switcher.with({ mut x => x.now[3].pid }) == 9
+            // An app without an icon in the Dock is in front: nothing moves, and it isn't in the list.
+            to_front(mac, "Agent")
+            hear(w, mut s, mut l, mac, FRONT)
+            assert list_of(w) == "C B E A"
+            // The displays have nothing to do with it.
+            to_front(mac, "B")
+            hear(w, mut s, mut l, mac, DESK)
+            assert list_of(w) == "C B E A"
+        }
+    }
+    // Each path once, also when an app runs twice.
+    let twice: Vec<OpenApp> = [an_app("A", 1), an_app("B", 2), an_app("A", 3)]
+    assert names_of(in_new_order([], twice, "/Applications/B.app")) == "B A" && in_new_order(twice, [], "/Applications/A.app").is_empty()
+}
+
+/// The place of the slide, or 99 without one.
+priv fn place_of(w: Works) -> u64 { if w.app_slide() is .Some(x) { x.at } else { 99 } }
+
+priv fn chosen_at_end(w: Works, id: u64, chosen: bool = true, keys: u32 = 7) -> str { if w.end_app_slide(id, chosen, keys) is .Some(a) { a.name.clone() } else { "" } }
+
+test "a slide goes through its own copy of the list, stops at both ends, and the first place means no change" {
+    provide { std.sys.Host } {
+        on_works { w, mut s, mut l, mac =>
+            provide { DemoDesktop(mac.share()) } { w.start_apps() }
+            assert w.app_slide() is .None && chosen_at_end(w, 1) == ""
+            w.slide_apps(10, 1, 7)
+            assert place_of(w) == 1
+            // Below the finger nothing moves, whatever the Mac does.
+            to_front(mac, "D")
+            hear(w, mut s, mut l, mac, FRONT)
+            assert list_of(w) == "D A C B" && w.app_slide() is .Some(x) && names_of(x.apps) == "A C B D" && x.at == 1
+            // Both ends hold, also for many steps at once, and a step back counts at once.
+            for (steps, at) in [(9i64, 3u64), (1, 3), (-1, 2), (-9, 0), (-1, 0), (1, 1), (std.i64.MIN, 0), (std.i64.MAX, 3), (0, 3)] {
+                w.slide_apps(10, steps, 7)
+                assert place_of(w) == at
+            }
+            w.slide_apps(10, -1, 7)
+            assert chosen_at_end(w, 10) == "B" && w.app_slide() is .None
+            // The same end again, or late steps of that slide, do nothing.
+            assert chosen_at_end(w, 10) == ""
+            w.slide_apps(10, 2, 7)
+            assert w.app_slide() is .None && chosen_at_end(w, 10) == ""
+            // The next one begins with the new order. Back at the first place, or there all the time: no change.
+            w.slide_apps(11, 2, 7)
+            assert w.app_slide() is .Some(x) && names_of(x.apps) == "D A C B"
+            w.slide_apps(11, -2, 7)
+            assert chosen_at_end(w, 11) == ""
+            w.slide_apps(12, -1, 7)
+            assert place_of(w) == 0 && chosen_at_end(w, 12) == ""
+        }
+    }
+}
+
+test "nothing is switched without a choice, after another key, or when the app has quit" {
+    provide { std.sys.Host } {
+        on_works { w, mut s, mut l, mac =>
+            provide { DemoDesktop(mac.share()) } { w.start_apps() }
+            w.slide_apps(1, 1, 7)
+            assert chosen_at_end(w, 1, false) == ""
+            // A key that the engine hasn't heard of yet. Keys from before the slide don't count, and the count may start again at 0.
+            w.slide_apps(2, 1, 7)
+            assert chosen_at_end(w, 2, true, 8) == ""
+            w.slide_apps(3, 1, std.u32.MAX)
+            w.slide_apps(3, 1, 0)
+            assert chosen_at_end(w, 3, true, 0) == ""
+            w.slide_apps(4, 1, 8)
+            assert chosen_at_end(w, 4, true, 8) == "C"
+            // It quit below the finger, and it came back with another process.
+            w.slide_apps(5, 1, 7)
+            mac.with_mutex { mut m => m.apps = [a.clone() for a in m.apps if a.pid != 3] }
+            hear(w, mut s, mut l, mac, APPS)
+            assert chosen_at_end(w, 5) == ""
+            w.slide_apps(6, 1, 7)
+            mac.with_mutex { mut m => m.apps = [an_app("A", 1), an_app("B", 22), an_app("D", 4)] }
+            hear(w, mut s, mut l, mac, APPS)
+            assert w.end_app_slide(6, true, 7) == .Some(an_app("B", 22))
+            // The hold ended, or Bloodpad was turned off, and the end of the slide never came.
+            for by_halt in [false, true] {
+                w.slide_apps(if by_halt { 8 } else { 7 }, 1, 7)
+                assert place_of(w) == 1
+                if by_halt { w.halt() } else { w.drop_app_slide() }
+                assert w.app_slide() is .None && chosen_at_end(w, 7) == "" && chosen_at_end(w, 8) == ""
+            }
+        }
+    }
+}
+
+test "a lost end switches nothing, and of two slides the newest has the list" {
+    provide { std.sys.Host } {
+        on_works { w, _, _, mac =>
+            provide { DemoDesktop(mac.share()) } { w.start_apps() }
+            // The end of the first one was lost. The next one starts at the first place.
+            w.slide_apps(1, 3, 7)
+            w.slide_apps(2, 1, 7)
+            assert w.app_slide() is .Some(x) && x.id == 2 && x.at == 1
+            // Two fingers. The older slide moves nothing, and its end changes nothing.
+            w.slide_apps(1, 2, 7)
+            assert place_of(w) == 1 && chosen_at_end(w, 1) == "" && place_of(w) == 1
+            assert chosen_at_end(w, 2) == "C"
+            w.slide_apps(1, 1, 7)
+            assert w.app_slide() is .None
+            // Both ends in one step, the newer one first.
+            w.slide_apps(3, 1, 7)
+            w.slide_apps(4, 2, 7)
+            assert chosen_at_end(w, 4) == "B" && chosen_at_end(w, 3) == ""
+        }
+    }
+}
+
+test "with no app or a single one there is nothing to switch to" {
+    provide { std.sys.Host } {
+        on_works { w, _, _, mac =>
+            for count in 0..2u64 {
+                mac.with_mutex { mut m => m.apps.truncate(count) }
+                mac.with_mutex { mut m => if count == 1 { m.apps = [an_app("A", 1)] } }
+                provide { DemoDesktop(mac.share()) } { w.renew_apps() }
+                w.slide_apps(count + 1, 5, 7)
+                w.slide_apps(count + 1, -2, 7)
+                w.slide_apps(count + 1, 1, 7)
+                assert w.app_slide() is .Some(x) && x.apps.len() == count && x.at == 0 && chosen_at_end(w, count + 1) == ""
+            }
+        }
+    }
+}
+
+priv fn a_slide(id: u64, count: u64, at: u64) -> AppSlide { AppSlide { id, apps: open_apps(count), at } }
+
+test "the row of apps stays while the finger rests, comes without popups too, and goes soon after the slide" {
+    for p in [bloodpad.config.Settings {}, bloodpad.config.Settings { overlay: false }, bloodpad.config.Settings { cards: false }, bloodpad.config.Settings { overlay: false, cards: false, map: false }] {
+        let n = Now {}
+        let o = Overlay {}
+        open_layer(mut n)
+        if n.layer is .Some(l) {
+            let own = l.clone()
+            own.zones[0].controls = .Some(.Apps)
+            n.layer = .Some(move own)
+        }
+        n.touches = [finger(0)]
+        o.follow(n, p, at_ms(0))
+        // Not before the first step.
+        assert o.card is .None
+        n.switching = .Some(a_slide(5, 4, 1))
+        n.app_slide = 5
+        for ms in [16u64, 900, 1000, 5000, 9000] {
+            o.follow(n, p, at_ms(ms))
+            assert o.card == .Some(.Apps { apps: open_apps(4), at: 1 }) && o.is_busy(n)
+        }
+        n.switching = .Some(a_slide(5, 4, 2))
+        o.follow(n, p, at_ms(9016))
+        assert o.card == .Some(.Apps { apps: open_apps(4), at: 2 })
+        // The slide is over, whatever ended it. The order with its end may be lost.
+        n.app_slide = 0
+        n.touches = []
+        n.layer = .None
+        o.follow(n, p, at_ms(9100))
+        assert o.card is .Some(.Apps { .. })
+        o.follow(n, p, at_ms(9016 + 300))
+        assert o.card is .None && !o.is_busy(n)
+        // A new slide whose steps haven't come: nothing of the old one.
+        n.app_slide = 6
+        o.follow(n, p, at_ms(9400))
+        assert o.card is .None
+        // Nothing may be on the screen for a picture.
+        n.switching = .Some(a_slide(6, 4, 1))
+        o.quiet = true
+        o.follow(n, p, at_ms(9416))
+        assert o.card is .None
+    }
+}
+
+test "a line of text waits for the row of apps, and without popups the row is all there is" {
+    let n = Now { switching: .Some(a_slide(5, 4, 1)), app_slide: 5 }
+    let o = Overlay { late: "Microphone off" }
+    o.follow(n, bloodpad.config.Settings {}, at_ms(0))
+    assert o.card is .Some(.Apps { .. })
+    n.app_slide = 0
+    o.follow(n, bloodpad.config.Settings {}, at_ms(16))
+    assert o.card == .Some(.Note("Microphone off"))
+    o.follow(n, bloodpad.config.Settings { overlay: false }, at_ms(32))
+    assert o.card is .None
+}
+
+test "the chosen app is always among those that are shown" {
+    for count in 0..40u64 {
+        for at in 0..std.num.max(count, 1) {
+            let (first, shown) = shown_apps(count, at)
+            assert first + shown <= count && shown == std.num.min(count, 7) && (count == 0 || (at >= first && at < first + shown))
+            // In the middle, if there are enough on both sides.
+            if count > 7 && at >= 3 && at + 4 <= count { assert at - first == 3 }
+        }
+    }
+}
+
+test "the row says the name of the chosen app, and a long name is cut" {
+    let long = "The Very Long Name of an App That Nobody Can Read in One Line"
+    assert cut_to("Safari", 200.0) == "Safari" && cut_to("", 200.0) == ""
+    let cut = cut_to(long, 200.0)
+    assert cut.ends_with("…") && long.starts_with(cut.replace("…", "")) && cut.len() > 15 && cut.len() < 40
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            for name in ["overlay-switch", "overlay-switch-many", "overlay-switch-last", "overlay-switch-one"] {
+                s.pose(name)
+                let .Some(.Apps { apps, at }) = s.overlay.card else {
+                    assert false
+                    return
+                }
+                let w = ui.Scene.open<Msg>(1024, OVERLAY_W, OVERLAY_H)
+                let sh = ui.FakeShell {}
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_overlay)
+                let card = ui.key("root").child("card")
+                assert w.a11y.speak(card.child("name")).contains(apps[at].name)
+                assert w.rect_of(card) is .Some(r) && r.x >= 0.0 && r.x + r.w <= OVERLAY_W && r.y >= 0.0 && r.y + r.h <= OVERLAY_H
+            }
+        }
+    }
+}
+
+/// No fingers but those of the test.
+priv layer NoEngine: Engine { fn run(w: Works) {} }
+
+@derive(Copy)
+priv enum Way { Lifts, KeyUp, BackAndForth, Cancels, Quits, SneakyKey, Taps, NoPopups }
+
+/// The whole app but for its windows, with the default pad and a session that the test feeds.
+priv fn with_fingers(way: Way) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let made = try std.r#test.TempDir.with_prefix("bloodpad")
+    let .Ok(dir) = move made else {
+        assert false
+        return
+    }
+    if a_folder(dir.path()) is .Some(folder) {
+        let s = State.open(move folder)
+        s.welcomed = true
+        if way is .NoPopups { s.settings.overlay = false }
+        let w = Works.new(s, std.path.join(dir.path(), "cache"), dir.path(), bloodpad.config.Surroundings.read())
+        let mac = Shared.new_mutex(four())
+        let calls = Shared.new_mutex(Calls {})
+        provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), NoEngine, bloodpad.actions.Callbacks.None } { feed(w, mut s, mac, way) }
+        Shared.release_mutex(move calls)
+        Shared.release_mutex(move mac)
+        w.close()
+    } else { assert false }
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn feed(w: Works, mut s: State, mac: Shared<Mutex<Pretend>>, way: Way) needs {
+    Alarm, Desktop, Engine, bloodpad.actions.Callbacks, bloodpad.actions.System, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+} {
+    let l = Link.new()
+    defer Link.close(move l)
+    w.run() { =>
+        s.start(w, l)
+        let p = Player { session: w.connect() }
+        // The main thread takes the session over.
+        let _ = follow(w, mut s, mut l, 60, { _ => false })
+        match way {
+            .Lifts | .NoPopups => check_lifts(w, mut s, mut l, mac, mut p),
+            .KeyUp => check_key_up(w, mut s, mut l, mac, mut p),
+            .BackAndForth => check_back_and_forth(w, mut s, mut l, mac, mut p),
+            .Cancels => check_cancels(w, mut s, mut l, mac, mut p),
+            .Quits => check_quits(w, mut s, mut l, mac, mut p),
+            .SneakyKey => check_sneaky_key(w, mut s, mut l, mac, mut p),
+            .Taps => check_taps(w, mut s, mut l, mac, mut p),
+        }
+        let Player { session, .. } = move p
+        session.close()
+    }
+}
+
+/// The finger goes along the bottom row, over the buttons there, and stays down.
+priv fn go(mut p: Player, from: f64, to: f64) needs { std.sys.Clock } {
+    for k in 0..=12u64 {
+        touch_at(mut p, from + (to - from) * k.to_f64() / 12.0, 0.9, 90.0, true)
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+}
+
+priv fn lift(mut p: Player) needs { std.sys.Clock } { touch_at(mut p, 0.0, 0.0, 0.0, false) }
+
+/// Where in the row a finger is after this many apps, from 0.25 on: a tenth of its width each, and what the first movement costs.
+priv fn after_apps(count: u64) -> f64 { 0.25 + 0.08 * count.to_f64() + 0.055 }
+
+/// Whether the card shows the app with this name as the chosen one within a second, while the finger rests at `x`.
+priv fn shows(w: Works, mut s: State, mut l: Link, mut p: Player, x: f64, name: str) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..125u64 {
+        if rests(w, mut s, mut l, mut p, x) == name { return true }
+    }
+    false
+}
+
+/// One more frame of a finger that rests at `x`, as the trackpad sends them, and the chosen app on the card, or "".
+priv fn rests(w: Works, mut s: State, mut l: Link, mut p: Player, x: f64) -> str needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    touch_at(mut p, x, 0.9, 90.0, true)
+    let _ = s.catch_up(w, mut l, 0, std.sys.Clock.now())
+    std.sys.Clock.sleep(std.time.millis(8))
+    if s.overlay.card is .Some(.Apps { apps, at }) { apps[at].name.clone() } else { "" }
+}
+
+priv fn switched(mac: Shared<Mutex<Pretend>>) -> str {
+    mac.with_mutex { mut m => std.text.join([p.replace("/Applications/", "").replace(".app", "") for p in m.switched], " ") }
+}
+
+/// Whether the row goes, and no app comes to the front.
+priv fn ends_without(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>) -> bool needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let before = switched(mac)
+    follow(w, mut s, mut l, 1000, { s => !(s.overlay.card is .Some(.Apps { .. })) }) && w.app_slide() is .None && !follow(w, mut s, mut l, 100, { _ => switched(mac) != before })
+}
+
+priv fn check_lifts(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    hold(mut p, true)
+    go(mut p, 0.25, after_apps(2))
+    assert shows(w, mut s, mut l, mut p, after_apps(2), "B")
+    // It rests, longer than other cards stay.
+    let since = std.sys.Clock.now()
+    while std.sys.Clock.now() - since < 1100 * MS { assert rests(w, mut s, mut l, mut p, after_apps(2)) == "B" }
+    assert switched(mac) == ""
+    lift(mut p)
+    assert follow(w, mut s, mut l, 2000, { _ => switched(mac) == "B" })
+    assert follow(w, mut s, mut l, 1000, { s => s.overlay.card is .None && s.outcomes.len() == 1 })
+    assert s.outcomes[0].how is .Ok
+    assert s.trouble.is_empty()
+    hold(mut p, false)
+    // Back to the first one, and no app comes to the front.
+    hear(w, mut s, mut l, mac, FRONT)
+    hold(mut p, true)
+    go(mut p, 0.25, after_apps(2))
+    assert shows(w, mut s, mut l, mut p, after_apps(2), "C")
+    go(mut p, after_apps(2), 0.2)
+    assert shows(w, mut s, mut l, mut p, 0.2, "B")
+    lift(mut p)
+    assert ends_without(w, mut s, mut l, mac)
+    hold(mut p, false)
+}
+
+test "a slide along the bottom row of the default pad brings another app to the front when the finger lifts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.Lifts) }
+}
+
+test "without popups the row of apps still comes, and the slide switches" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.NoPopups) }
+}
+
+priv fn check_key_up(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    hold(mut p, true)
+    go(mut p, 0.25, after_apps(1))
+    assert shows(w, mut s, mut l, mut p, after_apps(1), "C")
+    hold(mut p, false)
+    assert follow(w, mut s, mut l, 2000, { _ => switched(mac) == "C" })
+    // The finger lifts later, and that is no second end.
+    lift(mut p)
+    assert ends_without(w, mut s, mut l, mac)
+}
+
+test "letting go of the key switches too, and only once" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.KeyUp) }
+}
+
+priv fn check_back_and_forth(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    let all = ""
+    for name in ["C", "A", "C", "A"] {
+        hold(mut p, true)
+        go(mut p, 0.25, after_apps(1))
+        assert shows(w, mut s, mut l, mut p, after_apps(1), name)
+        lift(mut p)
+        all = if all.is_empty() { name.clone() } else { "$all $name" }
+        assert follow(w, mut s, mut l, 2000, { _ => switched(mac) == all })
+        hold(mut p, false)
+        hear(w, mut s, mut l, mac, FRONT)
+    }
+}
+
+test "one step twice goes to another app and back again" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.BackAndForth) }
+}
+
+priv fn check_cancels(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    // Another key, another hold key, Off, panic, the lost end of a run, and everything that lets go of the pointer: a stall, sleep, the limits and more.
+    for i in 0..5 + bloodpad.core.Lease.REASONS.len() {
+        hold(mut p, true)
+        go(mut p, 0.25, after_apps(2))
+        assert shows(w, mut s, mut l, mut p, after_apps(2), "B")
+        let now = std.sys.Clock.now()
+        match i {
+            0 => { let _ = bloodpad.platform.Consumer.other_key(mut p.session, now) },
+            1 => { let _ = bloodpad.platform.Consumer.keys(mut p.session, bloodpad.platform.HoldSet.of([.LeftOption, .LeftShift]), now) },
+            2 => click_switch(w, mut s, mut l),
+            3 => w.panic(),
+            4 => assert w.orders.try_send(.HoldEnded { at_ns: now }) is .Ok(_),
+            _ => { let _ = bloodpad.platform.Consumer.revoked(mut p.session, bloodpad.core.Lease.REASONS[i - 5], now) },
+        }
+        // The session looks for Off on its next turn.
+        let _ = bloodpad.platform.Consumer.tick(mut p.session, std.sys.Clock.now())
+        if i == 4 { assert follow(w, mut s, mut l, 1000, { _ => w.app_slide() is .None }) }
+        lift(mut p)
+        hold(mut p, false)
+        assert ends_without(w, mut s, mut l, mac) && switched(mac) == ""
+        if i == 2 || i == 3 {
+            assert !s.is_on
+            click_switch(w, mut s, mut l)
+            let _ = bloodpad.platform.Consumer.tick(mut p.session, std.sys.Clock.now())
+            let _ = follow(w, mut s, mut l, 40, { _ => false })
+        }
+    }
+}
+
+test "another key, Off, panic, a stall, sleep and the rest switch nothing, and the row goes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.Cancels) }
+}
+
+priv fn check_quits(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    // The app that came back is the last one in the list then.
+    for (is_told, name) in [(true, "C"), (false, "B")] {
+        mac.with_mutex { mut m => m.apps = four().apps }
+        hear(w, mut s, mut l, mac, APPS)
+        hold(mut p, true)
+        go(mut p, 0.25, after_apps(1))
+        assert shows(w, mut s, mut l, mut p, after_apps(1), name)
+        let .Some(slide) = w.app_slide() else {
+            assert false
+            return
+        }
+        // Once the main thread hears of it, and once it hasn't yet: then the look at the process helps.
+        mac.with_mutex { mut m => m.apps = [a.clone() for a in m.apps if a.pid != slide.apps[1].pid] }
+        if is_told { hear(w, mut s, mut l, mac, APPS) }
+        lift(mut p)
+        assert ends_without(w, mut s, mut l, mac) && switched(mac) == "" && s.trouble.is_empty()
+        hold(mut p, false)
+    }
+}
+
+test "an app that has quit below the finger is not started again" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.Quits) }
+}
+
+priv fn check_sneaky_key(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    hold(mut p, true)
+    go(mut p, 0.25, after_apps(1))
+    assert shows(w, mut s, mut l, mut p, after_apps(1), "C")
+    // The engine hears of it too late.
+    mac.with_mutex { mut m => m.key_downs += 1 }
+    lift(mut p)
+    assert ends_without(w, mut s, mut l, mac) && switched(mac) == ""
+    hold(mut p, false)
+}
+
+test "another key right before the finger lifts switches nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.SneakyKey) }
+}
+
+priv fn check_taps(w: Works, mut s: State, mut l: Link, mac: Shared<Mutex<Pretend>>, mut p: Player) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    hold(mut p, true)
+    for (x, count) in [(0.35f64, 1u64), (0.65, 2)] {
+        for _ in 0..5u64 {
+            touch_at(mut p, x, 0.9, 90.0, true)
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        lift(mut p)
+        assert follow(w, mut s, mut l, 2000, { s => s.outcomes.len() == count }) && w.app_slide() is .None
+    }
+    hold(mut p, false)
+    assert switched(mac) == "" && s.outcomes[1].action == "mac screenshot" && s.outcomes[0].action == "mac screenshot_window"
+}
+
+test "a tap in the bottom row still takes a picture, and switches nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { with_fingers(.Taps) }
+}

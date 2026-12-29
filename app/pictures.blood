@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 115] = [
+priv const SCENES: [Scene; 119] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -119,6 +119,10 @@ priv const SCENES: [Scene; 115] = [
     Scene { name: "overlay-unknown", window: .Overlay, dark: true },
     Scene { name: "overlay-map", window: .Overlay, dark: true },
     Scene { name: "overlay-note", window: .Overlay, dark: true },
+    Scene { name: "overlay-switch", window: .Overlay, dark: true },
+    Scene { name: "overlay-switch-many", window: .Overlay, dark: true },
+    Scene { name: "overlay-switch-last", window: .Overlay, dark: true },
+    Scene { name: "overlay-switch-one", window: .Overlay, dark: true },
 ]
 
 /// Points of a check mark, as fractions of the trackpad.
@@ -161,6 +165,12 @@ priv fn mac_apps() -> Vec<AppFile> {
         ("Reminders", "reminders"), ("Shortcuts", "shortcuts"), ("Stickies", "Stickies"), ("System Settings", "systempreferences"), ("TextEdit", "TextEdit"), ("Weather", "weather"),
     ] { out.push(AppFile { name: name.clone(), bundle_id: "com.apple.$id", path: "/System/Applications/$name.app" }) }
     out
+}
+
+/// The first of them, as if they were open.
+priv fn open_apps(count: u64) -> Vec<OpenApp> {
+    let all = mac_apps()
+    [OpenApp { name: all[i].name.clone(), path: all[i].path.clone(), pid: i.to_i32() + 1 } for i in 0..std.num.min(count, all.len())]
 }
 
 /// Opens a list as a click on its field would, where the field is now.
@@ -479,6 +489,15 @@ fn State.pose(mut s: State, name: str) {
             s.overlay.card = .Some(.Stroke { label: "Not clear. Caret?", what: "", good: false })
         },
         "overlay-map" => s.overlay.card = .Some(.Map),
+        "overlay-switch" => s.overlay.card = .Some(.Apps { apps: open_apps(5), at: 1 }),
+        "overlay-switch-many" => s.overlay.card = .Some(.Apps { apps: open_apps(16), at: 8 }),
+        // A name that is too long.
+        "overlay-switch-last" => {
+            let apps = open_apps(12)
+            apps[11].name = "The Very Long Name of an App That Nobody Can Read in One Line"
+            s.overlay.card = .Some(.Apps { apps, at: 11 })
+        },
+        "overlay-switch-one" => s.overlay.card = .Some(.Apps { apps: open_apps(1), at: 0 }),
         "overlay-note" => s.overlay.card = .Some(.Note("Scripts are off. Turn them on in the settings.")),
         _ => {},
     }

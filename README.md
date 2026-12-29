@@ -19,7 +19,7 @@
 
 ## What you can do with it
 
-- **Slide** along an edge to change the volume or the brightness, to scroll or zoom, or to undo and redo, with a small tap at every step
+- **Slide** along an edge to change the volume or the brightness, to scroll or zoom, to switch apps or tabs, or to undo and redo, with a small tap at every step
 - **Tap, double tap, or press and hold** a button: three things in one place
 - **Draw** a circle, a check mark or your own shape to open an app, a website or a file
 - **Arrange windows**: 47 places and moves, or a place of your own
@@ -102,11 +102,15 @@ If nothing changes, click **Reopen Bloodpad** in the welcome window. Closing the
 Hold the **left ⌥ (Option) key**. The pointer stands still, and the trackpad does this:
 
 <p align="center">
-  <img src="docs/images/layout.png" width="760" alt="The default layout. Left edge: brightness. Right edge: volume. Top row, up to both corners: previous, play or pause, next. Bottom row: a screenshot, and a screenshot of the window in front. In the middle you draw: a circle opens Safari, a check mark makes a new note, a square puts Safari and Notes side by side, a triangle copies the selected text to a new note.">
+  <img src="docs/images/layout.png" width="760" alt="The default layout. Left edge: brightness. Right edge: volume. Top row, up to both corners: previous, play or pause, next. Bottom row: a screenshot, and a screenshot of the window in front; a slide there switches apps. In the middle you draw: a circle opens Safari, a check mark makes a new note, a square puts Safari and Notes side by side, a triangle copies the selected text to a new note.">
 </p>
 
-Hold the key for a moment without touching anything, and a small map shows the zones on your screen. If you don't want to see anything there, turn off
-**Popups** in the menu.
+**To switch apps**, slide along the bottom row. A row of icons shows your open apps, the one you used last next to the one in front. Lift the finger, and
+the chosen app comes to the front. If you don't want to switch after all, slide back to the first icon, or press any other key. A tap in the same place
+still takes a screenshot. If you had Bloodpad before, your pad stays as it is: add a slider, and choose **Switch apps** for it.
+
+Hold the key for a moment without touching anything, and a small map shows the zones on your screen. If you don't want to see that, turn off **Popups** in
+the menu. Only the row of apps still comes, because you can't switch without it.
 
 Option still types characters such as €, or @ and [ on some keyboards: press any other key, and Bloodpad lets go at once. While Safari is in front, the
 middle button reopens the last closed tab and **Next** is off, as an example of controls for one app.
@@ -301,8 +305,8 @@ Bloodpad holds the pointer still only while you hold the key. It lets go:
 - What it stores is in `~/.config/bloodpad`: your layout, your settings and the shapes you taught it. `~/Library/Caches/bloodpad` holds only a small
   file that says Bloodpad is running and, if you use `config.blood`, its build files. Blood itself then keeps a few more in
   `~/.cache/blood`.
-- To let you choose an app, it reads the names and icons in your Applications folders. To put a window back, it remembers where the last ones were. Both
-  stay in memory, and are gone when Bloodpad quits.
+- To let you choose an app, it reads the names and icons in your Applications folders. To switch apps, it knows which apps are open and which you used
+  last. To put a window back, it remembers where the last ones were. All of this stays in memory, and is gone when Bloodpad quits.
 
 ## Only use layouts you trust
 

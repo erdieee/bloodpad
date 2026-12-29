@@ -122,7 +122,7 @@ test "every ready-made pad and the default one come back as they were" {
     let p = pad_of(text)?
     assert p.layer == l.layers[0] && p.macros == l.macros
     // The apps stay at home, and nothing but the first two lines is a comment.
-    assert text.starts_with("# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n# It needs Bloodpad 0.3.0 or later.\n\nversion = 1\n\n[layer.media]\n")
+    assert text.starts_with("# A pad for Bloodpad (https://github.com/erdieee/bloodpad). To add it: Settings, Add pad, From a file.\n# It needs Bloodpad 0.4.0 or later.\n\nversion = 1\n\n[layer.media]\n")
     assert !text.contains("safari") && text.count("#") == 2
 }
 
@@ -221,7 +221,7 @@ test "the contents list everything the pad can do" {
 test "the contents are in order, with the steps of a macro in place" {
     let l = layout_of(default_layout_text())?
     let items = pad_of(pad_text(l, "media")?)?.contents()
-    assert [i.place.clone() for i in items].view_of()[..9].to_vec() == ["brightness", "volume", "previous", "play_pause", "next", "screenshot", "screenshot_window", "circle", "check"]
+    assert [i.place.clone() for i in items].view_of()[..10].to_vec() == ["brightness", "volume", "previous", "play_pause", "next", "screenshot", "screenshot_window", "switch_apps", "circle", "check"]
     let note = [i.clone() for i in items if i.place == "check"]
     assert note == [
         PadItem { place: "check", way: .Draw, deed: .OpenApp, value: "Notes", in_macro: "new_note", step: 1 },
@@ -634,4 +634,19 @@ test "a pad with a slider for tabs goes into a file and back, with one line in t
     // Also together with an action that alone needs less.
     l.layers[0].zones.push(button("lock", .Mac(.LockScreen)))
     assert pad_of(pad_text(l, "p")?)?.needs_version() == "0.4.0"
+}
+
+test "a pad with a slider for apps goes into a file and back, with one line in the preview and no switch" {
+    let z = bloodpad.core.Zone {
+        name: "t", kind: .Slider, rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 0.2 }, controls: .Some(.Apps), step: 0.2, sensitivity: 1.5, fine: true, reverse: true, ticks: false,
+    }
+    let l = layout_with([z, button("a", .Media(.Next))], [])
+    let text = pad_text(l, "p")?
+    assert text.starts_with("$PAD_HEAD# It needs Bloodpad 0.4.0 or later.\n") && text.contains("controls = \"apps\"")
+    let p = pad_of(text)?
+    assert p.layer == l.layers[0] && p.needs_version() == "0.4.0" && !p.needs_trust() && !p.needs_scripts() && pad_text(alone(p), "p")? == text
+    let items = p.contents()
+    assert items.len() == 2 && items[0].way is .Slide && items[0].deed is .Slider && items[0].value == "apps" && !items[0].can_run && !items[0].presses_return
+    let added = add_pad(default_layout_text(), p, [.Fn])?
+    assert layout_of(added.text)?.layers.any({ x => x.zones == l.layers[0].zones })
 }

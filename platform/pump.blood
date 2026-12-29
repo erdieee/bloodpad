@@ -241,6 +241,8 @@ pub fn Pump.turn(mut p: Pump, c: Control) -> bool needs { Cursor, Keyboard, Mach
     }
     if now >= p.next_check {
         p.next_check = now + KEY_TICK_NS
+        // The checks below may find that the hold keys are up already. Another key before that counts first.
+        p.watch_other_keys(c, now)
         if p.blind || !Keyboard.is_on(p.tap) {
             p.repair(c, now)
         } else if p.keys.any_held() || (p.looks_left > 0 && !p.pressed.is_empty()) {
@@ -288,6 +290,9 @@ priv fn Pump.drain(mut p: Pump, c: Control) needs { Keyboard, Machine, Trackpad,
         }
         let now = Machine.now_ns()
         p.hear(event)
+        // Another key may have come in the same wait, just before this event. After a key-up it would not count any more, and the end of the hold
+        // would look like an ordinary one.
+        p.watch_other_keys(c, now)
         let step = p.keys.apply(event)
         p.publish(c, step, .Resync, event_time(p.slot, now), now)
         if event is .DisabledByTimeout | .DisabledByUserInput {

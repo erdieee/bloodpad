@@ -170,6 +170,8 @@ priv fn Runner.turn(r: Runner, mut s: Slide, control: bloodpad.core.Control, p: 
     match control {
         // Has a task of its own, `run_key_slider`.
         .Keys | .Tabs => .None
+        // Has no steps to do.
+        .Apps => .None
         .Volume => r.turn_level(mut s, .Volume, p, recent, now)?
         .Brightness => r.turn_level(mut s, .Brightness, p, recent, now)?
         .Scroll => {

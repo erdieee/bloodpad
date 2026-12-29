@@ -243,7 +243,8 @@ pub fn TouchTask.turn<C: ?Discard + Consumer>(mut t: TouchTask, c: Control, mut 
         // open layer is a tap, and so is one that waits when the key goes up.
         let why: bloodpad.core.Lease.Reason = if woke { .Slept } else { .DeviceLost }
         c.lease.release(why, false, now)
-        if c.lease.why_over(t.keys) is .Some(_) { t.tell_end(c, mut consumer, why, now) }
+        // Also when the pump has not answered yet: the layer is open since the consumer asked.
+        if c.lease.why_over(t.keys) is .Some(_) || c.lease.is_wanted(t.keys) { t.tell_end(c, mut consumer, why, now) }
         t.pass_keys(c, mut consumer, now)
         t.lift_all(c, mut consumer, now)
     }

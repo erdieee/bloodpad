@@ -74,7 +74,7 @@ action = { media = "next" }
 
 [layer.media.zone.draw_here]
 kind = "draw"
-rect = [0.2, 0.2, 0.6, 0.8]
+rect = [0.2, 0.2, 0.6, 0.6]
 ```
 
 For every zone:
@@ -110,11 +110,11 @@ Only for sliders:
 
 | Setting | Values | If left out |
 |---|---|---|
-| `controls` | `"volume"`, `"brightness"`, `"scroll"`, `"zoom"`, `"tabs"` or `"keys"` | has to be there |
+| `controls` | `"volume"`, `"brightness"`, `"scroll"`, `"zoom"`, `"tabs"`, `"apps"` or `"keys"` | has to be there |
 | `up`, `down` | Only with `"keys"`: what one step up or right presses, and one step down or left. Written like the action [`keys`](#actions) | have to be there |
-| `step` | How much one tick changes, 0.001 to 1. `0.02` is 2 %. With `"keys"` and `"tabs"`: the part of the zone's length for one press | `0.02`, with `"keys"` and `"tabs"` `0.05` |
+| `step` | How much one tick changes, 0.001 to 1. `0.02` is 2 %. With `"keys"`, `"tabs"` and `"apps"`: the part of the zone's length for one press or one app | `0.02`, with `"keys"` and `"tabs"` `0.05`, with `"apps"` `0.1` |
 | `sensitivity` | 0.01 to 100. `2.0` needs half the finger movement | `1.0` |
-| `fine` | Slow fingers make smaller changes | `true`, with `"keys"` and `"tabs"` `false` |
+| `fine` | Slow fingers make smaller changes | `true`, with `"keys"`, `"tabs"` and `"apps"` `false` |
 | `reverse` | Turns the direction around | `false` |
 | `ticks` | A small tap at every step, unless `haptics` is `"off"` in `settings.toml` | `true` |
 
@@ -141,6 +141,22 @@ kind = "slider"
 rect = [0.22, 0.0, 0.78, 0.2]
 controls = "tabs"
 ```
+
+A slider for apps switches to another app that is open. The default layout has one in the bottom row:
+
+```toml
+[layer.media.zone.switch_apps]
+kind = "slider"
+rect = [0.1, 0.82, 0.8, 0.18]
+controls = "apps"
+```
+
+- The apps are in the order in which you used them last, and the app in front comes first. One step up or right goes on to the app you used before, one
+  step down or left goes back. It stops at both ends. Hidden apps and apps with minimised windows are there too, but only apps with an icon in the Dock.
+- A row of icons shows which app is chosen. It also comes when `overlay` or `cards` is `false` in [settings.toml](#settingstoml), because you
+  can't use the slider without it.
+- Lift the finger or let go of the key, and the chosen app comes to the front. Go back to the first icon, or press any other key, and nothing changes.
+- Bloodpad never starts an app this way. If the app has quit meanwhile, nothing happens.
 
 Zones may overlap. A button can share its place with a slider or a drawing area: a tap or a firm press is for the button, a movement for the other one.
 In the example, `next` lies over the top of `volume`. A finger that moved more than 3 mm, or more than 1.5 mm once 200 ms have passed, slides or
@@ -373,7 +389,7 @@ Everything may be left out. These are the defaults.
 | `next_size` | Using a window half again gives the next size, see [Windows](#actions). `false`: a half is always a half |
 | `idle_limit_s` | The pointer comes back after this many seconds without a finger on the trackpad, 1 to 10 |
 | `hold_limit_s` | The pointer comes back after this many seconds in any case, 1 to 60 |
-| `overlay` | Popups. `false`: Bloodpad never shows anything on the screen while a key is held, whatever the next three lines say. Problems are then in the menu bar menu |
+| `overlay` | Popups. `false`: Bloodpad shows nothing on the screen while a key is held, whatever the next three lines say. Only the row of apps still comes while you switch apps with a slider. Problems are then in the menu bar menu |
 | `cards` | The small card that says what was done |
 | `map` | Shows the zones when you hold the key without touching the trackpad |
 | `map_ms` | How long that takes, 200 to 3000 milliseconds |
@@ -430,7 +446,7 @@ fn layout(mut pad: Pad) {
 | Where | What there is |
 |---|---|
 | `pad` | `layer(hold)`, `app(bundle_id, hold)`, `steps(name, .{ timeout_ms })` |
-| In a layer | `slider(controls, rect, ..)`, `key_slider(name, rect, up, down, ..)`, `tab_slider(name, rect, ..)`, `button(name, rect)`, `button_with(name, rect, .{ fingers, press })`, `double_tap(button)`, `long_press(button)`, `draw_area(rect)`, `shape(name)` |
+| In a layer | `slider(controls, rect, ..)`, `key_slider(name, rect, up, down, ..)`, `tab_slider(name, rect, ..)`, `app_slider(name, rect, ..)`, `button(name, rect)`, `button_with(name, rect, .{ fingers, press })`, `double_tap(button)`, `long_press(button)`, `draw_area(rect)`, `shape(name)` |
 | Options of a slider | `fingers`, `press`, `step`, `sensitivity`, `fine`, `reverse`, `ticks`, as in `layout.toml` |
 | In an app | `remove(zone)`, `button(name)`, `double_tap(button)`, `long_press(button)`, `zone(change)`, `shape(name)` |
 | In a button or shape (`ctx`) | `front_app()`, `open_app`, `open_url`, `open_file`, `keys`, `text`, `media`, `mac`, `window`, `window_at(x, y, width, height)`, `shortcut`, `run_macro`, `applescript`, `shell` |
@@ -471,7 +487,7 @@ steps = [
 - The drawings of recorded shapes aren't in the file. Record them under **Shapes**, with the same name.
 - A file can have up to 256 kB, and a pad in it can do up to 1,000 things.
 - Characters that can't be seen are written out in the preview, for example `<line break>` or `<U+202E>`.
-- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later. One with a slider for tabs, or with a built-in letter
+- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later. One with a slider for tabs or apps, or with a built-in letter
   such as `letter_w`, needs 0.4.0 or later. The file says so in a comment at the top.
 - Actions that need `config.blood` can't be in a file.
 

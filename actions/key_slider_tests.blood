@@ -253,6 +253,10 @@ test "a slider for tabs presses what the places for the next and the previous ta
             assert asks(f, next) && is_quiet(r)
             r.slide(.Tabs, 5, 0.05)
             r.ask_level(.Tabs)
+            // One for apps has nothing to do here either.
+            r.slide(.Apps, 5, 0.1)
+            r.ask_level(.Apps)
+            assert r.level(.Apps) is .None && r.bar(.Apps) is .None
             assert asks(f, "") && r.level(.Tabs) is .None && r.bar(.Tabs) is .None && is_quiet(r)
         })
     }

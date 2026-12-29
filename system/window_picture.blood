@@ -130,6 +130,21 @@ priv fn read_shown(list: u64) -> Vec<Shown> needs { Ax, Cf } {
     out
 }
 
+/// The process ids of the apps with ordinary windows on the screen, the one in front first and each once. Reads no title, as above.
+pub fn window_apps() -> Vec<i32> needs { Ax, Cf } {
+    let list = Ax.windows(ON_SCREEN_ONLY, 0)
+    if list == 0 { return [] }
+    defer Cf.release(list)
+    apps_in(read_shown(list))
+}
+
+/// Menus, the Dock and desktop pictures are in other layers.
+priv fn apps_in(all: Vec<Shown>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for w in all { if w.layer == 0 && !out.contains(w.pid) { out.push(w.pid) } }
+    out
+}
+
 priv fn owner_of(name: u64) -> Owner needs { Cf } {
     if name == 0 { return .Other }
     for i in 0..TOOL_NAMES.len() {

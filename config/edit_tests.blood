@@ -72,7 +72,7 @@ test "deleting a zone keeps every comment that isn't its own" {
     // An app that changed the zone is cleaned up too.
     let less = delete_zone(delete_zone(before, at("next"))?, at("play_pause"))?
     assert less.contains("remove = []") && !less.contains("cmd+shift+t\" }\n\n\n# ---") && less.contains("# Macros: several actions")
-    assert layout_of(less)?.layers[0].zones.len() == 6
+    assert layout_of(less)?.layers[0].zones.len() == 7
 }
 
 test "changing a zone changes only the settings that differ" {
@@ -191,7 +191,7 @@ test "numbers with many digits are rounded, and never over the edge" {
     let zone = some_zone("third")
     zone.rect = bloodpad.core.Rect { x: 0.33335, y: 1.0 / 3.0, w: 0.66665, h: 2.0 / 3.0 }
     let after = add_zone(default_layout_text(), "media", zone)?
-    let r = layout_of(after)?.layers[0].zones[8].rect
+    let r = layout_of(after)?.layers[0].zones[9].rect
     assert r.x + r.w <= 1.000001 && r.y + r.h <= 1.000001 && (r.x - 0.33335).abs() < 0.0001
 }
 
@@ -311,4 +311,25 @@ test "a slider can begin and stop going through tabs, and the file has nothing l
     let zone = bloodpad.core.Zone { name: "tabs", kind: .Slider, rect: bloodpad.core.Rect { x: 0.1, y: 0.2, w: 0.1, h: 0.8 }, controls: .Some(.Tabs), step: 0.05, fine: false }
     let more = add_zone(before, "media", zone)?
     assert layout_of(more)?.layers[0].zones.contains(zone) && more.contains("controls = \"tabs\"\n") && !more.contains("step = 0.05")
+}
+
+test "a slider can begin and stop switching apps, and the file has nothing left of what it was" {
+    let before = default_layout_text()
+    let old = layout_of(before)?.layers[0].zones[1].clone()
+    for (step, fine) in [(0.1f64, false), (0.1, true), (0.05, false), (0.02, true)] {
+        let apps = bloodpad.core.Zone { controls: .Some(.Apps), step, fine, ..old.clone() }
+        let keys = bloodpad.core.Zone { controls: .Some(.Keys), up: .Some("right"), down: .Some("left"), ..apps.clone() }
+        let tabs = bloodpad.core.Zone { controls: .Some(.Tabs), ..apps.clone() }
+        let text = before.clone()
+        for z in [apps.clone(), keys, apps.clone(), tabs, apps] {
+            text = change_zone(text, at("volume"), z)?
+            assert layout_of(text)?.layers[0].zones[1] == z && text.contains("\nup = ") == (z.controls == .Some(.Keys))
+        }
+        assert layout_of(change_zone(text, at("volume"), old)?)?.layers[0].zones[1] == old
+    }
+    // A new one: the usual step needs no line.
+    let zone = bloodpad.core.Zone { name: "others", kind: .Slider, rect: bloodpad.core.Rect { x: 0.1, y: 0.2, w: 0.1, h: 0.6 }, controls: .Some(.Apps), step: 0.1, fine: false }
+    let more = add_zone(before, "media", zone)?
+    assert layout_of(more)?.layers[0].zones.contains(zone) && more.contains("[layer.media.zone.others]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.6]\ncontrols = \"apps\"\n")
+    assert more.split("step = ").len() == before.split("step = ").len()
 }

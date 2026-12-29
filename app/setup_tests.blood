@@ -339,3 +339,31 @@ test "a slider for tabs can be chosen beside the others, for all apps and for on
         }
     }
 }
+
+test "a slider can switch apps, for all apps and for one" {
+    provide { std.sys.Host } {
+        on_example { mut s =>
+            send(mut s, .PickZone(0))
+            send(mut s, .SetControl(.Apps))
+            let z = zone_now(s)
+            assert s.message == "" && z.controls == .Some(.Apps) && z.up is .None && z.step == 0.1 && !z.fine
+            assert control_glyph(.Apps) == .Apps && control_name(.Apps) == "Apps"
+            assert s.entries(.Control(.Zone)).any({ e => e.label == "Switch apps" && e.is_on })
+            // A step for apps fits neither tabs nor the volume.
+            for (to, step, fine) in [(bloodpad.core.Control.Tabs, 0.05f64, false), (.Apps, 0.1, false), (.Volume, 0.02, true), (.Apps, 0.1, false), (.Keys, 0.05, false), (.Apps, 0.1, false)] {
+                send(mut s, .SetControl(to))
+                assert s.message == "" && zone_now(s).step == step && zone_now(s).fine == fine && zone_now(s).up is .Some(_) == (to is .Keys)
+            }
+            type_in(mut s, .Step, "20")
+            send(mut s, .Flip(.Reverse))
+            send(mut s, .Flip(.Ticks))
+            assert zone_now(s).step == 0.2 && zone_now(s).reverse && !zone_now(s).ticks
+            send(mut s, .SetControl(.Volume))
+            send(mut s, .AppMode { zone: "volume", mode: 1 })
+            send(mut s, .AppControl { zone: "volume", control: .Apps })
+            let layer = on_disk(s).layers_for("com.apple.Safari")[0].clone()
+            let there = layer.zones[layer.zones.find_index({ z => z.name == "volume" }) ?? 0].clone()
+            assert s.message == "" && there.controls == .Some(.Apps) && there.step == 0.1 && !there.fine
+        }
+    }
+}

@@ -124,7 +124,7 @@ pub fn State.entries(s: State, of: ListKind, typed: str = "") -> Vec<Entry> {
             let out: Vec<Entry> = []
             for c in CONTROLS {
                 let does: Msg = if target is .AppZone(zone) { .AppControl { zone: zone.clone(), control: c } } else { .SetControl(c) }
-                out.push(Entry { label: if c is .Keys { "Press keys" } else { control_name(c) }, sign: .Some(control_glyph(c)), is_on: now == .Some(c), does })
+                out.push(Entry { label: if c is .Keys { "Press keys" } else if c is .Apps { "Switch apps" } else { control_name(c) }, sign: .Some(control_glyph(c)), is_on: now == .Some(c), does })
             }
             out
         },

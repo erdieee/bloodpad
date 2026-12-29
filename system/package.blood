@@ -9,7 +9,7 @@ Package {
             // events
             "CGEventCreateKeyboardEvent", "CGEventCreateScrollWheelEvent2", "CGEventGetFlags", "CGEventGetIntegerValueField",
             "CGEventKeyboardGetUnicodeString", "CGEventKeyboardSetUnicodeString", "CGEventPost", "CGEventSetFlags",
-            "CGEventSetIntegerValueField", "CGEventSetSource", "CGEventSourceCreate", "CGEventSourceSetLocalEventsSuppressionInterval",
+            "CGEventSetIntegerValueField", "CGEventSetSource", "CGEventSourceCounterForEventType", "CGEventSourceCreate", "CGEventSourceSetLocalEventsSuppressionInterval",
             "CGPreflightPostEventAccess", "CFRelease", "CFRetain",
             // media keys, front app, displays
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "NSEvent", "NSNumber", "NSScreen", "NSWorkspace", "CGEvent", "UTF8String",

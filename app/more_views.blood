@@ -231,7 +231,7 @@ priv fn general_page(mut v: ui.View<Msg>, s: State, l: Look) {
         switch(mut v, l, "dock", .Dock, "Keep in Dock", "", x.dock, .Dock)
     }
     group(mut v, l, "show") { mut v =>
-        switch(mut v, l, "overlay", .Card, "Popups", if x.overlay { "" } else { "Nothing appears on the screen now. Problems are in the menu bar menu." }, x.overlay, .Overlay)
+        switch(mut v, l, "overlay", .Card, "Popups", if x.overlay { "" } else { "Only the row of apps appears now, while you switch apps with a slider. Problems are in the menu bar menu." }, x.overlay, .Overlay)
         if x.overlay {
             rule(mut v, l, "r0")
             switch(mut v, l, "cards", .Done, "Say what was done", "", x.cards, .Cards)

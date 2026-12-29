@@ -15,6 +15,10 @@ pub enum Order {
     /// The same for a slider that presses keys: `up` or `down` once for each step, written as in `Action.Keys`. Within a hold,
     /// `zone` tells several sliders apart.
     SlideKeys { zone: bloodpad.core.ZoneId, up: str, down: str, steps: i64, at_ns: u64 },
+    /// The same for a slider that switches apps. `slide` is another number for each slide, and a newer slide has a larger one.
+    SlideApps { slide: u64, steps: i64, at_ns: u64 },
+    /// That slide is over. `chosen` as in `bloodpad.core.Output.SlideEnded`: only then an app comes to the front. A slide without a step has none.
+    AppsEnded { slide: u64, chosen: bool, at_ns: u64 },
     /// The layer closed, for whatever reason. After every slide of its hold, and before any of the next one.
     HoldEnded { at_ns: u64 },
 }

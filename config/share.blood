@@ -111,7 +111,7 @@ pub fn Pad.own_shapes(p: Pad) -> Vec<str> {
 
 /// The first version of Bloodpad that can read the pad, or "" when every version with pad files can.
 pub fn Pad.needs_version(p: Pad) -> str {
-    if p.layer.zones.any({ z => z.controls is .Some(.Tabs) }) { return "0.4.0" }
+    if p.layer.zones.any({ z => z.controls is .Some(.Tabs) | .Some(.Apps) }) { return "0.4.0" }
     let out = ""
     each_action(alone(p)) { _, action => if action is .Mac(_) { out = "0.3.0" } }
     if p.layer.shapes.any({ x => bloodpad.core.is_built_in_letter(x.shape) }) { out = "0.4.0" }

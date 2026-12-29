@@ -1,5 +1,12 @@
 namespace bloodpad.system
 
+/// `kCGEventSourceStateHIDSystemState`: what the keyboard itself did, without events that apps post. And `kCGEventKeyDown`.
+priv const HID_SOURCE: i32 = 1
+priv const KEY_DOWN: u32 = 10
+
+/// Whether there is a process with this id.
+priv fn is_there(pid: i32) -> bool needs { Ax } { pid > 0 && Ax.process_group(pid) != -1 }
+
 /// The real macOS. It asks for no permission: without one, an action is refused with a reason.
 ///
 /// Permissions: keys, text, media keys, scroll, zoom, screenshots, desktops and windows need Accessibility, and so do the volume and brightness
@@ -35,6 +42,8 @@ pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, 
     fn can_press() -> bool { Events.can_post() }
     fn level_key(dial: bloodpad.actions.Dial, up: bool, quarter: bool) fails { bloodpad.actions.Trouble } { press_level_key(dial, up, quarter)? }
     fn front_app() -> str fails { bloodpad.actions.Trouble } { front_bundle_id()? }
+    fn is_running(pid: i32) -> bool { is_there(pid) }
+    fn key_downs() -> u32 { Events.counter(HID_SOURCE, KEY_DOWN) }
     fn find_file(path: str) -> bloodpad.actions.File fails { bloodpad.actions.Trouble } { look_up(path)? }
     fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended fails { bloodpad.actions.Trouble } {
         run_program(program, stop)?

@@ -16,6 +16,8 @@ priv const PIXELS: u32 = 0
 pub shareable extern service Events {
     fn can_post() -> bool = "CGPreflightPostEventAccess"
     fn source(state: i32) -> u64 = "CGEventSourceCreate"
+    /// How many events of a CGEventType there were. The same call as in `bloodpad.platform`, and it needs no permission of its own.
+    fn counter(state: i32, kind: u32) -> u32 = "CGEventSourceCounterForEventType"
     /// Without this, macOS could hold back the real keyboard and trackpad for 0.25 s after an event.
     fn suppress(source: u64, seconds: f64) = "CGEventSourceSetLocalEventsSuppressionInterval"
     fn key(source: u64, code: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"

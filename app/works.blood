@@ -36,6 +36,8 @@ pub struct Works {
     pub news: std.sync.Channel<News>,
     /// How the last button was pressed: a place in `TAP_KINDS`. The session's picture doesn't have it.
     priv last_tap: Shared<Atomic<u64>>,
+    /// The open apps and the slide through them: see switching.blood.
+    priv switcher: Mutex<Switcher>,
     priv wanted: Mutex<Wanted>,
     /// Ringing one wakes the task that waits for it: the main thread's, the engine's, and the one that ends the process.
     priv main_bell: std.sync.Channel<u8>,
@@ -82,6 +84,7 @@ pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.S
         remotes: std.sync.Channel.new<bloodpad.session.Remote>(4),
         news: std.sync.Channel.new<News>(0),
         last_tap: Shared.new(Atomic.new<u64>(0)),
+        switcher: Mutex.new(Switcher {}),
         wanted: Mutex.new(Wanted { layout: s.in_force.clone(), settings: s.settings.clone(), learned: s.learned.clone() }),
         main_bell: std.sync.Channel.new<u8>(1),
         engine_bell: std.sync.Channel.new<u8>(1),
@@ -101,7 +104,7 @@ pub fn Works.new(s: State, cache: str, home: str, move around: bloodpad.config.S
 }
 
 pub fn Works.close(move w: Works) {
-    let Works { runner, live, front_app, orders, remotes, news, last_tap, wanted, main_bell, engine_bell, quit_bell, apps_bell, awake_bell, awake: _, closing, home: _, stopping: _, again: _, learning: _, halted: _, panicked: _, retry_ns: _, all_gone } = move w
+    let Works { runner, live, front_app, orders, remotes, news, last_tap, switcher, wanted, main_bell, engine_bell, quit_bell, apps_bell, awake_bell, awake: _, closing, home: _, stopping: _, again: _, learning: _, halted: _, panicked: _, retry_ns: _, all_gone } = move w
     bloodpad.actions.Runner.close(move runner)
     release_live(move live)
     Shared.release_mutex(move front_app)
@@ -109,6 +112,7 @@ pub fn Works.close(move w: Works) {
     std.sync.Channel.close_drain(move remotes) { move r => bloodpad.session.Remote.close(move r) }
     std.sync.Channel.release(move news)
     Shared.release(move last_tap)
+    let _ = Mutex.into_inner(move switcher)
     let _ = Mutex.into_inner(move wanted)
     std.sync.Channel.release(move main_bell)
     std.sync.Channel.release(move engine_bell)
@@ -139,6 +143,7 @@ pub fn Works.tell(w: Works, move news: News) {
 /// Ends what runs, drops what waits, and does nothing more until `Works.resume`. Waits for nothing.
 pub fn Works.halt(w: Works) {
     w.halted.store(true, .SeqCst)
+    w.drop_app_slide()
     w.runner.cancel_all()
     // After that: an action that turns it on just now sees that it was cancelled.
     w.end_awake()
@@ -290,17 +295,25 @@ priv fn run_events(w: Works) {
 priv fn next_event(w: Works) -> Option<bloodpad.config.Event> { w.live.with { l => l.wait(SECOND) } }
 
 /// Hands on what the zones want done, and when a hold ended. While something is learned, nothing is done.
-priv fn run_orders(w: Works) needs { std.sys.Clock } {
+priv fn run_orders(w: Works) needs { bloodpad.actions.System, std.sys.Clock } {
     while (try w.orders.recv()) is .Ok(order) {
         if order is .HoldEnded { .. } {
             w.runner.end_slides()
+            w.drop_app_slide()
             continue
         }
-        if w.learning.load(.SeqCst) || w.halted.load(.SeqCst) { continue }
+        if w.learning.load(.SeqCst) || w.halted.load(.SeqCst) {
+            w.drop_app_slide()
+            continue
+        }
         match order {
             .Act { action, exact, .. } => { let _ = w.runner.submit(action.clone(), exact) },
             .Slide { control, steps, step, .. } => w.runner.slide(control, steps, step),
             .SlideKeys { zone, up, down, steps, .. } => w.runner.slide_keys(zone, up, down, steps),
+            .SlideApps { slide, steps, .. } => w.slide_apps(slide, steps, bloodpad.actions.System.key_downs()),
+            .AppsEnded { slide, chosen, .. } => if w.end_app_slide(slide, chosen, bloodpad.actions.System.key_downs()) is .Some(app) {
+                let _ = w.runner.switch_to(app.name, app.path, app.pid)
+            },
             .HoldEnded { .. } => {},
         }
         // It may have been halted just before this one was handed over.

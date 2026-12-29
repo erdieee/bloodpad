@@ -46,6 +46,9 @@ watchdog task: looks at the lease every 20 ms and needs none of the others
   keys one after the other: only a few are ever waiting, and none is left when the layer closes.
 - Each slide that began ends with exactly one event. It says that the user chose where to stop when the finger lifts or the hold key goes up, and that
   they did not when anything else ends the slide.
+- A slider for apps only gives out steps too. The main thread keeps the list of open apps, because only it may ask AppKit. The task that takes the orders
+  works on a copy of it for each slide, and the main thread shows where that slide is. The app comes to the front only after an end that the user chose.
+  If the order with the end is lost, nothing is switched (`app/switching.blood`).
 - Pressing any other key closes the layer until the hold key is up, so left Option still works for shortcuts and for characters such as @ or [. No key
   press is held back. Only macOS's count of key presses is read, never which key it was.
 - The callbacks in `shim.c` only copy a touch frame or a key event into a ring and wake the task that waits for it. All decisions are in Blood.

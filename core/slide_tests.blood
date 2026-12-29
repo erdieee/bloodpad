@@ -131,4 +131,9 @@ test "a slider for tabs has steps in both directions, with reverse too, and keys
     assert Zone { controls: .Some(.Keys), up: .Some("a"), down: .Some("b"), ..slider("t", left()) }.slide_keys() == .Some(("a", "b"))
     assert slider("t", left()).slide_keys() is .None && button("b", left(), .Any).slide_keys() is .None
     assert Control.Tabs.usual_step() == Control.Keys.usual_step() && !Control.Tabs.usual_fine()
+    // An app is a larger step still, and no key.
+    assert Control.Apps.usual_step() == 0.1 && !Control.Apps.usual_fine() && !Control.Apps.presses_keys()
+    assert Zone { controls: .Some(.Apps), ..slider("t", left()) }.slide_keys() is .None
+    let kinds: [[Control]; 3] = [[.Volume, .Brightness, .Scroll, .Zoom], [.Keys, .Tabs], [.Apps]]
+    for i in 0..3 { for k in 0..3 { for a in kinds[i] { for b in kinds[k] { assert steps_differ(.Some(a), .Some(b)) == (i != k) } } } }
 }

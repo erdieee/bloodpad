@@ -356,6 +356,9 @@ pub fn Lease.set_device_lost(l: Lease, lost: bool) { l.device_lost.store(lost, .
 /// Touch task only: a freeze is wanted for the hold keys as in `keys`. The pump looks at it on every turn.
 pub fn Lease.ask(l: Lease, keys: u64) { l.asked.store(keys, .SeqCst) }
 
+/// Touch task only. Whether a freeze for `keys` was asked for and not taken back, also when the pump has not answered yet.
+pub fn Lease.is_wanted(l: Lease, keys: u64) -> bool { keys & 0xffff != 0 && l.asked.load(.SeqCst) == keys }
+
 /// Any thread: no freeze is wanted any more. Ends one at once. If the pump is just beginning one, it sees this
 /// right after its call.
 pub fn Lease.cancel(l: Lease, now: u64) needs { Pointer } {

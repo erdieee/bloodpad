@@ -95,7 +95,17 @@ priv enum Lane {
     Slider
 }
 
-priv struct Job { action: bloodpad.core.Action, at: u64, exact: bool = false }
+priv struct Job {
+    action: bloodpad.core.Action,
+    at: u64,
+    /// For `Runner.switch_to`: the process that has to run still. `action` is only for the name, the lane and the limit then.
+    running: Option<RunningApp> = .None,
+    /// A half of the screen never goes on to the next size.
+    exact: bool = false,
+}
+
+/// An app that runs, and where it is.
+priv struct RunningApp { path: str, pid: i32 }
 
 /// What a worker or a slider does now.
 priv struct Work {
@@ -250,7 +260,17 @@ pub fn Runner.set_macros(r: Runner, move macros: Vec<bloodpad.core.Macro>) { r.b
 
 /// Puts `action` at the end of the list. When that isn't possible it says why with an `Outcome`, and returns false.
 /// If `exact`, a half of the screen never goes on to the next size.
-pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action, exact: bool = false) -> bool needs { std.sys.Clock } {
+pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action, exact: bool = false) -> bool needs { std.sys.Clock } { add_job(r, move action, .None, exact) }
+
+/// Brings an app that runs to the front, as `open_app` does, also when it is hidden. `path` is where the app is, and `pid` its process: once that
+/// has quit, nothing happens, so this never starts an app. For the app itself: no layout and no pad can ask for a path.
+pub fn Runner.switch_to(r: Runner, name: str, path: str, pid: i32) -> bool needs { std.sys.Clock } {
+    // Anything else could be read as an option.
+    if !path.starts_with("/") { return false }
+    add_job(r, .OpenApp(name.clone()), .Some(RunningApp { path: path.clone(), pid }), true)
+}
+
+priv fn add_job(r: Runner, move action: bloodpad.core.Action, move running: Option<RunningApp>, exact: bool) -> bool needs { std.sys.Clock } {
     let name = name_of(action)
     if r.stopping.load(.SeqCst) { return false }
     let at = std.sys.Clock.now()
@@ -260,7 +280,7 @@ pub fn Runner.submit(r: Runner, move action: bloodpad.core.Action, exact: bool =
         } else if action is .Macro(m) && is_running(b, m) {
             "this macro is still running, so it was not started again"
         } else {
-            b.waiting.push(Job { action: action.clone(), at, exact })
+            b.waiting.push(Job { action: action.clone(), at, running: running.clone(), exact })
             ""
         }
         (problem, problem.is_empty() && at.saturating_add(LONGEST_WAIT_NS) < b.clock_at)
@@ -287,9 +307,9 @@ priv fn is_running(b: Board, macro_name: str) -> bool {
 }
 
 /// Adds slider steps, as `Slid` of the engine has them. Steps that come faster than macOS takes them become one change.
-/// For a slider that presses keys there is `Runner.slide_keys`; here it does nothing.
+/// For a slider that presses keys there is `Runner.slide_keys`, and one that switches apps only ends with `Runner.switch_to`; here both do nothing.
 pub fn Runner.slide(r: Runner, control: bloodpad.core.Control, steps: i64, step: f64) {
-    if control.presses_keys() { return }
+    if control.presses_keys() || control is .Apps { return }
     let change = steps.to_f64() * step
     if r.stopping.load(.SeqCst) || !change.is_finite() { return }
     let at = slider_index(control)
@@ -362,7 +382,7 @@ pub fn Runner.bar(r: Runner, control: bloodpad.core.Control) -> Option<Bar> {
 
 /// Reads the volume or brightness again, for the overlay. `Runner.level` has it shortly after.
 pub fn Runner.ask_level(r: Runner, control: bloodpad.core.Control) {
-    if control.presses_keys() { return }
+    if control.presses_keys() || control is .Apps { return }
     let at = slider_index(control)
     r.board.with { mut b => b.pending[at].wanted = true }
     ring(r.slider_bells[at])
@@ -380,7 +400,8 @@ priv fn slider_index(control: bloodpad.core.Control) -> u64 {
         .Brightness => 1
         .Scroll => 2
         .Zoom => 3
-        .Keys | .Tabs => 4
+        // It has nothing to do for `Apps`, and is never asked.
+        .Keys | .Tabs | .Apps => 4
     }
 }
 

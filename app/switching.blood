@@ -1,0 +1,127 @@
+/// Switching apps with a slider: which apps are open, and where a slide through them is.
+///
+/// The main thread writes the list of the open apps, because only it may ask AppKit. The task that takes the orders moves a slide through a copy of that
+/// list, and at its end hands the chosen app to `bloodpad.actions`. The main thread reads the slide for the card. All of it is behind one short lock,
+/// which the touch task never takes: it only sends orders.
+namespace bloodpad.app
+
+/// An app that is open and has an icon in the Dock.
+@derive(Eq, std.Show)
+pub struct OpenApp { pub name: str, pub path: str, pub pid: i32 = 0 }
+
+/// A slide through the apps. `apps` is the list as it was when the slide began, and `at` a place in it.
+@derive(Eq, std.Show)
+pub struct AppSlide {
+    /// As in `bloodpad.session.Order.SlideApps`.
+    pub id: u64,
+    pub apps: Vec<OpenApp>,
+    pub at: u64 = 0,
+    /// How many keys had been pressed when it began, as in `bloodpad.actions.System.key_downs`.
+    keys: u32 = 0,
+}
+
+struct Switcher {
+    /// The app in front, then the others, the one used last first.
+    now: Vec<OpenApp> = [],
+    slide: Option<AppSlide> = .None,
+    /// The number of the last slide that began.
+    newest: u64 = 0,
+}
+
+/// The open apps in a new order: `front` first, then those of `old` as they were, then the new ones. Each path only once. `front` is a path, or "" when
+/// the app in front has no icon in the Dock. Then the first one is the one that was used last.
+fn in_new_order(old: Vec<OpenApp>, open: Vec<OpenApp>, front: str) -> Vec<OpenApp> {
+    let out: Vec<OpenApp> = []
+    let paths: Vec<str> = [front.clone()]
+    for a in old { paths.push(a.path.clone()) }
+    for a in open { paths.push(a.path.clone()) }
+    for path in paths {
+        if path.is_empty() || out.any({ a => a.path == path }) { continue }
+        if open.find_index({ a => a.path == path }) is .Some(i) { out.push(open[i].clone()) }
+    }
+    out
+}
+
+/// The apps in the order of their windows. `pids` has the front one first; an app without a window comes last.
+fn by_windows(open: Vec<OpenApp>, pids: Vec<i32>) -> Vec<OpenApp> {
+    let out: Vec<OpenApp> = []
+    for pid in pids { for a in open { if a.pid == pid { out.push(a.clone()) } } }
+    for a in open { if !pids.contains(a.pid) { out.push(a.clone()) } }
+    out
+}
+
+/// For the start, when nobody has seen yet which app was used when.
+fn Works.start_apps(w: Works) needs { Desktop } {
+    let open = Desktop.open_apps()
+    let order = in_new_order(by_windows(open, Desktop.window_apps()), open, Desktop.front_path())
+    w.switcher.with { mut x => x.now = move order }
+}
+
+/// An app came to the front, started or quit. A slide that goes on keeps its own copy.
+fn Works.renew_apps(w: Works) needs { Desktop } {
+    let (open, front) = (Desktop.open_apps(), Desktop.front_path())
+    w.switcher.with { mut x => x.now = in_new_order(x.now, open, front) }
+}
+
+/// The slide that goes on, for the card.
+fn Works.app_slide(w: Works) -> Option<AppSlide> { w.switcher.with { mut x => x.slide.clone() } }
+
+/// Steps of slide `id`: more than 0 goes on to the apps used before, less than 0 back. It stops at both ends. The newest slide has the list; what comes
+/// from an older one is ignored.
+fn Works.slide_apps(w: Works, id: u64, steps: i64, keys: u32) {
+    w.switcher.with { mut x =>
+        if id < x.newest { return }
+        if id > x.newest {
+            x.newest = id
+            x.slide = .Some(AppSlide { id, apps: x.now.clone(), keys })
+        }
+        let taken = std.mem.replace(mut x.slide, .None)
+        if move taken is .Some(s) {
+            let last = s.apps.len().saturating_sub(1)
+            let way = std.num.min(steps.unsigned_abs(), s.apps.len())
+            s.at = if steps > 0 { std.num.min(s.at + way, last) } else { s.at.saturating_sub(way) }
+            x.slide = .Some(move s)
+        }
+    }
+}
+
+/// Slide `id` is over. The app that has to come to the front now, if there is one: `chosen`, not the one in front, still open, and no other key was
+/// pressed since the slide began. The engine hears of such a key a moment later than macOS, so it may still have said `chosen`.
+fn Works.end_app_slide(w: Works, id: u64, chosen: bool, keys: u32) -> Option<OpenApp> {
+    w.switcher.with { mut x =>
+        if !(x.slide is .Some(s) && s.id == id) { return .None }
+        let taken = std.mem.replace(mut x.slide, .None)
+        let .Some(s) = move taken else { return .None }
+        if !chosen || s.keys != keys || s.at == 0 || s.at >= s.apps.len() { return .None }
+        let path = s.apps[s.at].path.clone()
+        // Its process as it is now.
+        if x.now.find_index({ a => a.path == path }) is .Some(i) { .Some(x.now[i].clone()) } else { .None }
+    }
+}
+
+/// The hold ended, or nothing may be done now. A slide that never heard of its end is over too, and nothing comes to the front.
+fn Works.drop_app_slide(w: Works) { w.switcher.with { mut x => x.slide = .None } }
+
+/// How many apps fit on the card.
+priv const MOST_SHOWN: u64 = 7
+
+/// Which apps of `count` the card shows, so that `at` is always among them, in the middle where it can be: the first one, and how many.
+fn shown_apps(count: u64, at: u64) -> (u64, u64) {
+    if count <= MOST_SHOWN { return (0, count) }
+    (std.num.min(at.saturating_sub(MOST_SHOWN / 2), count - MOST_SHOWN), MOST_SHOWN)
+}
+
+/// `text` in one line of `room` points, with 14 points semibold: a long one is cut.
+fn cut_to(text: str, room: f32) -> str {
+    // `text_width` is for 13 points.
+    let most = room * 13.0 / 14.5
+    if text_width(text, false) <= most { return text.clone() }
+    let out = ""
+    let used: f32 = 13.2
+    for c in text.chars() {
+        used += letter_room(c, false)
+        if used > most { break }
+        out.push_char(c)
+    }
+    "${out.trim()}…"
+}

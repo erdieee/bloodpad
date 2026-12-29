@@ -27,16 +27,17 @@ hold = "left_option"
 #    | brightness |      draw a shape      |   volume   |
 #    |            +------------+-----------+            |
 #    |            | screenshot |  window   |            |
-#    +------------+------------+-----------+------------+
+#    |            |   slide: switch apps   |            |
+#    +------------+------------------------+------------+
 #
 # The sliders go on up to the top edge, under the outer buttons: there, a tap is for the button and a slide
-# for the slider. Of two buttons in one place the last one written counts, and of two sliders too.
+# for the slider. The whole bottom row is a slider too, under its two buttons. Of two buttons in one place the last one written counts, and of two sliders too.
 
 # Left edge: slide one finger up or down.
 [layer.media.zone.brightness]
 kind = "slider"
 rect = [0.0, 0.0, 0.1, 1.0]
-controls = "brightness"     # volume, brightness, scroll, zoom, tabs or keys
+controls = "brightness"     # volume, brightness, scroll, zoom, tabs, apps or keys
 step = 0.02                 # how much one tick changes: 0.02 is 2 %
 
 # Right edge.
@@ -87,6 +88,14 @@ action = { mac = "screenshot" }
 kind = "button"
 rect = [0.5, 0.82, 0.3, 0.18]
 action = { mac = "screenshot_window" }
+
+# The same row is a slider for the open apps: slide right to go on to the app you used before, and further to older ones, left to go back.
+# A row of icons shows where you are. Let go, and that app comes to the front.
+[layer.media.zone.switch_apps]
+kind = "slider"
+rect = [0.1, 0.82, 0.8, 0.18]
+controls = "apps"
+step = 0.1                  # the way for one app: a tenth of the row
 
 # What each shape does. An action is one of:
 #   { open_app = "Safari" }        { open_url = "https://..." }     { open_file = "~/notes.txt" }

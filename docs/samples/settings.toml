@@ -38,7 +38,8 @@ palm_width = 21.0
 firm_on = 157.0
 firm_off = 128.0
 
-# Popups at the bottom of the screen. With overlay = false there is never one, and the next three lines count for nothing.
+# Popups at the bottom of the screen. With overlay = false there is only the row of apps
+# while you switch apps with a slider, and the next three lines count for nothing.
 # cards: a small card says what was done. map: the zones, when you hold the key without touching the trackpad for map_ms
 # milliseconds (200 to 3000).
 overlay = true

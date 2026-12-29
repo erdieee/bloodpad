@@ -339,3 +339,41 @@ test "a change of the next size setting counts for the next action, and never fo
     }
     f.release_mutex()
 }
+
+test "an app that runs comes to the front by its path, and one that has quit is never started" {
+    let f = fake()
+    set_world(f, { mut w => w.running = [7] })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.switch_to("My App", "/Applications/My App.app", 7) && ended(r) == "open_app \"My App\": ok"
+            assert asked(f) == "run /usr/bin/open -a|/Applications/My App.app"
+            // Nothing is done, and nothing is said.
+            assert r.switch_to("Gone", "/Applications/Gone.app", 8) && ended(r) == "open_app \"Gone\": ok" && asked(f) == ""
+            // Never an option for `open`.
+            for bad in ["", "-n", "Safari", "~/A.app"] { assert !r.switch_to("x", bad, 7) }
+            assert is_quiet(r) && asked(f) == ""
+            set_world(f, { mut w => w.status = 1 })
+            assert r.switch_to("My App", "/Applications/My App.app", 7) && ended(r) == "open_app \"My App\": failed, macOS could not bring this app to the front"
+        })
+    }
+    f.release_mutex()
+}
+
+test "an app that quits while its turn is still to come is not started" {
+    let f = fake()
+    set_world(f, { mut w =>
+        w.running = [7]
+        w.stuck = "run"
+    })
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.OpenUrl("https://example.com")) && saw(f, "run") && r.switch_to("App", "/Applications/App.app", 7)
+            set_world(f, { mut w =>
+                w.running = []
+                w.stuck = ""
+            })
+            assert ended(r) == "open_url: ok" && ended(r) == "open_app \"App\": ok" && !asked(f).contains("App.app")
+        })
+    }
+    f.release_mutex()
+}

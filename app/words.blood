@@ -51,8 +51,8 @@ pub fn hold_text(keys: Vec<bloodpad.core.Modifier>) -> str {
     std.text.join([key_name(m) for m in bloodpad.core.MODIFIERS if keys.contains(m)], " + ")
 }
 
-pub const CONTROLS: [bloodpad.core.Control; 6] = [.Volume, .Brightness, .Scroll, .Zoom, .Tabs, .Keys]
-pub const CONTROL_NAMES: [str; 6] = ["Volume", "Brightness", "Scroll", "Zoom", "Tabs", "Keys"]
+pub const CONTROLS: [bloodpad.core.Control; 7] = [.Volume, .Brightness, .Scroll, .Zoom, .Tabs, .Apps, .Keys]
+pub const CONTROL_NAMES: [str; 7] = ["Volume", "Brightness", "Scroll", "Zoom", "Tabs", "Apps", "Keys"]
 pub const KINDS: [bloodpad.core.Kind; 3] = [.Slider, .Button, .Draw]
 pub const KIND_NAMES: [str; 3] = ["Slider", "Button", "Drawing"]
 pub const PRESSES: [bloodpad.core.Press; 3] = [.Any, .Light, .Firm]

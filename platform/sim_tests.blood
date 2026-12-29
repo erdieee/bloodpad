@@ -19,6 +19,8 @@ pub struct Mac {
     esc: bool = false
     key_downs: u32 = 7
     tap_refused: bool = false
+    /// While the pump waits the next time, another key goes down and then right Cmd goes up.
+    ends_in_wait: bool = false
     tap_on: bool = false
     /// The tap can't be turned on.
     tap_dead: bool = false
@@ -167,7 +169,15 @@ pub layer Keyboard.Sim(move m: Shared<Mutex<Mac>>): Keyboard {
         }
     }
     fn is_on(tap: u64) -> bool { m.with_mutex { mut m => m.tap_on } }
-    fn wait(timeout_ns: u64) -> bool { !m.with_mutex({ mut m => m.source_gone }) }
+    fn wait(timeout_ns: u64) -> bool {
+        m.with_mutex { mut m =>
+            if std.mem.replace(mut m.ends_in_wait, false) {
+                m.key_downs += 1
+                m.press(.RightCmd, false)
+            }
+            !m.source_gone
+        }
+    }
     fn next(mut out: [u8]) -> i32 { copy_out(m.with_mutex({ mut m => take_first(mut m.events) }), mut out) }
     fn flags() -> u64 { m.with_mutex { mut m => if m.hides { m.posted } else { flags_of(HoldSet { bits: m.held.bits & ~m.unread.bits }) | m.posted } } }
     fn is_esc_down() -> bool { m.with_mutex { mut m => m.esc } }

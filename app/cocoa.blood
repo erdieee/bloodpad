@@ -24,6 +24,8 @@ pub extern service Cocoa {
     fn on_item_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
     @c_symbol("bp_app_on_front")
     fn on_front_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("bp_app_on_apps")
+    fn on_apps_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
     @c_symbol("bp_app_on_desk")
     fn on_desk_cb() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
     @c_symbol("bp_app_terminate")
@@ -141,6 +143,7 @@ pub extern service Cocoa {
     @objc("runningApplications") fn running_apps(workspace: Obj) -> Obj
     @objc("activationPolicy") fn policy(app: Obj) -> i64
     @objc("bundleIdentifier") fn bundle_id(app: Obj) -> Option<Obj>
+    @objc("processIdentifier") fn pid(app: Obj) -> i32
     @objc("localizedName") fn app_name(app: Obj) -> Option<Obj>
     @objc("bundleURL") fn bundle_url(app: Obj) -> Option<Obj>
     @objc("path") fn path(url: Obj) -> Option<Obj>
@@ -200,6 +203,8 @@ pub const POPUPS: i64 = 14
 pub const REOPEN: i64 = 15
 pub const UPDATES: i64 = 16
 pub const AWAKE: i64 = 17
+/// An app started or quit.
+pub const APPS: i64 = 18
 
 pub fn has(bits: u64, tag: i64) -> bool { bits & (1u64 << tag.to_u64()) != 0 }
 
@@ -235,6 +240,9 @@ pub fn on_item(this: Obj, _cmd: Sel, sender: Option<Obj>) { provide { Cocoa } { 
 
 @c_fn("bp_app_on_front")
 pub fn on_front(this: Obj, _cmd: Sel, _note: Option<Obj>) { provide { Cocoa } { note(this, FRONT) } }
+
+@c_fn("bp_app_on_apps")
+pub fn on_apps(this: Obj, _cmd: Sel, _note: Option<Obj>) { provide { Cocoa } { note(this, APPS) } }
 
 @c_fn("bp_app_on_desk")
 pub fn on_desk(this: Obj, _cmd: Sel, _note: Option<Obj>) { provide { Cocoa } { note(this, DESK) } }
@@ -285,6 +293,7 @@ pub fn start_app() -> Option<Obj> needs { Cocoa } {
     let .Some(class) = Cocoa.new_class(Cocoa.ns_application(), c"BPApp", 0) else { return .None }
     let ok = Cocoa.add_action(class, Cocoa.selector(c"onItem:"), Cocoa.on_item_cb(), c"v@:@")
         && Cocoa.add_action(class, Cocoa.selector(c"onFront:"), Cocoa.on_front_cb(), c"v@:@")
+        && Cocoa.add_action(class, Cocoa.selector(c"onApps:"), Cocoa.on_apps_cb(), c"v@:@")
         && Cocoa.add_action(class, Cocoa.selector(c"onDesk:"), Cocoa.on_desk_cb(), c"v@:@")
         && Cocoa.add_action(class, Cocoa.selector(c"terminate:"), Cocoa.terminate_cb(), c"v@:@")
         && Cocoa.add_event(class, Cocoa.selector(c"onReopen:reply:"), Cocoa.on_reopen_cb(), c"v@:@@")
@@ -297,9 +306,13 @@ pub fn start_app() -> Option<Obj> needs { Cocoa } {
     .Some(app)
 }
 
-/// Has the app told when another app comes to the front, and when the displays or the keyboard layout change.
+/// Has the app told when another app comes to the front, starts or quits, and when the displays or the keyboard layout change.
 pub fn observe_mac(app: Obj) needs { Cocoa, std.mem.Arena } {
-    Cocoa.observe(Cocoa.workspace_center(Cocoa.workspace(Cocoa.ns_workspace())), app, Cocoa.selector(c"onFront:"), ns("NSWorkspaceDidActivateApplicationNotification"), .None)
+    let of_apps = Cocoa.workspace_center(Cocoa.workspace(Cocoa.ns_workspace()))
+    Cocoa.observe(of_apps, app, Cocoa.selector(c"onFront:"), ns("NSWorkspaceDidActivateApplicationNotification"), .None)
+    for name in ["NSWorkspaceDidLaunchApplicationNotification", "NSWorkspaceDidTerminateApplicationNotification"] {
+        Cocoa.observe(of_apps, app, Cocoa.selector(c"onApps:"), ns(name), .None)
+    }
     let center = Cocoa.default_center(Cocoa.ns_center())
     for name in ["NSApplicationDidChangeScreenParametersNotification", "NSTextInputContextKeyboardSelectionDidChangeNotification"] {
         Cocoa.observe(center, app, Cocoa.selector(c"onDesk:"), ns(name), .None)

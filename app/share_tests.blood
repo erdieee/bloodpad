@@ -169,8 +169,8 @@ test "the page before saving says when others need a newer Bloodpad, and uses th
         on_state { mut s =>
             let line = "Others need Bloodpad 0.3.0 or later for this pad."
             send(mut s, .ShowSaving)
-            // The default pad has screenshots.
-            assert s.parcel is .Some(_) && page_text(s).contains(line)
+            // The default pad has a slider for apps.
+            assert s.parcel is .Some(_) && page_text(s).contains(line.replace("0.3.0", "0.4.0"))
             let mac = "{ mac = \"lock_screen\" }"
             for (action, more, is_new) in [
                 (mac, "", true), ("{ macro = \"m\" }", "[macro.m]\nsteps = [{ if_app = \"a.b\", mac = \"lock_screen\" }]\n", true), ("{ window = \"app_expose\" }", "", false),

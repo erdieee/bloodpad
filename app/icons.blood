@@ -437,6 +437,7 @@ priv fn control_glyph(c: bloodpad.core.Control) -> Glyph {
         .Zoom => .Zoom,
         .Keys => .Keys,
         .Tabs => .Tabs,
+        .Apps => .Apps,
     }
 }
 

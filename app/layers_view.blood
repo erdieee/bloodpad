@@ -154,7 +154,7 @@ priv fn side(mut v: ui.View<Msg>, s: State, l: Look, name: str, at: u64, value: 
 }
 
 priv fn slider_details(mut v: ui.View<Msg>, s: State, l: Look, z: bloodpad.core.Zone) {
-    let step = if z.controls is .Some(.Tabs) { "Way for one tab" } else if z.presses_keys() { "Way for one press" } else { "Size of one step" }
+    let step = if z.controls is .Some(.Tabs) { "Way for one tab" } else if z.controls is .Some(.Apps) { "Way for one app" } else if z.presses_keys() { "Way for one press" } else { "Size of one step" }
     line(mut v, l, "step", .Steps, step, "", VALUE) { mut v => stepper(mut v, s, l, "field", "Step", .Step, percent(z.step), 0.005, 80.0) }
     rule(mut v, l, "s1")
     line(mut v, l, "sensitivity", .Speed, "Sensitivity", "", VALUE) { mut v => stepper(mut v, s, l, "field", "Sensitivity", .Sensitivity, "${number(z.sensitivity, 2)} ×", 0.1, 80.0) }

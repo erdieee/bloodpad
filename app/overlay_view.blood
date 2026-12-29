@@ -9,6 +9,10 @@ priv fn card_style<M>(mut v: ui.View<M>, l: Look) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161213, 0.94)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0xffffff, 0.1)), color: .Some(l.text) })
 }
 
+/// One app in the row, and its picture.
+priv const APP_CELL: f32 = 44.0
+priv const APP_ICON: f32 = 34.0
+
 pub fn draw_overlay(s: State, mut v: ui.View<Msg>) {
     let l = Look.of(true)
     v.col("root", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
@@ -57,6 +61,27 @@ pub fn draw_overlay(s: State, mut v: ui.View<Msg>) {
                     // With a single layer, its name would tell nothing.
                     if s.in_force.layers.len() > 1 { v.text("name", pretty(layer.name), v.style(ink(12.0, ui.FACE_SEMIBOLD, l.muted))) }
                     pad(mut v, l, "pad", layer.zones.view_of(), .None, 232.0, [], [], .None)
+                }
+            },
+            .Apps { apps, at } => {
+                let (first, count) = shown_apps(apps.len(), at)
+                let width = std.num.max(count.to_f32() * APP_CELL + 16.0, 236.0)
+                let name = if at < apps.len() { bloodpad.config.visible(apps[at].name) } else { "" }
+                v.col("card", ui.Box { style: st, w: .Fixed(width), pad: ui.Insets.xy(8.0, 10.0), gap: 7.0, align: .Center }) { mut v =>
+                    v.row("apps", ui.Box { w: .Hug }) { mut v =>
+                        for i in first..first + count {
+                            let cell = v.style(if i == at {
+                                ui.Style { bg: .Some(l.lift(l.surface, 0.16)), radius: 10.0, border_w: 2.0, border: .Some(l.accent) }
+                            } else { ui.Style { radius: 10.0 } })
+                            v.row_ix(i, ui.Box { style: cell, w: .Fixed(APP_CELL), h: .Fixed(APP_CELL), align: .Center, justify: .Center }) { mut v =>
+                                app_icon(mut v, l, "icon", apps[i].path, APP_ICON)
+                            }
+                            v.decorative()
+                        }
+                    }
+                    v.text("name", cut_to(name, width - 24.0), v.style(ink(14.0, ui.FACE_SEMIBOLD, l.text)))
+                    // All of it for a screen reader.
+                    v.describe(ui.SELECTED, name)
                 }
             },
             .Note(text) => v.row("card", ui.Box { style: st, w: .Fixed(320.0), pad: pad_in }) { mut v =>

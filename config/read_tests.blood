@@ -12,7 +12,7 @@ test "the default layout reads into the model" {
     let l = r.layout
     assert r.hints.is_empty() && l.problems().is_empty()
     assert l.layers.len() == 1 && l.layers[0].hold == [bloodpad.core.Modifier.LeftOption]
-    assert l.layers[0].zones.len() == 8 && l.layers[0].shapes.len() == 4
+    assert l.layers[0].zones.len() == 9 && l.layers[0].shapes.len() == 4
     assert l.layers[0].zones[1].name == "volume" && l.layers[0].zones[1].step == 0.02
     assert l.layers[0].shapes[0].shape == "circle" && l.layers[0].shapes[0].action == bloodpad.core.Action.OpenApp("Safari")
     assert l.macros.len() == 3 && l.macros[0].steps.len() == 3 && l.apps[0].layers[0].remove == ["next"]
@@ -26,12 +26,14 @@ test "the default layout has both screenshots, and no two zones for the same tou
     for (name, key) in [("screenshot", bloodpad.core.MacKey.Screenshot), ("screenshot_window", .ScreenshotWindow)] {
         assert zones.find_index({ z => z.name == name }) is .Some(i) && zones[i].kind is .Button && zones[i].action == .Some(.Mac(key))
     }
-    // The outer buttons of the top row lie over the sliders on purpose: a tap and a slide are two things.
+    // The outer buttons of the top row lie over the sliders on purpose, and both screenshots over the one for apps: a tap and a slide are two things.
     for i in 0..zones.len() {
         for k in 0..i {
             let (a, b) = (zones[i].rect, zones[k].rect)
             let share = a.x + 0.001 < b.x + b.w && b.x + 0.001 < a.x + a.w && a.y + 0.001 < b.y + b.h && b.y + 0.001 < a.y + a.h
-            assert !share || (zones[i].kind is .Button && zones[k].kind is .Slider && zones[i].rect.y == 0.0)
+            let (above, below) = if zones[i].kind is .Button { (i, k) } else { (k, i) }
+            let is_bottom = zones[below].name == "switch_apps" && zones[above].name.starts_with("screenshot")
+            assert !share || (zones[above].kind is .Button && zones[below].kind is .Slider && (zones[above].rect.y == 0.0 || is_bottom))
         }
     }
 }
@@ -224,6 +226,31 @@ test "the default top row takes taps from corner to corner, and slides still go 
     }
 }
 
+test "the default bottom row switches apps with a slide, takes a picture with a tap, and leaves the edges and the drawing alone" {
+    let l = read_layout(default_layout_text(), LAYOUT_TOML)?.layout
+    assert l.layers[0].zones.any({ z => z.name == "switch_apps" && z.controls == .Some(.Apps) && z.step == 0.1 && !z.fine && !z.reverse && z.ticks })
+    // From anywhere in the row, over both buttons and beside them, in both directions.
+    for y in [0.83f64, 0.9, 0.99] {
+        for (from, to) in [(0.12f64, 0.5f64), (0.25, 0.7), (0.55, 0.88), (0.88, 0.4), (0.6, 0.2), (0.45, 0.15)] {
+            let got = outcome(bloodpad.core.Point { x: from, y }, bloodpad.core.Point { x: to, y })?
+            assert got.contains(" slide switch_apps ") && !got.contains(" press ") && !got.contains(" stroke ") && !got.contains("volume") && !got.contains("brightness")
+        }
+        // Beside the buttons a tap does nothing.
+        for x in [0.15f64, 0.85] {
+            let got = outcome(bloodpad.core.Point { x, y }, bloodpad.core.Point { x, y })?
+            assert !got.contains(" press ") && !got.contains(" slide ") && !got.contains(" stroke ")
+        }
+        // The edges stay with their own sliders down to the corners.
+        for (name, x) in [("brightness", 0.03f64), ("volume", 0.95)] {
+            let got = outcome(bloodpad.core.Point { x, y }, bloodpad.core.Point { x, y: 0.4 })?
+            assert got.contains(" slide $name ") && !got.contains("switch_apps")
+        }
+    }
+    // A drawing that ends down there is still a drawing.
+    let drawn = outcome(bloodpad.core.Point { x: 0.4, y: 0.5 }, bloodpad.core.Point { x: 0.6, y: 0.95 })?
+    assert drawn.contains(" stroke ") && !drawn.contains(" slide ")
+}
+
 test "window places are checked, also in what config.blood gives" {
     let text = default_layout_text().replace("{ open_app = \"Safari\" }\ncheck", "{ window = \"left_haf\" }\ncheck")
     assert first_reason(text).starts_with("layout.toml:${line_of(text, "left_haf")}:") && first_reason(text).contains("Did you mean \"left_half\"?")
@@ -233,7 +260,7 @@ test "window places are checked, also in what config.blood gives" {
     assert (try check_foreign([], l)) is .Err(e) && e.problems[0].reason.contains("\"nowhere\"")
     let sliders = read_layout(rich_text(), LAYOUT_TOML)?.layout
     check_foreign([], sliders)?
-    sliders.layers[0].zones[8].down = .Some("lefft")
+    sliders.layers[0].zones[9].down = .Some("lefft")
     assert (try check_foreign([], sliders)) is .Err(e) && e.problems[0].reason.contains("zone.seek.down: there is no key called \"lefft\"")
 }
 
@@ -259,7 +286,7 @@ test "thousands of overlaps take no time, and only the first are told" {
 priv fn rich_text() -> str {
     let next = "action = { media = \"next\" }\n"
     let text = default_layout_text().replace(next, "${next}double = { keys = \"cmd+t\" }\nlong = { macro = \"new_note\" }\n")
-    text.push("\n[layer.media.zone.seek]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.8]\ncontrols = \"keys\"\nup = \"right\"\ndown = \"left\"\n")
+    text.push("\n[layer.media.zone.seek]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.6]\ncontrols = \"keys\"\nup = \"right\"\ndown = \"left\"\n")
     text
 }
 
@@ -269,7 +296,7 @@ test "a slider that presses keys, a double tap and a long press" {
     let zones = r.layout.layers[0].zones.clone()
     let next = zones[4].clone()
     assert next.name == "next" && next.double == .Some(.Keys("cmd+t")) && next.long == .Some(.Macro("new_note"))
-    let seek = zones[8].clone()
+    let seek = zones[9].clone()
     assert seek.controls == .Some(.Keys) && seek.up == .Some("right") && seek.down == .Some("left") && seek.step == 0.05 && !seek.fine
     assert std.json.decode<bloodpad.core.Layout>(std.json.encode(r.layout))? == r.layout
     // An app changes any of it.
@@ -422,14 +449,30 @@ test "a slider for tabs needs no keys, and takes none" {
     let text = default_layout_text()
     text.push("\n[layer.media.zone.tabs]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.8]\ncontrols = \"tabs\"\n")
     let l = read_layout(text, LAYOUT_TOML)?.layout
-    let z = l.layers[0].zones[8].clone()
+    let z = l.layers[0].zones[9].clone()
     assert z.controls == .Some(.Tabs) && z.up is .None && z.down is .None && z.step == 0.05 && !z.fine && l.problems().is_empty()
     assert std.json.decode<bloodpad.core.Layout>(std.json.encode(l))? == l
-    let own = read_layout("${text}step = 0.1\nsensitivity = 2.0\nfine = true\nreverse = true\nticks = false\n", LAYOUT_TOML)?.layout.layers[0].zones[8].clone()
+    let own = read_layout("${text}step = 0.1\nsensitivity = 2.0\nfine = true\nreverse = true\nticks = false\n", LAYOUT_TOML)?.layout.layers[0].zones[9].clone()
     assert own.step == 0.1 && own.sensitivity == 2.0 && own.fine && own.reverse && !own.ticks
     for name in ["up", "down"] { assert first_reason("$text$name = \"right\"\n").contains("\"$name\" only works together with controls = \"keys\".") }
     // An app makes one of a volume slider, and of one with keys.
     let changed = "${rich_text()}\n[app.safari.layer.media.zone.volume]\ncontrols = \"tabs\"\n[app.safari.layer.media.zone.seek]\ncontrols = \"tabs\"\n"
     let there = [z.clone() for z in read_layout(changed, LAYOUT_TOML)?.layout.layers_for("com.apple.Safari")[0].zones if z.name == "volume" || z.name == "seek"]
     assert there.len() == 2 && there.all({ z => z.controls == .Some(.Tabs) && z.step == 0.05 && !z.fine && z.slide_keys() == .Some(("ctrl+tab", "ctrl+shift+tab")) })
+}
+
+test "a slider for apps needs no keys, takes none, and has a step of its own" {
+    let text = default_layout_text()
+    text.push("\n[layer.media.zone.others]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.6]\ncontrols = \"apps\"\n")
+    let l = read_layout(text, LAYOUT_TOML)?.layout
+    let z = l.layers[0].zones[9].clone()
+    assert z.controls == .Some(.Apps) && z.step == 0.1 && !z.fine && !z.reverse && z.ticks && z.slide_keys() is .None && l.problems().is_empty()
+    assert std.json.decode<bloodpad.core.Layout>(std.json.encode(l))? == l
+    let own = read_layout("${text}step = 0.2\nsensitivity = 2.0\nfine = true\nreverse = true\nticks = false\n", LAYOUT_TOML)?.layout.layers[0].zones[9].clone()
+    assert own.step == 0.2 && own.sensitivity == 2.0 && own.fine && own.reverse && !own.ticks
+    for name in ["up", "down"] { assert first_reason("$text$name = \"right\"\n").contains("\"$name\" only works together with controls = \"keys\".") }
+    // An app makes one of a volume slider, and of one with keys.
+    let changed = "${rich_text()}\n[app.safari.layer.media.zone.volume]\ncontrols = \"apps\"\n[app.safari.layer.media.zone.seek]\ncontrols = \"apps\"\n"
+    let there = [z.clone() for z in read_layout(changed, LAYOUT_TOML)?.layout.layers_for("com.apple.Safari")[0].zones if z.name == "volume" || z.name == "seek"]
+    assert there.len() == 2 && there.all({ z => z.controls == .Some(.Apps) && z.step == 0.1 && !z.fine && z.slide_keys() is .None })
 }

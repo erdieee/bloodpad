@@ -34,7 +34,7 @@ Package {
             "setAutoenablesItems:", "addItemWithTitle:action:keyEquivalent:", "addItem:", "separatorItem", "setTarget:", "setTag:",
             "tag", "setState:", "setTitle:", "setEnabled:", "setHidden:", "setMessageText:", "setInformativeText:", "runModal",
             "sharedWorkspace", "notificationCenter", "defaultCenter", "addObserver:selector:name:object:", "frontmostApplication",
-            "runningApplications", "activationPolicy", "bundleIdentifier", "localizedName", "bundleURL", "path", "openURL:",
+            "runningApplications", "activationPolicy", "bundleIdentifier", "localizedName", "bundleURL", "path", "processIdentifier", "openURL:",
             "selectFile:inFileViewerRootedAtPath:", "URLWithString:", "fileURLWithPath:", "mainBundle", "bundlePath",
             "objectForInfoDictionaryKey:", "mainAppService", "status", "registerAndReturnError:", "unregisterAndReturnError:",
             "savePanel", "openPanel", "setNameFieldStringValue:", "setAllowedContentTypes:", "typeWithFilenameExtension:", "arrayWithObject:",

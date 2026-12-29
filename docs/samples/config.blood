@@ -17,6 +17,8 @@ fn layout(mut pad: Pad) {
         media.draw_area(rect(0.2, 0.2, 0.6, 0.6))
         media.button("screenshot", rect(0.2, 0.82, 0.3, 0.18)) { ctx => ctx.mac("screenshot") }
         media.button("screenshot_window", rect(0.5, 0.82, 0.3, 0.18)) { ctx => ctx.mac("screenshot_window") }
+        // Under these two buttons: a slide switches apps.
+        media.app_slider("switch_apps", rect(0.1, 0.82, 0.8, 0.18))
         media.shape("circle") { ctx => ctx.open_app("Safari") }
         media.shape("check") { ctx => ctx.run_macro("new_note") }
         media.shape("square") { ctx => ctx.run_macro("side_by_side") }

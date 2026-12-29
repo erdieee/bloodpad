@@ -937,3 +937,34 @@ test "the report says which source missed a held key" {
     }
     assert report.keys[HoldKey.RightCmd.index()] == KeyReport {}
 }
+
+test "another key and the key-up in one wait of the pump: the engine hears of the other key first" {
+    let right = HoldSet.of([.RightCmd])
+    let step: u64 = 0
+    let (engine, trouble) = told([.Down(.RightCmd), .Run(0), .NoFrames, .Run(0)], { mut m =>
+        step += 1
+        if step == 3 { m.ends_in_wait = true }
+    })
+    assert trouble == "" && engine.other_keys == 1 && engine.told == [right, HoldSet {}]
+    // The event of the key-up is late, and the check that comes every 100 ms finds it first: in the turn after 100 ms.
+    let (_, engine) = rig_with(one_layer([.RightCmd]), bloodpad.core.Lease.Limits.default(), [
+        .Run(50), .Down(.RightCmd), .Run(50), .Held, .OtherKey, .UpUnseen(.RightCmd), .Run(5), .Free,
+    ])
+    assert engine.other_keys == 1 && engine.told == [right, HoldSet {}]
+    // Without another key nothing changes.
+    let (_, engine) = rig_with(one_layer([.RightCmd]), bloodpad.core.Lease.Limits.default(), [
+        .Run(50), .Down(.RightCmd), .Run(50), .Held, .UpUnseen(.RightCmd), .Run(5), .Free,
+    ])
+    assert engine.other_keys == 0 && engine.told == [right, HoldSet {}]
+}
+
+test "the trackpad is lost before the freeze was answered: the engine hears that before the lift" {
+    for lost in [Do.PadStops, Do.Sleep(3000)] {
+        let script: Vec<Do> = [.Run(50), .Down(.RightCmd), .Run(5), .Fingers(1), .PumpHangs(40)]
+        script.append_copy([lost, .PumpHangs(5), .Free, .Run(500), .Free])
+        let (notes, engine) = rig_with(one_layer([.RightCmd]), bloodpad.core.Lease.Limits.default(), script)
+        assert engine.ends.len() >= 2 && engine.ends[0] == "revoked" && engine.ends[1] == "lift" && engine.revoked.len() == 1
+        // And this press gets no freeze any more.
+        assert !notes.contains("frozen")
+    }
+}

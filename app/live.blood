@@ -8,6 +8,9 @@ pub struct Now {
     pub stroke: Vec<bloodpad.core.Point> = [],
     pub is_drawing: bool = false,
     pub slide: Option<bloodpad.session.Slide> = .None,
+    /// The slide through the apps that a finger makes now, or 0. And what is known of it, which may be a moment older or newer.
+    pub app_slide: u64 = 0,
+    pub switching: Option<AppSlide> = .None,
     pub pressed: Option<u64> = .None,
     /// The layer of that button. It may be closed already, or never have been seen open.
     pub pressed_in: Option<bloodpad.core.Layer> = .None,
@@ -35,6 +38,7 @@ pub fn Now.look(mut n: Now, remote: bloodpad.session.Remote, mut p: bloodpad.ses
     n.stroke = p.stroke.clone()
     n.is_drawing = p.is_drawing
     n.slide = p.slide
+    n.app_slide = p.app_slide
     n.pressed = p.pressed
     n.pressed_in = remote.pressed_layer(p)
     n.seen = p.shape.clone()
@@ -87,6 +91,8 @@ pub enum Card {
     /// The zones of the open layer.
     Map,
     Note { text: str },
+    /// The open apps, and which one is chosen now. A slider for apps can't be used without this, so it comes also when the user wants no popups.
+    Apps { apps: Vec<OpenApp>, at: u64 },
 }
 
 @derive(Eq)
@@ -119,6 +125,8 @@ priv const MS: u64 = 1_000_000
 /// How long a card stays after what it shows is over.
 priv const STAYS: u64 = 900 * MS
 priv const NOTE_STAYS: u64 = 2500 * MS
+/// The app comes to the front now, so the row of apps doesn't stay as long.
+priv const APPS_STAY: u64 = 300 * MS
 
 /// Shows a line of text for a moment.
 pub fn Overlay.note(mut o: Overlay, text: str, at: u64) {
@@ -203,7 +211,11 @@ pub fn Overlay.follow(mut o: Overlay, n: Now, x: bloodpad.config.Settings, at: u
             }
         }
     }
-    if !o.quiet && !o.late.is_empty() { o.note(std.mem.replace(mut o.late, ""), at) }
+    // It stays as long as the finger is down, also when that rests, and wins over any other card.
+    if n.switching is .Some(way) && way.id == n.app_slide && !way.apps.is_empty() {
+        o.card = .Some(.Apps { apps: way.apps.clone(), at: way.at })
+        o.until = at + APPS_STAY
+    } else if !o.quiet && !o.late.is_empty() { o.note(std.mem.replace(mut o.late, ""), at) }
     if o.quiet || at >= o.until || !x.may_show(o.card) { o.card = .None }
 }
 
@@ -211,6 +223,7 @@ pub fn Overlay.follow(mut o: Overlay, n: Now, x: bloodpad.config.Settings, at: u
 priv fn bloodpad.config.Settings.may_show(x: bloodpad.config.Settings, card: Option<Card>) -> bool {
     match card {
         .None | .Some(.Map) | .Some(.Note(_)) => x.overlay,
+        .Some(.Apps { .. }) => true,
         .Some(_) => x.overlay && x.cards,
     }
 }
@@ -251,7 +264,7 @@ priv fn Overlay.slide_card(o: Overlay, n: Now, z: bloodpad.core.Zone, control: b
             .Slide { name: label(z.name), control, keys: slide_signs(z), key }
         },
         .Tabs => .Slide { name: label(z.name), control, keys: if !has_moved { "" } else if o.went_up { "Next tab" } else { "Previous tab" } },
-        .Volume | .Brightness | .Scroll | .Zoom => .Slide { name: label(z.name), control },
+        .Volume | .Brightness | .Scroll | .Zoom | .Apps => .Slide { name: label(z.name), control },
     }
 }
 
@@ -267,12 +280,17 @@ pub fn Overlay.is_busy(o: Overlay, n: Now) -> bool { o.card is .Some(_) || n.lay
 /// Whether something on the screen may change with every frame.
 pub fn State.is_moving(s: State) -> bool { s.overlay.is_busy(s.live) || s.lesson is .Some(_) || s.presses is .Some(_) }
 
-/// Whether moving this slider shows a card of ours.
+/// Whether the overlay may show something now: with popups off, only the row of apps.
+fn State.may_pop_up(s: State) -> bool { s.settings.overlay || s.overlay.card is .Some(.Apps { .. }) }
+
+/// Whether moving this slider shows a card of ours with its name.
 priv fn Now.needs_card(n: Now, control: bloodpad.core.Control) -> bool {
     match control {
         .Volume => n.own_volume,
         .Brightness => n.own_brightness,
         .Scroll | .Zoom | .Keys | .Tabs => true,
+        // It has a card of its own.
+        .Apps => false,
     }
 }
 
@@ -281,6 +299,6 @@ pub fn Now.level(n: Now, control: bloodpad.core.Control) -> Option<f64> {
     match control {
         .Volume => n.volume,
         .Brightness => n.brightness,
-        .Scroll | .Zoom | .Keys | .Tabs => .None,
+        .Scroll | .Zoom | .Keys | .Tabs | .Apps => .None,
     }
 }

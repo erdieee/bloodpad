@@ -23,6 +23,10 @@ priv struct Pretend {
     /// The names that the panels were opened with, "" for one that opens a file, and the files that the Finder showed.
     panels: Vec<str> = [],
     revealed: Vec<str> = [],
+    /// The apps in the Dock, the path of the one in front, and the apps with windows. An app that quit is no longer in `apps`.
+    apps: Vec<OpenApp> = [], front_path: str = "", windows: Vec<i32> = [],
+    /// The paths that `open` got, and how many keys were pressed.
+    switched: Vec<str> = [], key_downs: u32 = 0,
 }
 
 priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.System {
@@ -56,11 +60,21 @@ priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.Syste
         }
     }
     fn front_app() -> str { p.with_mutex { mut x => x.front.clone() } }
+    fn is_running(pid: i32) -> bool { p.with_mutex { mut x => x.apps.any({ a => a.pid == pid }) } }
+    fn key_downs() -> u32 { p.with_mutex { mut x => x.key_downs } }
     fn find_file(path: str) -> bloodpad.actions.File { bloodpad.actions.File { path: path.clone(), is_folder: false, can_run: false } }
     fn run(program: bloodpad.actions.Program, stop: bloodpad.actions.Stop) -> bloodpad.actions.Ended {
         count(p)
         // The example layout only opens apps from Apple.
-        if program.args.len() == 2 && program.args[0] == "-a" { p.with_mutex { mut x => x.front = "com.apple.${program.args[1]}" } }
+        if program.args.len() == 2 && program.args[0] == "-a" {
+            p.with_mutex { mut x =>
+                // A path comes from a slider that switches apps.
+                if program.args[1].starts_with("/") {
+                    x.front_path = program.args[1].clone()
+                    x.switched.push(x.front_path.clone())
+                } else { x.front = "com.apple.${program.args[1]}" }
+            }
+        }
         .Exited(0)
     }
 }
@@ -91,6 +105,9 @@ priv layer DemoDesktop(move from: Shared<Mutex<Pretend>>): Desktop needs { std.s
     fn running_apps() -> Vec<RunningApp> {
         [RunningApp { name: "Notes", bundle_id: "com.apple.Notes" }, RunningApp { name: "Preview", bundle_id: "com.apple.Preview" }, RunningApp { name: "Safari", bundle_id: "com.apple.Safari" }]
     }
+    fn open_apps() -> Vec<OpenApp> { p.with_mutex { mut x => x.apps.clone() } }
+    fn front_path() -> str { p.with_mutex { mut x => x.front_path.clone() } }
+    fn window_apps() -> Vec<i32> { p.with_mutex { mut x => x.windows.clone() } }
     fn login() -> Login { p.with_mutex { mut x => if x.login { .On } else { .Off } } }
     fn set_login(on: bool) { p.with_mutex { mut x => x.login = on } }
     fn feel(strength: bloodpad.core.HapticStrength) { p.with_mutex { mut x => x.felt.push(strength) } }

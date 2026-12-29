@@ -65,6 +65,8 @@ pub fn run_front(w: Works, app: Obj, move state: State) -> bool needs { Cocoa, D
         if s.in_dock(in_dock) != in_dock {
             in_dock = !in_dock
             show_in_dock(app, in_dock)
+            // Only with that icon Bloodpad is one of the apps to switch to.
+            w.renew_apps()
         }
         let goes_on = r.next(mut s, shell, draw, { mut s, move m, mut cmds => update(mut s, move m, mut cmds) })
         if hides != hidden {
@@ -84,7 +86,7 @@ fn to_announce(told: Option<str>, marked: Option<str>) -> Option<str> { if told 
 /// Opens the overlay's window, hidden, when it is needed for the first time, and puts it near the pointer's screen edge
 /// each time a card appears.
 priv fn place_overlay(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
-    if !s.settings.overlay || (s.overlay_open && s.overlay_at is .Some(_)) { return }
+    if !s.may_pop_up() || (s.overlay_open && s.overlay_at is .Some(_)) { return }
     s.overlay_open = true
     let _ = r.with_window(.Overlay) { mut o =>
         if o.display_at_pointer() is .Some(d) {
@@ -132,6 +134,7 @@ fn State.start(mut s: State, w: Works, l: Link) needs { Desktop } {
     s.login = Desktop.login()
     if !s.welcomed || !s.can_listen { s.welcome_open = true }
     w.set_front(l, Desktop.front_app())
+    w.start_apps()
     w.apply(l, s)
     w.find_apps()
 }
@@ -152,6 +155,7 @@ fn State.catch_up(mut s: State, w: Works, mut l: Link, bits: u64, now: u64) -> b
         w.runner.set_desk(move desk)
     }
     if has(bits, FRONT) { w.set_front(l, Desktop.front_app()) }
+    if has(bits, FRONT) || has(bits, APPS) { w.renew_apps() }
     s.obey_menu(w, bits)
     if s.take_news(w, mut l, now) { changed = true }
     if s.settings_open || s.welcome_open || s.health is .NoAccess { if s.look_around(now) { changed = true } }
@@ -351,6 +355,7 @@ priv fn State.look_at_touches(mut s: State, w: Works, mut l: Link, now: u64) -> 
     let was_moving = s.is_moving()
     let changed = l.look(mut s.live)
     s.live.how = w.last_tap_kind()
+    s.live.switching = w.app_slide()
     if s.live.opened != opened {
         // The level may have been changed by something else since the last time.
         w.runner.ask_level(.Volume)

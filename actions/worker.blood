@@ -117,7 +117,10 @@ priv fn work_for(action: bloodpad.core.Action, b: Board, now: u64) -> Work {
 priv fn Runner.perform(r: Runner, me: u64, job: Job) needs { Callbacks, System, std.sys.Clock } {
     let name = name_of(job.action)
     let outcome = try {
-        if job.action is .Macro(m) {
+        if job.running is .Some(app) {
+            r.switch_now(me, app)?
+            Outcome { action: name, how: .Ok, reason: "" }
+        } else if job.action is .Macro(m) {
             let (left_out, state) = r.run_macro(me, m)?
             Outcome { action: name, how: .Ok, reason: "", left_out, state }
         } else {
@@ -128,6 +131,13 @@ priv fn Runner.perform(r: Runner, me: u64, job: Job) needs { Callbacks, System, 
     }
     // It was stopped, or took too long, just as it was done.
     if !finish(r, me, .Some(move outcome)) && job.action is .Mac(.KeepAwake) { System.end_awake() }
+}
+
+/// Asks right before: the app may have quit while this waited, and then `open` would start it again.
+priv fn Runner.switch_now(r: Runner, me: u64, app: RunningApp) needs { System } fails { Trouble } {
+    check_stop(r.stops[me])?
+    if !System.is_running(app.pid) { return }
+    if !run_well(open_with(["-a", app.path.clone()]), r.stops[me])? { fail Trouble.failed("macOS could not bring this app to the front") }
 }
 
 priv fn Runner.run_action(r: Runner, me: u64, action: bloodpad.core.Action, exact: bool) -> Option<str> needs { Callbacks, System, std.sys.Clock } fails { Trouble } {

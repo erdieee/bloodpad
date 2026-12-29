@@ -10,9 +10,7 @@ hold = "right_option"
 [layer.browser.zone.tabs]
 kind = "slider"
 rect = [0.0, 0.0, 1.0, 0.2]
-controls = "keys"
-up = "ctrl+tab"
-down = "ctrl+shift+tab"
+controls = "tabs"
 step = 0.1
 
 # The arrows and not cmd+[ and cmd+], because many keyboards have no key of their own for [ and ]. While one types in a text field, these

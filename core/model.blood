@@ -10,9 +10,10 @@ pub enum Kind { Slider, Button, Draw }
 pub enum Press { Any, Light, Firm }
 
 /// What a slider changes. `Keys` presses `Zone.up` or `Zone.down` at every step, and `Tabs` the keys for the next or the previous tab.
+/// `Apps` goes through the open apps, the one used last first, and the end of the slide brings the chosen one to the front.
 @derive(Copy, Eq, std.Show, std.Json)
 @std.Json(rename_all: "snake_case")
-pub enum Control { Volume, Brightness, Scroll, Zoom, Keys, Tabs }
+pub enum Control { Volume, Brightness, Scroll, Zoom, Keys, Tabs, Apps }
 
 @derive(Copy, Eq, std.Show, std.Json)
 @std.Json(rename_all: "snake_case")
@@ -51,9 +52,14 @@ pub enum Action {
 /// Whether each step presses keys. For such a slider, `step` is a part of the zone's length.
 pub fn Control.presses_keys(c: Control) -> bool { c is .Keys | .Tabs }
 
-/// The `step` and `fine` of a slider that doesn't say. A key press is a larger step than 2 % of the volume.
-pub fn Control.usual_step(c: Control) -> f64 { if c.presses_keys() { 0.05 } else { 0.02 } }
-pub fn Control.usual_fine(c: Control) -> bool { !c.presses_keys() }
+/// The `step` and `fine` of a slider that doesn't say. A key press is a larger step than 2 % of the volume, and an app a larger one still.
+pub fn Control.usual_step(c: Control) -> f64 { if c is .Apps { 0.1 } else if c.presses_keys() { 0.05 } else { 0.02 } }
+pub fn Control.usual_fine(c: Control) -> bool { !(c.presses_keys() || c is .Apps) }
+
+/// Whether a step of the one means something else than a step of the other, so that a size chosen for one doesn't fit the other.
+pub fn steps_differ(a: Option<Control>, b: Option<Control>) -> bool { step_of(a) != step_of(b) }
+
+priv fn step_of(c: Option<Control>) -> f64 { if c is .Some(x) { x.usual_step() } else { Control.Volume.usual_step() } }
 
 /// What `Control.Tabs` presses, written as in `Action.Keys`. The window places `next_tab` and `previous_tab` press the same.
 pub const NEXT_TAB_KEYS: str = "ctrl+tab"
@@ -71,7 +77,8 @@ pub struct Zone {
     /// For `Control.Keys`: what one step up (or right) and one step down (or left) press, written as in `Action.Keys`.
     pub up: Option<str> = .None,
     pub down: Option<str> = .None,
-    /// How much one step changes: 0.02 is 2 %. For `Control.Keys` and `Control.Tabs` it is the part of the zone's length for one press.
+    /// How much one step changes: 0.02 is 2 %. For `Control.Keys`, `Control.Tabs` and `Control.Apps` it is the part of the zone's length for one
+    /// press or one app.
     pub step: f64 = 0.02,
     pub sensitivity: f64 = 1.0,
     pub fine: bool = true,
@@ -89,7 +96,7 @@ pub fn Zone.slide_keys(z: Zone) -> Option<(str, str)> {
     match z.controls? {
         .Keys => .Some((z.up.clone() ?? "", z.down.clone() ?? "")),
         .Tabs => .Some((NEXT_TAB_KEYS, PREVIOUS_TAB_KEYS)),
-        .Volume | .Brightness | .Scroll | .Zoom => .None,
+        .Volume | .Brightness | .Scroll | .Zoom | .Apps => .None,
     }
 }
 
@@ -154,11 +161,10 @@ pub fn ZoneChange.full(c: ZoneChange) -> Option<Zone> {
     .Some(c.over(Zone { name: c.name.clone(), kind, rect }))
 }
 
-/// `base` with the fields `c` sets. A slider that begins or stops pressing keys starts with the usual step, because the old one meant
-/// something else.
+/// `base` with the fields `c` sets. A slider whose steps mean something else now, such as key presses, starts with the usual step.
 pub fn ZoneChange.over(c: ZoneChange, base: Zone) -> Zone {
     let (step, fine) = (base.step, base.fine)
-    if c.controls is .Some(new) && new.presses_keys() != base.presses_keys() {
+    if c.controls is .Some(new) && steps_differ(.Some(new), base.controls) {
         step = new.usual_step()
         fine = new.usual_fine()
     }

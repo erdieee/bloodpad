@@ -560,3 +560,117 @@ test "whatever ends a hold in the middle of a slide, only the key that goes up c
         end(move r)
     }
 }
+
+/// The volume slider switches apps instead, and there is another such slider on the left.
+priv fn apps_layout() -> bloodpad.core.Layout {
+    let l = test_layout()
+    l.layers[0].zones[0].controls = .Some(.Apps)
+    l.layers[0].zones.push(bloodpad.core.Zone { name: "others", rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 0.1, h: 1.0 }, ..l.layers[0].zones[0].clone() })
+    l
+}
+
+/// The number of a slide in an order, such as "apps #12 3".
+priv fn number_in(order: str) -> u64 { std.num.parse_u64(order.split(" ")[1].replace("#", "")) ?? 0 }
+
+test "a slider for apps gives its steps and one end, with a new number for each slide" {
+    let r = rig_with(Setup { layout: apps_layout(), pressure: .Force }, 1000)
+    let last: u64 = 0
+    for hold in 1..=2u64 {
+        keys(mut r, [.RightCmd])
+        for (path, sign) in [([(0.95f64, 0.9f64), (0.95, 0.2)], " 1"), ([(0.95, 0.1), (0.95, 0.8)], " -1")] {
+            trace_path(mut r, path, false)
+            // The picture says which slide it is as long as the finger is down.
+            assert look(mut r) && r.picture.app_slide > last && r.picture.slide is .Some(s) && s.control == .Apps
+            let number = r.picture.app_slide
+            tick(mut r)
+            let _ = look(mut r)
+            assert r.picture.app_slide == number
+            let steps = orders(mut r)
+            assert !steps.is_empty() && steps.all({ o => o.starts_with("apps #$number$sign") })
+            touch(mut r, [])
+            assert orders(mut r) == ["apps #$number over true"] && look(mut r) && r.picture.app_slide == 0
+            last = number
+        }
+        keys(mut r, [])
+        assert r.s.sink.ends.len() == hold && r.picture.lost == 0
+    }
+    end(move r)
+}
+
+test "whatever ends a hold in the middle of a slide through the apps, only the key that goes up chooses, and the pointer is free at once" {
+    for i in 0..4 + bloodpad.core.Lease.REASONS.len() {
+        let r = rig_with(Setup { layout: apps_layout(), pressure: .Force }, 1000)
+        keys(mut r, [.RightCmd])
+        trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], false)
+        assert r.frozen && look(mut r)
+        let number = r.picture.app_slide
+        assert number > 0 && !orders(mut r).is_empty()
+        match i {
+            0 => keys(mut r, []),
+            1 => keys(mut r, [.RightCmd, .LeftShift]),
+            2 => other_key(mut r),
+            3 => {
+                r.remote.set_on(false)
+                tick(mut r)
+            },
+            _ => revoke(mut r, bloodpad.core.Lease.REASONS[i - 4]),
+        }
+        // The pointer is free in the same step, before anybody has read an order.
+        assert !r.frozen && look(mut r) && r.picture.app_slide == 0 && r.s.sink.ends == [1]
+        assert orders(mut r) == ["apps #$number over ${i == 0}"]
+        touch(mut r, [])
+        tick(mut r)
+        assert orders(mut r).is_empty()
+        end(move r)
+    }
+}
+
+test "two sliders for apps at once have two numbers, and the picture shows the newer one while it goes on" {
+    let r = rig_with(Setup { layout: apps_layout(), pressure: .Force }, 1000)
+    keys(mut r, [.RightCmd])
+    let first: u64 = 0
+    // One finger after the other begins, and the one that began last lifts first.
+    for i in 0..60u64 {
+        let y = 0.9 - 0.01 * std.num.min(i, 30).to_f64()
+        let y2 = 0.9 - 0.01 * i.saturating_sub(30).to_f64()
+        if i < 30 { touch(mut r, [(0.95, y)]) } else { touch(mut r, [(0.95, y), (0.05, y2)]) }
+        if i == 29 {
+            assert look(mut r)
+            first = r.picture.app_slide
+        }
+    }
+    assert first > 0 && look(mut r) && r.picture.app_slide > first
+    let second = r.picture.app_slide
+    let steps = orders(mut r)
+    assert steps.any({ o => number_in(o) == first }) && steps.any({ o => number_in(o) == second }) && steps.all({ o => number_in(o) == first || number_in(o) == second })
+    touch(mut r, [(0.95, 0.6)])
+    assert orders(mut r).contains("apps #$second over true") && look(mut r) && r.picture.app_slide == first
+    keys(mut r, [])
+    assert orders(mut r) == ["apps #$first over true"] && look(mut r) && r.picture.app_slide == 0
+    end(move r)
+}
+
+test "without room for orders nothing waits, and the picture still says that the slide is over" {
+    let r = rig_with(Setup { layout: apps_layout(), pressure: .Force }, 2)
+    keys(mut r, [.RightCmd])
+    trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], false)
+    assert look(mut r) && r.picture.app_slide > 0 && r.picture.lost > 0
+    let lost = r.picture.lost
+    keys(mut r, [])
+    // The end is one of those that are lost.
+    assert !r.frozen && look(mut r) && r.picture.app_slide == 0 && r.picture.lost == lost + 1
+    assert !orders(mut r).any({ o => o.contains("over") })
+    end(move r)
+}
+
+test "a run that ends in the middle of a slide leaves none in the picture" {
+    let (session, remote) = connect(Setup { layout: apps_layout(), pressure: .Force }, Basket { room: 1000, orders: [], log: [] })
+    let r = Rig { s: move session, remote: move remote, picture: Picture.new() }
+    keys(mut r, [.RightCmd])
+    trace_path(mut r, [(0.95, 0.9), (0.95, 0.2)], false)
+    assert look(mut r) && r.picture.app_slide > 0
+    let Rig { s, remote, picture, .. } = move r
+    Session.close(move s)
+    assert remote.look(mut picture) && picture.app_slide == 0
+    Remote.close(move remote)
+}

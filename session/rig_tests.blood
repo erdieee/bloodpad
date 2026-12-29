@@ -20,6 +20,8 @@ impl OrderSink for Basket {
             }}",
             .Slide { control, steps, step, at_ns: _ } => "$control $steps x $step",
             .SlideKeys { zone, up, down, steps, at_ns: _ } => "keys of ${zone.layer}.${zone.zone} $steps x $up | $down",
+            .SlideApps { slide, steps, at_ns: _ } => "apps #$slide $steps",
+            .AppsEnded { slide, chosen, at_ns: _ } => "apps #$slide over $chosen",
             .HoldEnded { .. } => "",
         })
         true

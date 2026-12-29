@@ -57,6 +57,8 @@ pub struct Picture {
     /// Counts slider movements, and shows the last one.
     pub slides: u64 = 0,
     pub slide: Option<Slide> = .None,
+    /// The newest slide that switches apps and still goes on, as in `Order.SlideApps`, or 0. Also right when an order was lost.
+    pub app_slide: u64 = 0,
     /// Counts pressed buttons, and shows the zone of the last one.
     pub presses: u64 = 0,
     pub pressed: Option<u64> = .None,
@@ -106,8 +108,9 @@ priv const AT_LOST: u64 = 30
 priv const AT_PRESSED_IN: u64 = 31
 priv const AT_TOUCH: u64 = 32
 priv const TOUCH_WORDS: u64 = 4
-priv const AT_STROKE: u64 = 96
-priv const WORDS: u64 = 1120
+priv const AT_APPS: u64 = 96
+priv const AT_STROKE: u64 = 97
+priv const WORDS: u64 = 1121
 
 priv const NAME_WORDS: u64 = 4
 
@@ -266,6 +269,7 @@ priv fn decode_picture(mut p: Picture) {
     } else {
         .None
     }
+    p.app_slide = p.word(AT_APPS)
     p.presses = p.word(AT_PRESSES)
     p.pressed = p.maybe(AT_PRESSED)
     let pressed_in = p.word(AT_PRESSED_IN)
@@ -293,7 +297,7 @@ priv fn decode_picture(mut p: Picture) {
 }
 
 priv const CLOSINGS: [bloodpad.core.CloseReason; 4] = [.KeyUp, .OtherModifier, .OtherKey, .Revoked]
-priv const CONTROLS: [bloodpad.core.Control; 6] = [.Volume, .Brightness, .Scroll, .Zoom, .Keys, .Tabs]
+priv const CONTROLS: [bloodpad.core.Control; 7] = [.Volume, .Brightness, .Scroll, .Zoom, .Keys, .Tabs, .Apps]
 
 priv fn closing_code(r: bloodpad.core.CloseReason) -> u64 {
     match r {
@@ -312,5 +316,6 @@ priv fn control_code(c: bloodpad.core.Control) -> u64 {
         .Zoom => 3,
         .Keys => 4,
         .Tabs => 5,
+        .Apps => 6,
     }
 }

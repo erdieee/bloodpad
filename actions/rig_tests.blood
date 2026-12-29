@@ -22,6 +22,8 @@ priv struct World {
     keys: bool = false,
     muted: bool = false,
     front: str = "com.apple.finder",
+    /// The processes that there are.
+    running: Vec<i32> = [],
     /// Whether `log` has what the app is asked about the pad, and what comes of it.
     logs_pad: bool = false,
     pad_trouble: str = "",
@@ -147,6 +149,7 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
         note_call(f, "front")?
         front_of(f)
     }
+    fn is_running(pid: i32) -> bool { f.with_mutex { mut w => w.running.contains(pid) } }
     fn find_file(path: str) -> File fails { Trouble } {
         note_call(f, "find $path")?
         file_of(f)

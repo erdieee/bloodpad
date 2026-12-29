@@ -22,6 +22,12 @@ pub service Desktop {
     /// The bundle id of the app in front, or "".
     fn front_app() -> str
     fn running_apps() -> Vec<RunningApp>
+    /// The apps with an icon in the Dock, in no special order, also hidden ones. Each path only once.
+    fn open_apps() -> Vec<OpenApp>
+    /// Where the app in front is, or "".
+    fn front_path() -> str
+    /// The process ids of the apps with windows on the screen, the front one first.
+    fn window_apps() -> Vec<i32>
     fn login() -> Login
     fn set_login(on: bool)
     /// One tick of the trackpad.
@@ -41,7 +47,7 @@ pub service Desktop {
 }
 
 pub layer Desktop.Live: Desktop needs {
-    Cocoa, std.mem.Arena, std.sys.Clock, std.sys.Fs, bloodpad.platform.Access, bloodpad.platform.AccessPrompt, bloodpad.platform.Haptics, bloodpad.system.AppKit, bloodpad.system.Cf,
+    Cocoa, std.mem.Arena, std.sys.Clock, std.sys.Fs, bloodpad.platform.Access, bloodpad.platform.AccessPrompt, bloodpad.platform.Haptics, bloodpad.system.AppKit, bloodpad.system.Ax, bloodpad.system.Cf,
     bloodpad.system.Keyboard,
 } {
     // Not the one of the touch task, which only has it open while a key is held.
@@ -78,15 +84,26 @@ pub layer Desktop.Live: Desktop needs {
             let a = Cocoa.at(all, i)
             // Only those with windows and a Dock icon.
             if Cocoa.policy(a) != 0 { continue }
-            let app = RunningApp {
-                name: text_of(Cocoa.app_name(a)), bundle_id: text_of(Cocoa.bundle_id(a)),
-                path: if Cocoa.bundle_url(a) is .Some(url) { text_of(Cocoa.path(url)) } else { "" },
-            }
+            let app = RunningApp { name: text_of(Cocoa.app_name(a)), bundle_id: text_of(Cocoa.bundle_id(a)), path: path_of(a) }
             if !app.name.is_empty() && !app.bundle_id.is_empty() { out.push(app) }
         }
         out.sort_by({ (a: RunningApp, b: RunningApp) -> std.Ordering => a.name.cmp(b.name) })
         out
     }
+    fn open_apps() -> Vec<OpenApp> {
+        let all = Cocoa.running_apps(Cocoa.workspace(Cocoa.ns_workspace()))
+        let out: Vec<OpenApp> = []
+        for i in 0..Cocoa.count(all) {
+            let a = Cocoa.at(all, i)
+            if Cocoa.policy(a) != REGULAR { continue }
+            let app = OpenApp { name: text_of(Cocoa.app_name(a)), path: path_of(a), pid: Cocoa.pid(a) }
+            // A program without a bundle can't be brought to the front with `open`.
+            if app.path.starts_with("/") && app.path.ends_with(".app") && !out.any({ x => x.path == app.path }) { out.push(app) }
+        }
+        out
+    }
+    fn front_path() -> str { if Cocoa.front_app(Cocoa.workspace(Cocoa.ns_workspace())) is .Some(a) { path_of(a) } else { "" } }
+    fn window_apps() -> Vec<i32> { bloodpad.system.window_apps() }
     fn login() -> Login { login_state() }
     fn set_login(on: bool) { set_login_item(on) }
     fn feel(strength: bloodpad.core.HapticStrength) {
@@ -105,6 +122,9 @@ pub layer Desktop.Live: Desktop needs {
     fn write_file(path: str, text: str) -> Result<(), str> { write_checked(path, text) }
     fn show_file(path: str) { let _ = Cocoa.reveal(Cocoa.workspace(Cocoa.ns_workspace()), ns(path), ns("")) }
 }
+
+/// Where a running app is, or "".
+priv fn path_of(app: Obj) -> str needs { Cocoa } { if Cocoa.bundle_url(app) is .Some(url) { text_of(Cocoa.path(url)) } else { "" } }
 
 /// The page of System Settings with the list for `what`. The one where apps are added by hand has another address.
 fn privacy_link(what: Permission, macos: str) -> str {
