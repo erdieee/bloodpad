@@ -281,8 +281,11 @@ pub struct Moved {
 
 /// Which place put the window where it is `now`.
 pub fn Moved.place_at(m: Moved, now: bloodpad.core.Rect) -> Option<Place> {
-    if is_same_place(now, m.got) { m.place } else if is_same_place(now, m.asked) { m.tried } else { .None }
+    if is_same_place(now, m.got) { m.place } else if is_same_place(now, m.asked) || is_same_place(now, m.grown_late()) { m.tried } else { .None }
 }
+
+/// Where the window is if the app takes the size only after Bloodpad stopped looking: that size, but at the corner for the old one.
+priv fn Moved.grown_late(m: Moved) -> bloodpad.core.Rect { bloodpad.core.Rect { x: m.got.x, y: m.got.y, ..m.asked } }
 
 /// The place that counts after `tried` failed, where `last` had put the window at `now` and it is at `at` since. A size that failed is tried
 /// again the next time.
@@ -291,7 +294,9 @@ pub fn place_after_failure(last: Option<Place>, tried: Place, now: bloodpad.core
 }
 
 /// Whether the window is still where Bloodpad left it. If not, the user moved it, and `before` no longer counts.
-pub fn Moved.still_counts(m: Moved, now: bloodpad.core.Rect) -> bool { is_same_place(now, m.got) || is_same_place(now, m.asked) }
+pub fn Moved.still_counts(m: Moved, now: bloodpad.core.Rect) -> bool {
+    is_same_place(now, m.got) || is_same_place(now, m.asked) || is_same_place(now, m.grown_late())
+}
 
 /// The size that a window at `now` gets when it is asked for the one of `to`. A side that the app refused the last time stays as it is,
 /// unless the new wish goes the other way. A small difference may only be rounding, so then only the same wish counts as refused. Only

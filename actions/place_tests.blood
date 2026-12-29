@@ -246,4 +246,12 @@ test "a move that is carried out late counts for the place that was asked for" {
     let (a, b) = (rect(0.0, 40.0, 750.0, 900.0), rect(750.0, 40.0, 750.0, 900.0))
     let m = Moved { before: a, asked: b, got: a, place: .Some(left), tried: .Some(right) }
     assert m.place_at(a) == .Some(left) && m.place_at(b) == .Some(right) && m.place_at(rect(300.0, 40.0, 750.0, 900.0)) is .None
+    // The size came after the window was put aside for the old one.
+    let late = Moved { before: a, asked: b, got: rect(1100.0, 40.0, 400.0, 300.0), place: .Some(left), tried: .Some(right) }
+    let grown = rect(1100.0, 40.0, 750.0, 900.0)
+    assert late.still_counts(grown) && late.place_at(grown) == .Some(right) && late.place_at(late.got) == .Some(left)
+    // Only one side of it, another size, and another corner are the user's.
+    for hand in [rect(1100.0, 40.0, 750.0, 300.0), rect(1100.0, 40.0, 400.0, 900.0), rect(1100.0, 40.0, 700.0, 900.0), rect(1000.0, 40.0, 750.0, 900.0), rect(1100.0, 90.0, 750.0, 900.0)] {
+        assert !late.still_counts(hand) && late.place_at(hand) is .None
+    }
 }

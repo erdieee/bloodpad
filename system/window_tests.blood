@@ -764,3 +764,68 @@ test "a size that was refused with an error is asked for again, and a silent no 
     }
     put_away(move d)
 }
+
+/// Lets the app show the size that it was asked for last.
+priv fn catch_up(d: Shared<Mutex<Desktop>>) {
+    d.with_mutex { mut d =>
+        d.panes[0].waits = 0
+        let _ = d.look(0)
+        d.panes[0].delay = 0
+    }
+}
+
+test "a size that comes after Bloodpad stopped looking is not a move by hand" {
+    // One gets larger, the other smaller. Each is first put where it fits with its old size.
+    for (start, aside) in [(box(200.0, 200.0, 400.0, 300.0), 1100.0f64), (box(100.0, 100.0, 1300.0, 800.0), 200.0)] {
+        for place in ["restore", "right_half", "left_half", "by hand"] {
+            let d = Shared.new_mutex(Desktop { panes: [Pane { at: start, delay: 1000 }] })
+            provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+                let moves = Shared.new_mutex(Moves {})
+                assert tap(d, moves, 0, "right_half") == "" && at_of(d, 0) == box(aside, 40.0, start.w, start.h)
+                catch_up(d)
+                assert at_of(d, 0) == box(aside, 40.0, 750.0, 900.0)
+                match place {
+                    "right_half" => tap_through(d, moves, 0, place, [box(500.0, 40.0, 1000.0, 900.0), box(1000.0, 40.0, 500.0, 900.0), box(750.0, 40.0, 750.0, 900.0)])
+                    "left_half" => tap_through(d, moves, 0, place, [box(0.0, 40.0, 750.0, 900.0)])
+                    "by hand" => {
+                        // Dragged after that, and then made narrower: each time it is the user's.
+                        for hand in [box(aside - 90.0, 60.0, 750.0, 900.0), box(aside, 40.0, 690.0, 900.0)] {
+                            d.with_mutex { mut d => d.panes[0].at = hand }
+                            assert tap(d, moves, 0, "restore").contains("you moved it since") && at_of(d, 0) == hand
+                            tap_through(d, moves, 0, "right_half", [box(750.0, 40.0, 750.0, 900.0)])
+                        }
+                        goes_back(d, moves, box(aside, 40.0, 690.0, 900.0))
+                    }
+                    _ => {}
+                }
+                if place != "by hand" { goes_back(d, moves, start) }
+                close_moves(move moves)
+            }
+            put_away(move d)
+        }
+    }
+}
+
+priv fn goes_back(d: Shared<Mutex<Desktop>>, moves: Shared<Mutex<Moves>>, to: bloodpad.core.Rect) needs { Windows, std.sys.Clock } {
+    assert tap(d, moves, 0, "restore") == "" && at_of(d, 0) == to
+}
+
+test "a window that the user moves or resizes after it kept its size starts at half" {
+    let small = box(200.0, 200.0, 400.0, 300.0)
+    // Dragged, made as wide or as high as was asked, moved and resized, and nearly the size that the app had refused.
+    for hand in [box(1000.0, 40.0, 400.0, 300.0), box(1100.0, 40.0, 750.0, 300.0), box(1100.0, 40.0, 400.0, 900.0), box(750.0, 40.0, 750.0, 300.0), box(900.0, 40.0, 600.0, 800.0), box(1100.0, 40.0, 740.0, 890.0)] {
+        let d = Shared.new_mutex(Desktop { panes: [Pane { at: small, is_stubborn: true }] })
+        provide { DesktopClock(d.share()), Windows.Fake(d.share()) } {
+            let moves = Shared.new_mutex(Moves {})
+            assert tap(d, moves, 0, "right_half") == "" && at_of(d, 0) == box(1100.0, 40.0, 400.0, 300.0)
+            d.with_mutex { mut d =>
+                d.panes[0].at = hand
+                d.panes[0].is_stubborn = false
+            }
+            tap_through(d, moves, 0, "right_half", [box(750.0, 40.0, 750.0, 900.0)])
+            assert tap(d, moves, 0, "restore") == "" && at_of(d, 0) == hand
+            close_moves(move moves)
+        }
+        put_away(move d)
+    }
+}
