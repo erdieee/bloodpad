@@ -92,6 +92,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
     // Dropping it is all that Undo does then: the change before it was a good one.
     if !(msg is .Undo && had_draft && !saved) { s.act(msg, open) }
     if s.message.is_empty() { s.message = said }
+    s.find_mixed()
     // The keys go to the list while it is open, and then back to its field.
     if s.list is .Some(_) { cmds.focus(list_keys()) } else if open is .Some(o) && !(o.from == ui.NO_KEY) { cmds.focus(o.from) }
 }
@@ -187,7 +188,7 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
         .DeleteShape(name) => if s.this_layer() is .Some(l) {
             let spot = bloodpad.config.Spot { layer: l.name.clone() }
             let after = try bloodpad.config.delete_shape(s.layout_text, spot, name)
-            let _ = s.put_layout("remove ${pretty(name)}", .None, after)
+            let _ = s.put_layout("remove ${shape_title(name)}", .None, after)
         },
         .Learn => s.lesson = .Some(Lesson { name: free_name("my_shape", s.shape_names()) }),
         .StopLearning => s.lesson = .None,
@@ -198,9 +199,9 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
         .SaveShape => s.save_shape(),
         .ForgetShape(name) => {
             if s.uses_shape(name) {
-                s.message = "${pretty(name)} is still used. Take it out of the pads first."
+                s.message = "${shape_title(name)} is still used. Take it out of the pads first."
             } else {
-                let _ = s.put_shapes("delete ${pretty(name)}", [x.clone() for x in s.learned if x.name != name])
+                let _ = s.put_shapes("delete ${shape_title(name)}", [x.clone() for x in s.learned if x.name != name])
             }
         },
         .PickApp(at) => s.app = at,
@@ -600,7 +601,7 @@ fn State.put_action(mut s: State, t: Target, a: bloodpad.core.Action, field: Opt
         .Shape(name) => if s.this_layer() is .Some(l) {
             let spot = bloodpad.config.Spot { layer: l.name.clone() }
             let after = try bloodpad.config.set_shape(s.layout_text, spot, name, a)
-            let _ = s.put_layout("action of ${pretty(name)}", field, after)
+            let _ = s.put_layout("action of ${shape_title(name)}", field, after)
         },
         .AppZone(zone) => {
             let _ = s.change_app_zone(bloodpad.core.ZoneChange { action: .Some(a.clone()), ..s.app_zone(zone) }, field)
@@ -671,9 +672,10 @@ fn State.set_mode(mut s: State, zone: str, mode: u64) needs { std.sys.Fs } {
     let _ = s.put_layout("${pretty(zone)} in $app_name", .None, after)
 }
 
-/// All shapes there are, built-in ones first.
+/// All shapes there are: built-in ones first, then the letters, then those of the user.
 pub fn State.shape_names(s: State) -> Vec<str> {
     let out = [n.clone() for n in bloodpad.core.BUILT_IN_SHAPES]
+    for n in bloodpad.core.BUILT_IN_LETTERS { out.push(n.clone()) }
     for x in s.learned { if !out.contains(x.name) { out.push(x.name.clone()) } }
     out
 }
@@ -693,7 +695,7 @@ fn State.use_shape(mut s: State, name: str) needs { std.sys.Fs } {
     let .Some(l) = s.this_layer() else { return }
     let spot = bloodpad.config.Spot { layer: l.name.clone() }
     let after = try bloodpad.config.set_shape(s.layout_text, spot, name, .OpenApp("Safari"))
-    let _ = s.put_layout("add ${pretty(name)}", .None, after)
+    let _ = s.put_layout("add ${shape_title(name)}", .None, after)
 }
 
 fn State.save_shape(mut s: State) needs { std.sys.Fs } {
@@ -705,14 +707,14 @@ fn State.save_shape(mut s: State) needs { std.sys.Fs } {
         .Err(e) => problem = "${sentence(e.reason())}.",
         .Ok(shape) => {
             let set = bloodpad.core.ShapeSet.new(s.learned.view_of())
-            if bloodpad.core.BUILT_IN_SHAPES.any({ n => n == shape.name }) {
-                problem = "There is already a shape called ${pretty(shape.name)}. Choose another name."
+            if bloodpad.core.is_built_in_shape(shape.name) {
+                problem = "There is already a shape called ${shape_title(shape.name)}. Choose another name."
             } else if !warned && set.too_close(shape, limits) is .Some(close) {
-                problem = "This looks a lot like ${pretty(close.name)}, so the two may get mixed up. Draw something else, or save it anyway."
+                problem = "This looks a lot like ${shape_in_words(close.name)}, so the two may get mixed up. Draw something else, or save it anyway."
             } else {
                 let shapes = [x.clone() for x in s.learned if x.name != shape.name]
                 shapes.push(shape.clone())
-                if s.put_shapes("learn ${pretty(shape.name)}", shapes) {
+                if s.put_shapes("learn ${shape_title(shape.name)}", shapes) {
                     s.lesson = .None
                     if s.free_shapes().contains(shape.name) { s.use_shape(shape.name) }
                 }

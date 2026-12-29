@@ -17,6 +17,9 @@ pub struct ShapeLimits {
     pub least_alike: f64 = 0.75,
     /// A new shape that fits an existing one this well gets a warning.
     pub close_score: f64 = 0.75,
+    /// A letter and another shape that fit this well get mixed up when a layer has both. Between a check and a V it is 0.85, and between a
+    /// circle and a C, which are told apart, 0.78.
+    pub mixed_score: f64 = 0.80,
 }
 
 /// Samples that a shape is learned from.
@@ -67,7 +70,7 @@ pub enum Unclear {
     TooShort,
     /// `nearest` is `None` when nothing looks like it at all.
     LowScore { nearest: Option<str>, score: f64 },
-    /// It looks more like a built-in shape that the layer doesn't use, or that a learned one replaced.
+    /// It looks more like a built-in shape of the same kind that the layer doesn't use, or that a learned one replaced.
     OtherShape { name: str, score: f64 },
     TooClose { first: str, second: str, margin: f64 },
 }
@@ -157,7 +160,7 @@ priv fn LearnedShape.known(l: LearnedShape) -> KnownShape {
 
 /// The best score of any sample.
 priv fn score_of(k: KnownShape, t: Trace, rotation: f64) -> f64 {
-    if k.is_closed && t.gap > LARGEST_GAP { return 0.0 }
+    if k.is_closed && t.gap > LARGEST_GAP || k.is_letter && t.gap < LEAST_LETTER_GAP { return 0.0 }
     let best: f64 = 0.0
     for sample in k.traces { best = std.f64.max(best, agreement(t, sample, rotation)) }
     if t.line is .Some(at) {
@@ -169,6 +172,7 @@ priv fn score_of(k: KnownShape, t: Trace, rotation: f64) -> f64 {
 /// The built-in shapes and the learned ones. A learned shape replaces a built-in one, or an earlier one, with the same name.
 pub fn ShapeSet.new(learned: [LearnedShape]) -> ShapeSet {
     let shapes = [built_in_shape(name) for name in BUILT_IN_SHAPES]
+    for name in BUILT_IN_LETTERS { shapes.push(built_in_letter(name)) }
     let replaced: Vec<KnownShape> = []
     for l in learned {
         let k = l.known()
@@ -196,7 +200,8 @@ pub fn ShapeSet.set_rotation(mut s: ShapeSet, name: str, degrees: f64) -> bool {
 
 /// What a stroke in mm is. A stroke that was cancelled or got too long is not whole and has no business here. The answer is
 /// one of the shapes in `used`, those of the open layer. Built-in shapes that aren't used or were replaced only have a say against another
-/// built-in one: a square is no circle, although nothing in the layer looks more like it.
+/// built-in one: a square is no circle, although nothing in the layer looks more like it. Letters only have a say against letters, and the
+/// others against the others. Otherwise the zigzag would hold back M, N, W and Z in every layer without it.
 pub fn ShapeSet.recognize(s: ShapeSet, stroke: [Point], used: [str], limits: ShapeLimits) -> Recognition {
     if !(diagonal_of(usable_points(stroke)) >= limits.least_mm) { return .Unclear(.TooShort) }
     let .Some(t) = trace(stroke) else { return .Unclear(.TooShort) }
@@ -204,26 +209,19 @@ pub fn ShapeSet.recognize(s: ShapeSet, stroke: [Point], used: [str], limits: Sha
     let second: Option<u64> = .None
     let best: f64 = 0.0
     let next: f64 = 0.0
-    // The best built-in shape that can't be the answer.
-    let other = ""
-    let other_score: f64 = 0.0
-    for k in s.replaced {
-        let score = score_of(k, t, k.rotation)
-        if score > other_score {
-            other = k.name.clone()
-            other_score = score
-        }
-    }
+    // Without a letter in the layer, letters have no say at all.
+    let has_letters = s.shapes.any({ k => k.is_letter && used.any({ u => u == k.name }) })
+    // The best built-in shapes that can't be the answer: first of those that are no letter, then of the letters.
+    let others = ["", ""]
+    let other_scores: [f64; 2] = [0.0, 0.0]
+    for k in s.replaced { note_other(mut others, mut other_scores, k, score_of(k, t, k.rotation)) }
     for i in 0..s.shapes.len() {
         let k = s.shapes[i]
         let is_used = used.any({ u => u == k.name })
-        if !is_used && !k.is_built_in { continue }
+        if !is_used && (!k.is_built_in || k.is_letter && !has_letters) { continue }
         let score = score_of(k, t, k.rotation)
         if !is_used {
-            if score > other_score {
-                other = k.name.clone()
-                other_score = score
-            }
+            note_other(mut others, mut other_scores, k, score)
             continue
         }
         if score > best {
@@ -240,13 +238,22 @@ pub fn ShapeSet.recognize(s: ShapeSet, stroke: [Point], used: [str], limits: Sha
     let name = s.shapes[i].name.clone()
     let least = if s.shapes[i].is_built_in { limits.least_score } else { limits.least_learned_score }
     if !(best >= least) { return .Unclear(.LowScore { nearest: .Some(name), score: best }) }
-    if s.shapes[i].is_built_in && other_score > best {
-        return .Unclear(.OtherShape { name: other, score: other_score })
+    let kind: u64 = if s.shapes[i].is_letter { 1 } else { 0 }
+    if s.shapes[i].is_built_in && other_scores[kind] > best {
+        return .Unclear(.OtherShape { name: others[kind].clone(), score: other_scores[kind] })
     }
     if second is .Some(j) && !(best - next >= limits.least_margin) {
         return .Unclear(.TooClose { first: name, second: s.shapes[j].name.clone(), margin: best - next })
     }
     .Recognized { name, score: best }
+}
+
+/// Remembers `k` if no other shape of its kind that can't be the answer fits better.
+priv fn note_other(mut others: [str; 2], mut scores: [f64; 2], k: KnownShape, score: f64) {
+    let kind: u64 = if k.is_letter { 1 } else { 0 }
+    if !(score > scores[kind]) { return }
+    others[kind] = k.name.clone()
+    scores[kind] = score
 }
 
 /// Why a stroke does nothing.
@@ -290,6 +297,26 @@ pub fn ShapeSet.too_close(s: ShapeSet, new: LearnedShape, limits: ShapeLimits) -
         for k in s.shapes {
             if k.name == new.name { continue }
             let score = score_of(k, t, std.f64.max(k.rotation, new.rotation_degrees))
+            if score >= most {
+                most = score
+                closest = .Some(CloseShape { name: k.name.clone(), score })
+            }
+        }
+    }
+    closest
+}
+
+/// The shape in `used` that `name` gets mixed up with, when one of the two is a built-in letter. The letters go well together, and so do the
+/// other built-in shapes. For learned shapes there is `too_close` before they are saved.
+pub fn ShapeSet.mixed_up_with(s: ShapeSet, name: str, used: [str], limits: ShapeLimits) -> Option<CloseShape> {
+    let .Some(i) = s.shapes.find_index({ k => k.name == name }) else { return .None }
+    let new = s.shapes[i]
+    let closest: Option<CloseShape> = .None
+    let most = limits.mixed_score
+    for k in s.shapes {
+        if k.is_letter == new.is_letter || !used.any({ u => u == k.name }) { continue }
+        for t in new.traces {
+            let score = score_of(k, t, std.f64.max(k.rotation, new.rotation))
             if score >= most {
                 most = score
                 closest = .Some(CloseShape { name: k.name.clone(), score })

@@ -361,7 +361,7 @@ test "saved samples give the same shape again, and replace a built-in one" {
     // Learning from what was saved must keep working.
     let again = learned("check", l.samples)
     let s = ShapeSet.new([l, again])
-    assert s.names() == names_of(BUILT_IN_SHAPES)
+    assert s.names() == everything()
     assert s.contains("check") && s.contains("circle") && !s.contains("ell")
     assert found(s, arrow(0.0), DEFAULT_SHAPES) == "check"
     let p = Pen { state: 9006 }
@@ -403,8 +403,10 @@ test "learning warns about a shape that looks the same" {
     assert s.too_close(round, limits) is .Some(c) && c.name == "circle" && c.score > 0.9
     let bent = learned("ell", [ell(25.0, 5.0), ell(30.0, 5.0), ell(35.0, 5.0)])
     assert s.too_close(bent, limits) is .Some(c) && c.name == "corner"
-    // The same name replaces the shape, so it isn't compared.
-    assert s.too_close(learned("corner", bent.samples), limits) == .None
+    // The same name replaces the shape, so it isn't compared. The next one is the built-in letter.
+    assert s.too_close(learned("corner", bent.samples), limits) is .Some(c) && c.name == "letter_l"
+    let letters = ShapeLimits { close_score: 0.99 }
+    assert s.too_close(bent, letters) is .Some(c) && c.name == "corner" && s.too_close(learned("corner", bent.samples), letters) == .None
     assert s.too_close(learned("arrow", [arrow(0.0), arrow(3.0), arrow(-3.0)]), limits) == .None
 }
 

@@ -24,11 +24,13 @@ priv fn shapes_page(mut v: ui.View<Msg>, s: State, l: Look) {
             for i in 0..layer.shapes.len() {
                 let name = layer.shapes[i].shape.clone()
                 if i > 0 { rule(mut v, l, "r$i") }
-                line(mut v, l, "shape-$name", .Shapes, pretty(name), "", VALUE) { mut v =>
+                line(mut v, l, "shape-$name", .Shapes, shape_title(name), if bloodpad.core.is_built_in_letter(name) { "Write it in one stroke" } else { "" }, VALUE) { mut v =>
                     action_editor(mut v, s, l, "action", .Shape(name.clone()), 200.0)
-                    icon_press(mut v, l, "remove", .Close, "Remove ${pretty(name)} from this pad", .DeleteShape(name.clone()))
+                    icon_press(mut v, l, "remove", .Close, "Remove ${shape_title(name)} from this pad", .DeleteShape(name.clone()))
                 }
                 action_note(mut v, s, l, "note-$name", .Shape(name.clone()))
+                let other = s.mixed_with(name)
+                if !other.is_empty() { alarm(mut v, l, "mixed-$name", mixed_words(other)) }
             }
         }
     }
@@ -38,10 +40,15 @@ priv fn shapes_page(mut v: ui.View<Msg>, s: State, l: Look) {
             for i in 0..s.learned.len() {
                 let name = s.learned[i].name.clone()
                 if i > 0 { rule(mut v, l, "r$i") }
-                line(mut v, l, "own-$name", .Shapes, pretty(name), "", VALUE) { mut v => icon_press(mut v, l, "forget", .Trash, "Delete ${pretty(name)}", .ForgetShape(name.clone())) }
+                line(mut v, l, "own-$name", .Shapes, shape_title(name), "", VALUE) { mut v => icon_press(mut v, l, "forget", .Trash, "Delete ${shape_title(name)}", .ForgetShape(name.clone())) }
             }
         }
     }
+}
+
+/// Said below a shape that looks like `other`, as long as the pad uses both.
+priv fn mixed_words(other: str) -> str {
+    "Looks a lot like ${shape_in_words(other)}, which this pad uses too. Bloodpad may take one for the other, or do nothing."
 }
 
 priv fn lesson(mut v: ui.View<Msg>, s: State, l: Look, x: Lesson) {

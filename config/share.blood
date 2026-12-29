@@ -106,13 +106,14 @@ priv fn refused_at(text: str, file: str, keys: Vec<str>, reason: str) -> Refused
 
 /// The names of the shapes in the pad that aren't built in. How they are drawn isn't in the file, so its new user has to record them.
 pub fn Pad.own_shapes(p: Pad) -> Vec<str> {
-    [s.shape.clone() for s in p.layer.shapes if !bloodpad.core.BUILT_IN_SHAPES.any({ k => k == s.shape })]
+    [s.shape.clone() for s in p.layer.shapes if !bloodpad.core.is_built_in_shape(s.shape)]
 }
 
 /// The first version of Bloodpad that can read the pad, or "" when every version with pad files can.
 pub fn Pad.needs_version(p: Pad) -> str {
     let out = ""
     each_action(alone(p)) { _, action => if action is .Mac(_) { out = "0.3.0" } }
+    if p.layer.shapes.any({ x => bloodpad.core.is_built_in_letter(x.shape) }) { out = "0.4.0" }
     out
 }
 

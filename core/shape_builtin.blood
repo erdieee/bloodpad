@@ -6,12 +6,26 @@ pub const BUILT_IN_SHAPES: [str; 10] = [
     "circle", "check", "triangle", "square", "zigzag", "caret", "line_left", "line_right", "line_up", "line_down",
 ]
 
+/// The capital letters that work without training, each written in one stroke. `layout.toml` calls them `letter_c` and so on, so that
+/// a user's own shape called "c" stays what it is.
+///
+/// O is the circle, and other letters need several strokes. D, G, J and P are left out on purpose: many circles and squares would be a D or a G, a
+/// plain curve would be a J, and a D would often be a P.
+pub const BUILT_IN_LETTERS: [str; 9] = ["letter_c", "letter_l", "letter_m", "letter_n", "letter_s", "letter_u", "letter_v", "letter_w", "letter_z"]
+
+/// Whether `name` works without training.
+pub fn is_built_in_shape(name: str) -> bool { BUILT_IN_SHAPES.any({ n => n == name }) || is_built_in_letter(name) }
+
+pub fn is_built_in_letter(name: str) -> bool { BUILT_IN_LETTERS.any({ n => n == name }) }
+
 /// A shape to compare strokes with: samples, or directions in degrees for straight lines.
 priv struct KnownShape {
     name: str,
     /// How far a stroke may be turned, in degrees.
     rotation: f64,
     is_built_in: bool = false,
+    /// One of `BUILT_IN_LETTERS`. These hold back only each other, see `ShapeSet.recognize`.
+    is_letter: bool = false,
     /// Whether a stroke has to end near its start.
     is_closed: bool = false,
     traces: Vec<Trace> = [],
@@ -20,6 +34,9 @@ priv struct KnownShape {
 
 /// A closed shape may start at any point of its ring; every second one is near enough.
 priv const RING_STEP: u64 = 2
+
+/// How far a letter leans over in the second half of its samples, as a part of its height.
+priv const LETTER_SLANT: f64 = 0.25
 
 /// The built-in shape `name`, or an empty one that nothing fits.
 priv fn built_in_shape(name: str) -> KnownShape {
@@ -72,6 +89,119 @@ priv fn built_in_shape(name: str) -> KnownShape {
         _ => {},
     }
     k
+}
+
+/// The built-in letter `name`, or an empty shape that nothing fits. Each has the ways people write it in one stroke, narrow and wide.
+priv fn built_in_letter(name: str) -> KnownShape {
+    let k = KnownShape { name: name.clone(), rotation: 25.0, is_built_in: true, is_letter: true }
+    match name {
+        "letter_c" => {
+            for width in [0.6f64, 0.9] {
+                for open in [35.0f64, 60.0] { add_letter(mut k, arc(0.0, 0.0, width, 1.0, open, 360.0 - open)) }
+            }
+        },
+        "letter_l" => {
+            for foot in [0.4f64, 0.6, 0.85] { add_strokes(mut k, [corner(0.0, 0.0), corner(0.0, 1.0), corner(foot, 1.0)]) }
+        },
+        "letter_m" => {
+            for width in [0.7f64, 0.95, 1.25] {
+                for middle in [0.45f64, 0.75, 1.0] {
+                    for top in tops() { add_strokes(mut k, joined(top, [corner(width / 2.0, middle), corner(width, 0.0), corner(width, 1.0)])) }
+                }
+            }
+        },
+        "letter_n" => {
+            for width in [0.4f64, 0.6, 0.8, 1.05] {
+                for top in tops() { add_strokes(mut k, joined(top, [corner(width, 1.0), corner(width, 0.0)])) }
+            }
+        },
+        "letter_s" => {
+            for width in [0.24f64, 0.36] {
+                for start in [20.0f64, 55.0] {
+                    for end in [20.0f64, 55.0] {
+                        // Both halves alike, and a smaller one on top.
+                        for top in [0.25f64, 0.21] {
+                            let low = 0.5 - top
+                            add_letter(mut k, joined(arc(0.0, top, width, top, start, 270.0), arc(0.0, 1.0 - low, width, low, 90.0, end - 180.0)))
+                        }
+                    }
+                }
+            }
+        },
+        "letter_u" => {
+            for width in [0.28f64, 0.42] {
+                for deep in [0.25f64, 0.4] {
+                    add_letter(mut k, joined([corner(-width, 0.0)], joined(arc(0.0, 1.0 - deep, width, deep, 180.0, 360.0), [corner(width, 0.0)])))
+                }
+            }
+        },
+        "letter_v" => {
+            for width in [0.55f64, 0.75, 1.0] { add_strokes(mut k, [corner(0.0, 0.0), corner(width / 2.0, 1.0), corner(width, 0.0)]) }
+        },
+        "letter_w" => {
+            for width in [0.8f64, 1.15, 1.5] {
+                for middle in [0.0f64, 0.25, 0.5] {
+                    add_strokes(mut k, [corner(0.0, 0.0), corner(width * 0.25, 1.0), corner(width * 0.5, middle), corner(width * 0.75, 1.0), corner(width, 0.0)])
+                    // With round bottoms.
+                    let half = joined([corner(0.0, 0.0)], arc(width * 0.25, 0.65, width * 0.25, 0.35, 180.0, 360.0))
+                    let rest = joined([corner(width * 0.5, middle)], arc(width * 0.75, 0.65, width * 0.25, 0.35, 180.0, 360.0))
+                    add_strokes(mut k, joined(half, joined(rest, [corner(width, 0.0)])))
+                }
+            }
+        },
+        "letter_z" => {
+            for width in [0.55f64, 0.75, 1.0] {
+                // Flat bars, and bars that rise to the right.
+                for rise in [0.0f64, 0.1] { add_strokes(mut k, [corner(0.0, rise), corner(width, 0.0), corner(0.0, 1.0), corner(width, 1.0 - rise)]) }
+            }
+        },
+        _ => {},
+    }
+    k
+}
+
+/// Adds a letter 1 high, upright and leaning over to the right like italics.
+priv fn add_letter(mut k: KnownShape, points: [Point]) {
+    for slant in [0.0f64, LETTER_SLANT] { add_path(mut k, [corner(p.x - p.y * slant, p.y) for p in points]) }
+}
+
+/// Adds a letter made of straight strokes. Its first and last strokes are often shorter or longer than they should be, and that moves all
+/// corners along the way, where the directions are compared.
+priv fn add_strokes(mut k: KnownShape, points: [Point]) {
+    let last = points.len() - 1
+    for start in [-0.1f64, 0.1] {
+        for end in [-0.1f64, 0.1] {
+            let out = points.to_vec()
+            out[0] = beyond(points[1], points[0], start)
+            out[last] = beyond(points[last - 1], points[last], end)
+            add_letter(mut k, out)
+        }
+    }
+}
+
+/// The point `by` further than `b`, seen from `a`.
+priv fn beyond(a: Point, b: Point, by: f64) -> Point {
+    let part = by / length_between(a, b)
+    corner(b.x + (b.x - a.x) * part, b.y + (b.y - a.y) * part)
+}
+
+/// The upright stroke before the rest of an M or N, up to its top: from the bottom, or down first and up again on the same line.
+priv fn tops() -> Vec<Vec<Point>> { [[corner(0.0, 1.0), corner(0.0, 0.0)], [corner(0.0, 0.0), corner(0.0, 1.0), corner(0.0, 0.0)]] }
+
+priv fn joined(a: [Point], b: [Point]) -> Vec<Point> {
+    let out = a.to_vec()
+    for p in b { out.push(p) }
+    out
+}
+
+/// A part of an oval. The angles are in degrees: 0 is right, 90 is up.
+priv fn arc(x: f64, y: f64, width: f64, height: f64, from: f64, to: f64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for i in 0..=32u64 {
+        let (sin, cos) = std.f64.sin_cos((from + (to - from) * i.to_f64() / 32.0) * std.f64.PI / 180.0)
+        out.push(corner(x + width * cos, y - height * sin))
+    }
+    out
 }
 
 priv fn corner(x: f64, y: f64) -> Point { Point { x, y } }

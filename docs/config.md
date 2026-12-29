@@ -163,8 +163,21 @@ check = { macro = "new_note" }
 line_left = { window = "left_half" }
 ```
 
-These work without training: `circle`, `check`, `triangle`, `square`, `zigzag`, `caret`, `line_left`, `line_right`, `line_up`, `line_down`. Any other
-name is a shape that you record under **Shapes** in the settings window by drawing it three times. Names have up to 32 letters (a to z), digits, `_` or `-`.
+These work without training: `circle`, `check`, `triangle`, `square`, `zigzag`, `caret`, `line_left`, `line_right`, `line_up`, `line_down`.
+
+So do nine capital letters: `letter_c`, `letter_l`, `letter_m`, `letter_n`, `letter_s`, `letter_u`, `letter_v`, `letter_w`, `letter_z`. Write each one in
+one stroke, without lifting the finger. For O, use `circle`.
+
+- **C** starts at the top. Leave it clearly open: a C that is nearly closed is a circle, and the default pad uses the circle.
+- **M and N** may start at the bottom, or with a stroke down and up again.
+- **U** ends at the top, without a last stroke down.
+
+Some shapes look alike. If a layer uses two of them, Bloodpad may take one for the other, or do nothing. So don't use `letter_v` and `check` in the same
+layer, and don't use `zigzag` together with `letter_m`, `letter_n`, `letter_w` or `letter_z`. The settings window warns you about such pairs,
+but not about a shape that you add for a single app only.
+
+Any other name is a shape that you record under **Shapes** in the settings window by drawing it three times.
+Names have up to 32 letters (a to z), digits, `_` or `-`.
 
 ### Actions
 
@@ -448,7 +461,8 @@ steps = [
 - The drawings of recorded shapes aren't in the file. Record them under **Shapes**, with the same name.
 - A file can have up to 256 kB, and a pad in it can do up to 1,000 things.
 - Characters that can't be seen are written out in the preview, for example `<line break>` or `<U+202E>`.
-- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later. The file says so in a comment at the top.
+- A pad with an action `{ mac = … }`, also in a macro, needs Bloodpad 0.3.0 or later, and one with a built-in letter such as
+  `letter_w` needs 0.4.0 or later. The file says so in a comment at the top.
 - Actions that need `config.blood` can't be in a file.
 
 Only add pads you trust. A pad can press keys and type text, and that can control any app, even Terminal. A pad that types, opens files or runs scripts

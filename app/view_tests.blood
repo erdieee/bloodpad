@@ -79,7 +79,7 @@ test "text can be read under the pointer too, dark and light" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let found = ""
         let seen: u64 = 0
-        for name in ["zones-more", "zones-taps", "shapes", "learn", "apps", "macros-more", "general", "advanced", "ready", "places", "zone-list"] {
+        for name in ["zones-more", "zones-taps", "shapes", "letters", "learn", "apps", "macros-more", "general", "advanced", "ready", "places", "zone-list"] {
             for dark in [true, false] {
                 let .Some(s) = a_state(dir.path()) else {
                     assert false

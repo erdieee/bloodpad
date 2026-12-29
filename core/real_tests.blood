@@ -1290,9 +1290,11 @@ test "the strokes are whole, and these are the shapes in them" {
     let e = Engine.new(pad_layout([canvas("all", rect(0.0, 0.0, 1.0, 1.0))]), Settings {})
     let box = Outbox.new()
     let set = ShapeSet.new([])
-    let names = set.names()
+    let names = names_of(BUILT_IN_SHAPES)
     let points: Vec<Point> = []
     let found: Vec<str> = []
+    // The same with every letter in use too.
+    let with_letters: Vec<str> = []
     for i in followed(real_inputs()?) {
         e.step(i, mut box)
         for o in box.events {
@@ -1301,14 +1303,22 @@ test "the strokes are whole, and these are the shapes in them" {
                 .StrokePoint(p) => points.push(p),
                 .StrokeEnded { zone: _, how } => {
                     assert how == .Lifted
-                    let seen = set.recognize(stroke_mm(points.view_of(), Settings {}).view_of(), names.view_of(), ShapeLimits {})
+                    let stroke = stroke_mm(points.view_of(), Settings {})
+                    let seen = set.recognize(stroke.view_of(), names.view_of(), ShapeLimits {})
                     found.push(if seen is .Recognized { name, score: _ } { name.clone() } else { "-" })
+                    with_letters.push(match set.recognize(stroke.view_of(), set.names().view_of(), ShapeLimits {}) {
+                        .Recognized { name, .. } => name.clone(),
+                        .Unclear(.TooClose { first, second, .. }) => "$first/$second",
+                        .Unclear(_) => "-",
+                    })
                 },
                 _ => {},
             }
         }
     }
     assert std.text.join(found, " ") == "line_right line_left - - square check - - - - - -"
+    // This real check looks as much like a V, so a layer can't use both well.
+    assert std.text.join(with_letters, " ") == "line_right line_left - - square letter_v/check - - - - - -"
 }
 
 /// 17 real taps by one finger, in another recording: three times left, middle and right in the top row, then eight times the corners. No

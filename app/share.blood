@@ -89,7 +89,8 @@ priv fn place_words(p: bloodpad.config.Pad, i: bloodpad.config.PadItem) -> str {
         .Down => if is_flat { "Slide left on" } else { "Slide down on" },
         .Draw => "Draw",
     }
-    let out = "$does ${bloodpad.config.visible(label(i.place))}"
+    let place = if i.way is .Draw && bloodpad.core.is_built_in_letter(i.place) { shape_title(i.place) } else { label(i.place) }
+    let out = "$does ${bloodpad.config.visible(place)}"
     if fingers != 1 { out.push(" with $fingers fingers") }
     if is_firm && !(i.way is .Tap) { out.push(if fingers != 1 { " and a firm press" } else { " with a firm press" }) }
     if i.step > 0 { out.push(", step ${i.step} of ${bloodpad.config.visible(pretty(i.in_macro))}") }

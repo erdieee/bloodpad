@@ -337,6 +337,14 @@ test "names and numbers are written as people do" {
     assert short("abcdef", 3) == "abc…" && short("abc", 3) == "abc"
 }
 
+test "a built-in letter has another name than an own shape called like it" {
+    for name in bloodpad.core.BUILT_IN_LETTERS { assert shape_title(name) == "Letter ${std.text.upper(name[7..])}" }
+    assert shape_title("letter_w") == "Letter W" && shape_title("line_left") == "Line left" && shape_title("w") == "W" && shape_title("letter_q") == "Letter q"
+    assert shape_in_words("letter_w") == "the letter W" && shape_in_words("check") == "Check"
+    assert seen_words(.Recognized { name: "letter_m", score: 0.9 }).0 == "Letter M" && seen_words(.TooClose { first: "letter_v", second: "check", margin: 0.01 }).0 == "Letter V or Check?"
+    assert seen_words(.OtherShape { name: "letter_n", score: 0.9 }).0 == "Letter N isn't used here" && seen_words(.NoMatch { nearest: "letter_s", score: 0.6 }).0 == "Not clear. Letter S?"
+}
+
 test "arguments" {
     assert parse_args([]) == .Some(.App { welcome: false }) && parse_args(["--welcome"]) == .Some(.App { welcome: true })
     assert parse_args(["--welcome", "x"]) is .None && parse_args(["--settings"]) is .None

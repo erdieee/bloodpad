@@ -20,6 +20,8 @@ priv const THIN: f64 = 0.1
 priv const WIDE: f64 = 0.13
 /// A closed shape ends this near to its start, as a part of its diagonal.
 priv const LARGEST_GAP: f64 = 0.45
+/// None of the built-in letters ends near its start. Without this, a circle that isn't quite closed would be a C.
+priv const LEAST_LETTER_GAP: f64 = 0.25
 
 /// A stroke ready to be compared.
 priv struct Trace {

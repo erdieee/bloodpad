@@ -193,7 +193,7 @@ previous desktop, turn the microphone off or on, and switch to the next speaker 
 - **To use a pad from somebody else**, choose **Add pad**, then **From a file…**. Bloodpad first shows all that the pad can do. If it types, opens files or runs scripts, you confirm that you have read that. Nothing is added before you click **Add pad**, and one undo takes it away again.
 
 The file has the zones, the shapes and the macros of that one pad. Your settings, your changes for single apps and the drawings of your own shapes stay with you.
-A pad with actions for [the Mac itself](#the-mac-itself) needs Bloodpad 0.3.0 or later.
+A pad with actions for [the Mac itself](#the-mac-itself) needs Bloodpad 0.3.0 or later, and one with [letters](#letters-and-your-own-shapes) needs 0.4.0 or later.
 
 ### Macros: several steps with one tap
 
@@ -215,9 +215,14 @@ A macro is a list of steps that Bloodpad does for you, one after the other. You 
 Bloodpad leaves the step out and tells you, and nothing happens in another app. Then draw the shape again, or make the wait longer. A window in full
 screen can't be moved, and the macro stops there. To make your own, click **New macro** and add the steps.
 
-### Your own shapes
+### Letters and your own shapes
 
-Under **Shapes** you teach Bloodpad a shape by drawing it three times. **Live Viewer…** in the menu shows what Bloodpad sees while you try things.
+The letters C, L, M, N, S, U, V, W and Z work at once, like the circle and the check mark. Write a capital letter in one stroke, without lifting your
+finger. To use one, open **Shapes**, click **Use a shape** and choose **Letter C**, **Letter L** and so on.
+
+V looks a lot like a check mark. If a pad uses both, Bloodpad may take one for the other, or do nothing. The settings window warns you about that.
+
+Under **Shapes** you also teach Bloodpad a shape by drawing it three times. **Live Viewer…** in the menu shows what Bloodpad sees while you try things.
 
 <p align="center">
   <picture>

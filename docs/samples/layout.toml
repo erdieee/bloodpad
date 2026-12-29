@@ -111,7 +111,8 @@ action = { mac = "screenshot_window" }
 #   { window = { x = 0, y = 0, width = 60, height = 100 } }
 #
 # Shapes that work at once: circle, check, triangle, square, zigzag, caret, line_left, line_right, line_up and
-# line_down. You can record more in the settings window.
+# line_down. The capital letters C, L, M, N, S, U, V, W and Z work at once too, each written in one stroke:
+# letter_c, letter_l and so on. You can record more in the settings window.
 [layer.media.shapes]
 circle = { open_app = "Safari" }
 check = { macro = "new_note" }

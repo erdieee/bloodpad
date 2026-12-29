@@ -77,7 +77,7 @@ pub struct Zone {
     pub long: Option<Action> = .None,
 }
 
-/// `shape` is the name of a built-in shape, see `BUILT_IN_SHAPES`, or of a learned one.
+/// `shape` is the name of a built-in shape, see `BUILT_IN_SHAPES` and `BUILT_IN_LETTERS`, or of a learned one.
 @derive(Eq, std.Show, std.Json)
 pub struct Shape { pub shape: str, pub action: Action }
 

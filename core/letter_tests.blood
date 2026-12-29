@@ -1,0 +1,184 @@
+/// The built-in letters, against each other and against the older shapes. The numbers are for the made-up hand of `shape_pen_tests.blood`. They
+/// say nothing certain about real fingers.
+namespace bloodpad.core
+
+/// Drawings of each kind. With 1000, the tables take about a minute.
+priv const DRAWINGS: u64 = 100
+
+/// What came out for one kind of drawing: how often each of the `used` shapes, and last how often nothing.
+priv struct Row { drawn: str, counts: Vec<u64> }
+
+/// Draws each of `kinds` `count` times: letters, older shapes or scribbles.
+priv fn confusion(s: ShapeSet, kinds: [str], used: [str], h: Hand, script: Script, count: u64, mut p: Pen) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for kind in kinds {
+        let counts = [0u64 for _ in 0..used.len() + 1]
+        for _ in 0..count {
+            let name = found(s, any_drawing(kind, h, script, mut p), used)
+            counts[used.find_index({ u => u == name }) ?? used.len()] += 1
+        }
+        out.push(Row { drawn: kind.clone(), counts })
+    }
+    out
+}
+
+priv fn any_drawing(kind: str, h: Hand, script: Script, mut p: Pen) -> Vec<Point> {
+    if TRIED_LETTERS.any({ n => n == kind }) { return letter_sketch(kind, h, script, mut p) }
+    if SCRIBBLES.any({ n => n == kind }) { scribble(kind, mut p) } else { sketch(kind, h, mut p) }
+}
+
+/// Right and wrong answers of a row.
+priv fn Row.score(r: Row, used: [str]) -> (u64, u64) {
+    let (right, wrong): (u64, u64) = (0, 0)
+    for i in 0..used.len() { if used[i] == r.drawn { right += r.counts[i] } else { wrong += r.counts[i] } }
+    (right, wrong)
+}
+
+/// To look at with `--show-output`: the drawing, then what it was taken for.
+priv fn table(title: str, rows: Vec<Row>, used: [str]) -> str {
+    let out = "$title, $DRAWINGS drawings each"
+    for r in rows {
+        out.push("\n  ${r.drawn}:")
+        for i in 0..used.len() { if r.counts[i] > 0 { out.push(" ${used[i]} ${r.counts[i]}") } }
+        out.push(" unclear ${r.counts[used.len()]}")
+    }
+    out
+}
+
+/// The older shapes and the letters, all in use.
+priv fn everything() -> Vec<str> { all_of(BUILT_IN_SHAPES, BUILT_IN_LETTERS) }
+
+priv fn all_of(a: [str], b: [str]) -> Vec<str> {
+    let out = names_of(a)
+    for n in b { out.push(n.clone()) }
+    out
+}
+
+test "every built-in shape and letter has something to compare with" {
+    for name in BUILT_IN_SHAPES {
+        let k = built_in_shape(name)
+        assert k.traces.len() + k.lines.len() > 0 && !k.is_letter && is_built_in_shape(name) && !is_built_in_letter(name)
+    }
+    for name in BUILT_IN_LETTERS {
+        let k = built_in_letter(name)
+        assert k.traces.len() > 0 && k.is_letter && is_shape_name(name) && is_built_in_shape(name) && is_built_in_letter(name)
+        for t in k.traces { assert t.thickness > WIDE && t.gap > LEAST_LETTER_GAP }
+    }
+    assert !is_built_in_shape("w") && !is_built_in_shape("letter_o") && !is_built_in_shape("")
+}
+
+test "letters among themselves" {
+    let p = Pen { state: 9101 }
+    let s = ShapeSet.new([])
+    for (title, h, script, least, most) in [("letters, neat", NEAT, NEAT_SCRIPT, 97u64, 0u64), ("letters, sloppy", SLOPPY, SLOPPY_SCRIPT, 88, 2)] {
+        let rows = confusion(s, BUILT_IN_LETTERS, BUILT_IN_LETTERS, h, script, DRAWINGS, mut p)
+        let _ = dbg(table(title, rows, BUILT_IN_LETTERS))
+        for r in rows {
+            let (right, wrong) = r.score(BUILT_IN_LETTERS)
+            assert right * 100 >= least * DRAWINGS && wrong * 100 <= most * DRAWINGS
+        }
+    }
+}
+
+test "letters and all older shapes together" {
+    let p = Pen { state: 9102 }
+    let s = ShapeSet.new([])
+    let used = everything()
+    let rows = confusion(s, used, used, SLOPPY, SLOPPY_SCRIPT, DRAWINGS, mut p)
+    let _ = dbg(table("everything, sloppy", rows, used))
+    for r in rows {
+        let (right, wrong) = r.score(used)
+        // Many checks are a V, and a zigzag of three or four strokes is an N, an M or a W. The settings window warns about these pairs.
+        let mixes = r.drawn == "check" || r.drawn == "zigzag"
+        assert right * 100 >= (if mixes || r.drawn == "letter_n" { 60 } else { 88 }) * DRAWINGS
+        assert wrong * 100 <= (if mixes { 18 } else { 2 }) * DRAWINGS
+    }
+}
+
+test "what is no letter does nothing in a layer with letters only" {
+    let p = Pen { state: 9103 }
+    let s = ShapeSet.new([])
+    let kinds = ["circle", "triangle", "square", "caret", "line_left", "line_right", "line_up", "line_down", "letter_d", "letter_g", "letter_j", "letter_p"]
+    let rows = confusion(s, all_of(kinds, SCRIBBLES), BUILT_IN_LETTERS, SLOPPY, SLOPPY_SCRIPT, DRAWINGS, mut p)
+    let _ = dbg(table("no letters", rows, BUILT_IN_LETTERS))
+    for r in rows { assert r.score(BUILT_IN_LETTERS).1 * 100 <= (if r.drawn == "letter_g" { 6 } else { 2 }) * DRAWINGS }
+}
+
+test "an unused letter holds back the others" {
+    let p = Pen { state: 9104 }
+    let s = ShapeSet.new([])
+    for used in BUILT_IN_LETTERS {
+        for name in BUILT_IN_LETTERS {
+            let acts: u64 = 0
+            for _ in 0..20u64 { if found(s, letter_sketch(name, SLOPPY, SLOPPY_SCRIPT, mut p), [used.clone()]) != "" { acts += 1 } }
+            assert if used == name { acts >= 14 } else { acts <= 2 }
+        }
+    }
+    let m = clean([corner(0.0, 1.0), corner(0.0, 0.0), corner(0.5, 0.7), corner(1.0, 0.0), corner(1.0, 1.0)], 40.0, 0.0)
+    assert s.recognize(m, ["letter_w", "letter_m"], ShapeLimits {}) is .Recognized { name: n, .. } && n == "letter_m"
+    assert found(s, m, ["letter_w"]) == ""
+}
+
+/// Compares two sets of today's code, one with the letters and one from which they were taken out. It says nothing about earlier versions.
+test "without letters in the layer, the answers and scores are those of the older shapes alone" {
+    let p = Pen { state: 9105 }
+    let none: Vec<LearnedShape> = []
+    let own: Vec<LearnedShape> = [learned("square", [arrow(0.0), arrow(4.0), arrow(-4.0)])]
+    for name in DRAWN_SHAPES { own.push(taught(name, mut p)) }
+    for learned_ones in [none, own] {
+        let with = ShapeSet.new(learned_ones)
+        let without = ShapeSet.new(learned_ones)
+        without.shapes.retain({ k => !k.is_letter })
+        assert with.shapes.len() == without.shapes.len() + BUILT_IN_LETTERS.len()
+        let kinds = all_of(all_of(everything(), SCRIBBLES), DRAWN_SHAPES)
+        for kind in kinds {
+            for i in 0..40u64 {
+                let (h, script) = if i % 2 == 0 { (NEAT, NEAT_SCRIPT) } else { (SLOPPY, SLOPPY_SCRIPT) }
+                let stroke = any_drawing(kind, h, script, mut p)
+                let some = [n.clone() for n in without.names() if pen_chance(mut p, 40)]
+                for used in [some, without.names(), names_of(DEFAULT_SHAPES)] {
+                    assert with.recognize(stroke, used, ShapeLimits {}) == without.recognize(stroke, used, ShapeLimits {})
+                }
+            }
+        }
+    }
+}
+
+test "an unused older shape doesn't hold back a letter, and the other way round" {
+    let s = ShapeSet.new([])
+    // Three strokes of a zigzag are an N.
+    let n = clean([corner(0.0, 1.0), corner(0.0, 0.0), corner(0.7, 1.0), corner(0.7, 0.0)], 40.0, 0.0)
+    assert found(s, n, ["letter_n"]) == "letter_n" && found(s, n, ["zigzag"]) == "zigzag"
+    let v = clean([corner(0.0, 0.0), corner(0.35, 1.0), corner(0.7, 0.0)], 40.0, 0.0)
+    assert found(s, v, ["letter_v"]) == "letter_v"
+}
+
+test "a circle that isn't quite closed is no C" {
+    let s = ShapeSet.new([])
+    for d in [0.0f64, 5.0, 10.0, 15.0] { assert found(s, open_circle(d), BUILT_IN_LETTERS) == "" && found(s, open_circle(d), BUILT_IN_SHAPES) == "circle" }
+    for d in [35.0f64, 50.0, 65.0] { assert found(s, open_circle(d), BUILT_IN_LETTERS) == "letter_c" }
+}
+
+/// Open on the right, by `degrees` up and down.
+priv fn open_circle(degrees: f64) -> Vec<Point> { clean(arc(0.0, 0.0, 1.0, 1.0, degrees, 360.0 - degrees), 40.0, 0.0) }
+
+test "a user's own shape wins over the built-in letter of the same name" {
+    let own = [learned("letter_w", [arrow(0.0), arrow(4.0), arrow(-4.0)]), learned("w", [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)])]
+    let s = ShapeSet.new(own)
+    assert s.names() == all_of(everything(), ["w"])
+    let w = clean([corner(0.0, 0.0), corner(0.3, 1.0), corner(0.6, 0.2), corner(0.9, 1.0), corner(1.2, 0.0)], 40.0, 0.0)
+    assert found(s, arrow(0.0), ["letter_w"]) == "letter_w" && found(s, w, ["letter_w"]) == "" && found(ShapeSet.new([]), w, ["letter_w"]) == "letter_w"
+    assert found(s, ell(30.0, 0.0), ["w"]) == "w"
+}
+
+test "a layer with a letter and a shape that looks like it gets a warning" {
+    let s = ShapeSet.new([learned("mine", [ell(20.0, 0.0), ell(30.0, 3.0), ell(40.0, -3.0)])])
+    assert mixed(s, "letter_v", DEFAULT_SHAPES) == "check" && mixed(s, "check", ["letter_c", "letter_v"]) == "letter_v"
+    for name in ["letter_m", "letter_n", "letter_w", "letter_z"] { assert mixed(s, name, BUILT_IN_SHAPES) == "zigzag" && mixed(s, "zigzag", [name.clone()]) == name }
+    for name in ["letter_c", "letter_l", "letter_s", "letter_u"] { assert mixed(s, name, BUILT_IN_SHAPES) == "" }
+    assert mixed(s, "letter_l", ["mine"]) == "mine" && mixed(s, "mine", ["letter_l"]) == "letter_l"
+    // Pairs without a letter, pairs of letters, and names nobody has.
+    assert mixed(s, "circle", BUILT_IN_SHAPES) == "" && mixed(s, "letter_n", BUILT_IN_LETTERS) == "" && mixed(s, "mine", BUILT_IN_SHAPES) == "" && mixed(s, "nobody", BUILT_IN_SHAPES) == ""
+}
+
+priv fn mixed(s: ShapeSet, name: str, used: [str]) -> str { if s.mixed_up_with(name, used, ShapeLimits {}) is .Some(c) { c.name.clone() } else { "" } }

@@ -148,7 +148,7 @@ pub fn State.entries(s: State, of: ListKind, typed: str = "") -> Vec<Entry> {
             lines(names.view_of(), .Some(s.layer), |i| .PickLayer(i))
         },
         .MoreShapes => {
-            let names = [pretty(n) for n in s.free_shapes()]
+            let names = [shape_title(n) for n in s.free_shapes()]
             lines(names.view_of(), .None, |i| .AddShape(i))
         },
         .App => {

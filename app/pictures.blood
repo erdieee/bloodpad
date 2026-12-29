@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 112] = [
+priv const SCENES: [Scene; 115] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -66,6 +66,9 @@ priv const SCENES: [Scene; 112] = [
     Scene { name: "actions-small", window: .Settings, dark: true },
     Scene { name: "actions-macro-step", window: .Settings, dark: true },
     Scene { name: "actions-shape", window: .Settings, dark: true },
+    Scene { name: "letters", window: .Settings, dark: true },
+    Scene { name: "letters-light", window: .Settings, dark: false },
+    Scene { name: "letters-list", window: .Settings, dark: true },
     Scene { name: "app-list", window: .Settings, dark: true },
     Scene { name: "app-list-open", window: .Settings, dark: true },
     Scene { name: "app-list-light", window: .Settings, dark: false },
@@ -401,6 +404,13 @@ fn State.pose(mut s: State, name: str) {
             s.overlay.card = .Some(.Map)
         },
         "shapes" | "shapes-light" => s.page = .Shapes,
+        "letters" | "letters-light" | "letters-list" => {
+            s.page = .Shapes
+            let used = [bloodpad.core.Shape { shape: n.clone(), action: .OpenApp("Safari") } for n in ["letter_m", "letter_v"]]
+            for l in mut s.layout.layers { for x in used { l.shapes.push(x.clone()) } }
+            s.find_mixed()
+            if name == "letters-list" { s.open_from(.MoreShapes, top().child("more").child("action")) }
+        },
         "learn" | "learn-light" => {
             s.page = .Shapes
             let one = bloodpad.core.stroke_mm(check_mark().view_of(), bloodpad.core.Settings {})

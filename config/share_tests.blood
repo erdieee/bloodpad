@@ -454,6 +454,19 @@ test "a pad with actions for the Mac needs no switch, but each one is in the pre
     assert pad_of(pad_text(l, "p")?)?.needs_trust()
 }
 
+test "a pad with a built-in letter needs 0.4.0, one with an own shape doesn't" {
+    let mac = bloodpad.core.Action.Mac(.LockScreen)
+    for (shape, action, version) in [
+        ("letter_w", bloodpad.core.Action.Media(.Next), "0.4.0"), ("letter_w", mac.clone(), "0.4.0"), ("w", .Media(.Next), ""), ("letter_q", .Media(.Next), ""),
+        ("circle", .Media(.Next), ""), ("circle", mac.clone(), "0.3.0"),
+    ] {
+        let l = layout_with([bloodpad.core.Zone { name: "draw", kind: .Draw, rect: bloodpad.core.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }], [])
+        l.layers[0].shapes = [bloodpad.core.Shape { shape: shape.clone(), action: action.clone() }]
+        let text = pad_text(l, "p")?
+        assert pad_of(text)?.needs_version() == version && text.contains("# It needs Bloodpad $version or later.\n") == !version.is_empty()
+    }
+}
+
 test "a pad file says that it needs a newer Bloodpad, only when it has an action for the Mac" {
     let note = "# It needs Bloodpad 0.3.0 or later.\n"
     let mac = bloodpad.core.Action.Mac(.LockScreen)

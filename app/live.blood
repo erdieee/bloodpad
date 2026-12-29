@@ -68,11 +68,11 @@ fn Now.touched_at(n: Now) -> Option<u64> {
 /// A line about what the last stroke was, and whether it was a shape.
 pub fn seen_words(seen: bloodpad.session.Seen) -> (str, bool) {
     match seen {
-        .Recognized { name, .. } => (pretty(name), true),
+        .Recognized { name, .. } => (shape_title(name), true),
         .TooShort => ("Too small", false),
-        .NoMatch { nearest, .. } => (if nearest.is_empty() { "No shape I know" } else { "Not clear. ${pretty(nearest)}?" }, false),
-        .OtherShape { name, .. } => ("${pretty(name)} isn't used here", false),
-        .TooClose { first, second, .. } => ("${pretty(first)} or ${pretty(second)}?", false),
+        .NoMatch { nearest, .. } => (if nearest.is_empty() { "No shape I know" } else { "Not clear. ${shape_title(nearest)}?" }, false),
+        .OtherShape { name, .. } => ("${shape_title(name)} isn't used here", false),
+        .TooClose { first, second, .. } => ("${shape_title(first)} or ${shape_title(second)}?", false),
         .NotWhole => ("Cancelled", false),
     }
 }

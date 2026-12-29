@@ -243,6 +243,142 @@ test "shapes: use, remove, forget" {
     }
 }
 
+test "letters come after the other shapes, and a new shape can't take the name of one" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let entries = s.entries(.MoreShapes)
+            let labels = [e.label.clone() for e in entries]
+            let first = labels.find_index({ x => x == "Letter C" }) ?? 0
+            assert first > 0 && [l.clone() for l in labels.view_of()[first..]] == ["Letter $c" for c in ["C", "L", "M", "N", "S", "U", "V", "W", "Z"]]
+            send(mut s, .AddShape(first))
+            assert s.message == "" && s.undo_name() == .Some("add Letter C") && on_disk(s).layers[0].shapes.any({ x => x.shape == "letter_c" })
+            send(mut s, .DeleteShape("letter_c"))
+            assert s.message == "" && s.undo_name() == .Some("remove Letter C")
+            send(mut s, .Learn)
+            for n in 0..3u64 { draw_stroke(mut s, wave(n), .NoMatch { nearest: "", score: 0.1 }) }
+            type_in(mut s, .ShapeName, "letter w")
+            send(mut s, .SaveShape)
+            assert s.lesson is .Some(l) && l.problem == "There is already a shape called Letter W. Choose another name."
+        }
+    }
+}
+
+priv fn add_shape(mut s: State, name: str) needs { std.sys.Fs } {
+    send(mut s, .AddShape(s.free_shapes().find_index({ n => n == name }) ?? 999))
+    assert s.message == "" && s.action_of(.Shape(name.clone())) is .Some(_)
+}
+
+/// The shapes of the pad that have a warning below them on the page that is drawn, as "shape-other". It has to stay, so other things happen before.
+priv fn warnings(mut s: State) -> str needs { std.sys.Fs } {
+    s.settings_open = true
+    send(mut s, .Go(.General))
+    send(mut s, .Go(.Shapes))
+    let w = ui.Scene.open<Msg>(4096, s.settings_width, s.settings_h)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+    let used = if s.this_layer() is .Some(l) { [x.shape.clone() for x in l.shapes] } else { [] }
+    let out: Vec<str> = []
+    for name in used {
+        let is_drawn = w.rect_of(content().child("used").child("mixed-$name")) is .Some(_)
+        assert is_drawn == !s.mixed_with(name).is_empty()
+        if is_drawn { out.push("$name-${s.mixed_with(name)}") }
+    }
+    std.text.join(out, " ")
+}
+
+test "shapes that get mixed up have a warning as long as the pad uses both" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            // The example pad has a check mark.
+            assert warnings(mut s) == ""
+            add_shape(mut s, "letter_c")
+            assert warnings(mut s) == ""
+            add_shape(mut s, "letter_v")
+            assert warnings(mut s) == "check-letter_v letter_v-check"
+            // Another pad has nothing to do with it.
+            send(mut s, .AddLayer)
+            assert warnings(mut s) == ""
+            send(mut s, .PickLayer(0))
+            assert warnings(mut s) == "check-letter_v letter_v-check"
+            send(mut s, .DeleteShape("check"))
+            assert warnings(mut s) == ""
+            send(mut s, .Undo)
+            assert warnings(mut s) == "check-letter_v letter_v-check"
+            send(mut s, .DeleteShape("letter_v"))
+            assert warnings(mut s) == ""
+            add_shape(mut s, "zigzag")
+            add_shape(mut s, "letter_n")
+            assert warnings(mut s) == "zigzag-letter_n letter_n-zigzag"
+        }
+    }
+}
+
+test "the warning also comes for a layout that was edited by hand, from config.blood, or in a pad from a file, and for an own shape" {
+    provide { std.sys.Host } {
+        with_state { mut s =>
+            let both = "[layer.small.shapes]\ncheck = { media = \"mute\" }\nletter_v = { media = \"next\" }\n"
+            let draws = "[layer.small.zone.paper]\nkind = \"draw\"\nrect = [0.0, 0.0, 1.0, 1.0]\n"
+            let want = "check-letter_v letter_v-check"
+            let start = s.layout_text.clone()
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), "$HEAD$draws$both")
+            s.take(.Notes { problems: [], hints: [] })
+            // Asked first without `warnings`, which sends messages, and each message works it out again.
+            assert s.mixed_with("letter_v") == "check" && s.mixed_with("check") == "letter_v"
+            assert warnings(mut s) == want
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), start)
+            s.take(.Notes { problems: [], hints: [] })
+            assert s.mixed_with("letter_v") == "" && warnings(mut s) == ""
+            s.show_opened(std.bytes.of_str("$HEAD$draws$both"), "small.toml")
+            send(mut s, .AddParcel)
+            assert s.parcel is .None && s.this_layer() is .Some(l) && l.name == "small" && warnings(mut s) == want
+            send(mut s, .Undo)
+            assert warnings(mut s) == ""
+            // An own shape called "w" that looks like the built-in letter.
+            let w = [bloodpad.core.Point { x, y } for (x, y) in [(0.0f64, 0.0f64), (8.0, 30.0), (16.0, 6.0), (24.0, 30.0), (32.0, 0.0)]]
+            s.take(.Shapes([bloodpad.core.LearnedShape { name: "w", samples: [w.clone(), w.clone(), w.clone()] }]))
+            add_shape(mut s, "w")
+            add_shape(mut s, "letter_w")
+            assert warnings(mut s) == "w-letter_w letter_w-w" && shape_title("w") != shape_title("letter_w")
+            s.take(.Shapes([]))
+            assert s.mixed_with("letter_w") == "" && s.mixed_with("w") == "" && warnings(mut s) == ""
+            // While config.blood makes the layout, the page shows that one.
+            let made = s.layout.clone()
+            made.layers[0].shapes = [bloodpad.core.Shape { shape: n.clone(), action: .Media(.Mute) } for n in ["check", "letter_v"]]
+            s.settings.source = .Blood
+            s.take(.Layout { layout: made, source: .Blood })
+            assert s.mixed_with("letter_v") == "check" && s.mixed_with("check") == "letter_v"
+            assert s.is_locked() && warnings(mut s) == want
+        }
+    }
+}
+
+test "both shapes of a pair have the warning, also when only one of them looks like the other" {
+    provide { std.sys.Host } {
+        for open in [12.0f64, 14.0, 16.0] {
+            with_state { mut s =>
+                // A ring, open on the right by so many degrees up and down. A C looks like it, but it is too closed to look like a C.
+                let ring: Vec<bloodpad.core.Point> = []
+                for i in 0..=60u64 {
+                    let (sin, cos) = std.f64.sin_cos((open + (360.0 - 2.0 * open) * i.to_f64() / 60.0) * std.f64.PI / 180.0)
+                    ring.push(bloodpad.core.Point { x: 20.0 * cos, y: -20.0 * sin })
+                }
+                let own: Vec<bloodpad.core.LearnedShape> = [bloodpad.core.LearnedShape { name: "ring", samples: [ring.clone(), ring.clone(), ring.clone()] }]
+                let set = bloodpad.core.ShapeSet.new(own)
+                assert set.mixed_up_with("letter_c", ["ring"], bloodpad.core.ShapeLimits {}) is .Some(_) && set.mixed_up_with("ring", ["letter_c"], bloodpad.core.ShapeLimits {}) is .None
+                s.take(.Shapes(own))
+                add_shape(mut s, "ring")
+                add_shape(mut s, "letter_c")
+                assert warnings(mut s) == "ring-letter_c letter_c-ring"
+                // One that names another shape already goes on naming that one.
+                add_shape(mut s, "letter_v")
+                assert warnings(mut s) == "check-letter_v ring-letter_c letter_c-ring letter_v-check"
+                send(mut s, .DeleteShape("letter_c"))
+                assert warnings(mut s) == "check-letter_v letter_v-check"
+            }
+        }
+    }
+}
+
 /// Points of a wide S, a bit different for each `n`.
 priv fn wave(n: u64) -> Vec<bloodpad.core.Point> {
     [bloodpad.core.Point { x: 0.2 + i.to_f64() * 0.01, y: 0.5 + (i.to_f64() * 0.157).sin() * (0.2 + n.to_f64() * 0.005) } for i in 0..60u64]

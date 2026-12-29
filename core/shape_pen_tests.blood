@@ -210,3 +210,162 @@ priv fn scribble(kind: str, mut p: Pen) -> Vec<Point> {
     let degrees = if kind == "slide" || kind == "to_and_fro" || kind == "retrace" { pen_between(mut p, -8.0, 8.0) } else { pen_between(mut p, 0.0, 360.0) }
     drawn(corners, size, degrees, SLOPPY, mut p)
 }
+
+/// What the hand does to letters, besides what it does to every drawing.
+@derive(Copy)
+priv struct Script {
+    /// How far letters lean over like italics, as a part of their height.
+    slant: f64
+    /// How far a stroke goes on after a corner or stops short of it, as a part of the letter's height.
+    miss: f64
+    /// How much of the way between two corners a turn may use up.
+    round: f64
+}
+
+priv const NEAT_SCRIPT: Script = Script { slant: 0.15, miss: 0.04, round: 0.12 }
+priv const SLOPPY_SCRIPT: Script = Script { slant: 0.28, miss: 0.09, round: 0.28 }
+
+/// All letters that were tried, also those that Bloodpad doesn't know.
+priv const TRIED_LETTERS: [str; 13] = [
+    "letter_c", "letter_d", "letter_g", "letter_j", "letter_l", "letter_m", "letter_n", "letter_p", "letter_s", "letter_u", "letter_v", "letter_w", "letter_z",
+]
+
+/// A part of an oval around `x`, `y`. The angles are in degrees: 0 is right, 90 is up, and they may go either way.
+priv fn bow(x: f64, y: f64, wide: f64, high: f64, from: f64, to: f64) -> Vec<Point> {
+    [corner(x + wide * std.f64.cos(a), y - high * std.f64.sin(a)) for a in [(from + (to - from) * i.to_f64() / 24.0) * std.f64.PI / 180.0 for i in 0..=24u64]]
+}
+
+/// The upright stroke that D, M, N and P begin with, up to its top: down first and up again on the same line, as in print, or straight up.
+priv fn stem(mut p: Pen) -> Vec<Point> {
+    let twice = pen_chance(mut p, 45)
+    let foot = corner(pen_between(mut p, -0.08, 0.04), 1.0)
+    if !twice { return [foot, corner(0.0, 0.0)] }
+    [corner(0.0, pen_between(mut p, -0.04, 0.06)), foot, corner(pen_between(mut p, -0.03, 0.06), pen_between(mut p, -0.05, 0.1))]
+}
+
+/// A capital letter as people write it in one stroke, about 1 high, y downwards. These numbers come from looking at handwriting, not from
+/// `shape_builtin.blood`, and must not be changed to get better scores. `corners` says whether it has corners that a hand can miss or round.
+priv fn written(name: str, mut p: Pen) -> (Vec<Point>, bool) {
+    let w = pen_between(mut p, 0.75, 1.3)
+    match name {
+        "letter_c" => (bow(0.0, 0.5, 0.38 * w, 0.5, pen_between(mut p, 25.0, 70.0), 360.0 - pen_between(mut p, 25.0, 70.0)), false),
+        "letter_g" => {
+            let out = bow(0.0, 0.5, 0.4 * w, 0.5, pen_between(mut p, 30.0, 65.0), 360.0 - pen_between(mut p, 5.0, 40.0))
+            out.push(corner(0.4 * w, pen_between(mut p, 0.48, 0.6)))
+            out.push(corner(pen_between(mut p, 0.0, 0.15) * w, pen_between(mut p, 0.48, 0.6)))
+            (out, false)
+        },
+        "letter_s" => {
+            let top = pen_between(mut p, 0.21, 0.27)
+            let low = 0.5 - top
+            let out = bow(0.0, top, 0.3 * w, top, pen_between(mut p, 15.0, 60.0), 270.0)
+            for c in bow(0.0, 1.0 - low, 0.33 * w, low, 90.0, -180.0 + pen_between(mut p, 5.0, 45.0)) { out.push(c) }
+            (out, false)
+        },
+        "letter_u" => {
+            let deep = pen_between(mut p, 0.22, 0.45)
+            let out: Vec<Point> = [corner(-0.35 * w, pen_between(mut p, -0.05, 0.05))]
+            for c in bow(0.0, 1.0 - deep, 0.35 * w, deep, 180.0, 360.0) { out.push(c) }
+            out.push(corner(0.35 * w, pen_between(mut p, -0.08, 0.08)))
+            (out, false)
+        },
+        "letter_j" => {
+            let hook = pen_between(mut p, 0.18, 0.3) * w
+            let out: Vec<Point> = [corner(hook, 0.0)]
+            for c in bow(0.0, 1.0 - hook, hook, hook, 0.0, -180.0 + pen_between(mut p, 0.0, 40.0)) { out.push(c) }
+            (out, false)
+        },
+        "letter_d" | "letter_p" => {
+            let out = stem(mut p)
+            let half = if name == "letter_d" { 0.5 } else { pen_between(mut p, 0.23, 0.31) }
+            // The bowl of a P often stops before the stem, or goes on past it.
+            let end = if name == "letter_d" { 90.0 } else { pen_between(mut p, 60.0, 115.0) }
+            for c in bow(0.0, half, pen_between(mut p, 0.45, 0.7) * w, half, 90.0, -end) { out.push(c) }
+            (out, false)
+        },
+        "letter_l" => ([corner(0.0, 0.0), corner(pen_between(mut p, -0.05, 0.05), 1.0), corner(pen_between(mut p, 0.42, 0.75) * w, pen_between(mut p, 0.92, 1.06))], true),
+        "letter_v" => {
+            let half = pen_between(mut p, 0.3, 0.48) * w
+            ([corner(-half, pen_between(mut p, -0.06, 0.06)), corner(half * pen_between(mut p, -0.15, 0.15), 1.0), corner(half, pen_between(mut p, -0.12, 0.08))], true)
+        },
+        "letter_z" => {
+            let tilt = pen_between(mut p, -0.1, 0.06)
+            let low = pen_between(mut p, 0.85, 1.2) * w * 0.8
+            ([corner(0.0, 0.0), corner(0.8 * w, tilt), corner(pen_between(mut p, -0.08, 0.08), 1.0), corner(low, 1.0 + pen_between(mut p, -0.1, 0.08))], true)
+        },
+        "letter_n" => {
+            let out = stem(mut p)
+            out.push(corner(0.72 * w, pen_between(mut p, 0.9, 1.05)))
+            out.push(corner((0.72 + pen_between(mut p, -0.05, 0.08)) * w, pen_between(mut p, -0.1, 0.08)))
+            (out, true)
+        },
+        "letter_m" => {
+            let out = stem(mut p)
+            let wide = 0.95 * w
+            out.push(corner(wide * pen_between(mut p, 0.44, 0.56), pen_between(mut p, 0.4, 1.0)))
+            out.push(corner(wide * pen_between(mut p, 0.92, 1.0), pen_between(mut p, -0.06, 0.08)))
+            out.push(corner(wide * pen_between(mut p, 1.0, 1.12), pen_between(mut p, 0.94, 1.06)))
+            (out, true)
+        },
+        "letter_w" => {
+            let wide = 1.15 * w
+            let peak = pen_between(mut p, 0.0, 0.55)
+            if pen_chance(mut p, 25) {
+                // Written like two u.
+                let out: Vec<Point> = [corner(0.0, 0.0)]
+                for c in bow(wide * 0.25, 0.7, wide * 0.25, 0.3, 180.0, 360.0) { out.push(c) }
+                out.push(corner(wide * 0.5, peak))
+                for c in bow(wide * 0.75, 0.7, wide * 0.25, 0.3, 180.0, 360.0) { out.push(c) }
+                out.push(corner(wide, pen_between(mut p, -0.08, 0.08)))
+                return (out, false)
+            }
+            ([
+                corner(0.0, pen_between(mut p, -0.05, 0.05)),
+                corner(wide * pen_between(mut p, 0.2, 0.3), pen_between(mut p, 0.93, 1.05)),
+                corner(wide * pen_between(mut p, 0.44, 0.56), peak),
+                corner(wide * pen_between(mut p, 0.7, 0.8), pen_between(mut p, 0.93, 1.05)),
+                corner(wide, pen_between(mut p, -0.12, 0.08)),
+            ], true)
+        },
+        _ => {
+            assert false
+            ([], false)
+        },
+    }
+}
+
+/// Moves every corner along the stroke that leads to it, too far or not far enough, and makes the turns round.
+priv fn missed_and_rounded(corners: [Point], s: Script, mut p: Pen) -> Vec<Point> {
+    let aimed = corners.to_vec()
+    for i in 1..corners.len() {
+        let long = std.f64.max(length_between(corners[i - 1], corners[i]), 0.001)
+        let by = pen_between(mut p, -s.miss, s.miss) / long
+        aimed[i] = corner(corners[i].x + (corners[i].x - corners[i - 1].x) * by, corners[i].y + (corners[i].y - corners[i - 1].y) * by)
+    }
+    let out: Vec<Point> = [aimed[0]]
+    for i in 1..aimed.len() - 1 {
+        let round = pen_between(mut p, 0.0, s.round)
+        let c = aimed[i]
+        let a = corner(c.x + (aimed[i - 1].x - c.x) * round, c.y + (aimed[i - 1].y - c.y) * round)
+        let b = corner(c.x + (aimed[i + 1].x - c.x) * round, c.y + (aimed[i + 1].y - c.y) * round)
+        for k in 0..=6u64 {
+            let t = k.to_f64() / 6.0
+            let u = 1.0 - t
+            out.push(corner(u * u * a.x + 2.0 * u * t * c.x + t * t * b.x, u * u * a.y + 2.0 * u * t * c.y + t * t * b.y))
+        }
+    }
+    out.push(aimed[aimed.len() - 1])
+    out
+}
+
+/// One drawing of a letter in mm, with random size, lean, slant, speed and proportions.
+priv fn letter_sketch(name: str, h: Hand, s: Script, mut p: Pen) -> Vec<Point> {
+    let (corners, has_corners) = written(name, mut p)
+    if has_corners { corners = missed_and_rounded(corners, s, mut p) }
+    // More to the right, as most people write.
+    let slant = pen_between(mut p, -0.4 * s.slant, s.slant)
+    let slanted = [corner(c.x + (1.0 - c.y) * slant, c.y) for c in corners]
+    let size = pen_between(mut p, 14.0, 60.0)
+    let lean = pen_between(mut p, -h.lean, h.lean)
+    drawn(slanted, size, lean, h, mut p)
+}

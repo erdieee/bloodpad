@@ -455,6 +455,21 @@ test "the part for the lines is never smaller than what is drawn in it, and long
     }
 }
 
+test "a pad with letters names them, and nobody has to record them" {
+    provide { std.sys.Host } {
+        on_state { mut s =>
+            let text = "version = 1\n\n[layer.notes]\nhold = \"left_option\"\n\n[layer.notes.zone.paper]\nkind = \"draw\"\nrect = [0.0, 0.0, 1.0, 1.0]\n\n[layer.notes.shapes]\nletter_w = { open_app = \"Notes\" }\n"
+            s.show_opened(std.bytes.of_str(text), "notes.toml")
+            assert page_text(s).contains("Draw Letter W") && !page_text(s).contains("Not in the file")
+            // Saved again, the page says from which version on others can use it.
+            put(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), text)
+            s.read_layout()
+            send(mut s, .ShowSaving)
+            assert page_text(s).contains("Others need Bloodpad 0.4.0 or later for this pad.") && !page_text(s).contains("Not in the file")
+        }
+    }
+}
+
 test "fingers and a firm press are told" {
     provide { std.sys.Host } {
         on_state { mut s =>

@@ -281,6 +281,15 @@ fn State.quit(mut s: State, reopens: bool) {
 /// Whether the user asked for it. macOS may still wait for an approval.
 pub fn Login.is_wanted(l: Login) -> bool { l is .On | .NeedsApproval }
 
+/// Which shapes of a pad get mixed up, kept because working it out takes too long for every frame.
+priv struct Mixed {
+    /// What it was worked out from.
+    used: Vec<str> = [],
+    learned: Vec<bloodpad.core.LearnedShape> = [],
+    /// Each shape with the one that it is mixed up with most.
+    pairs: Vec<(str, str)> = [],
+}
+
 pub struct State {
     pub folder: bloodpad.config.Folder,
     /// The files as they are, and what they mean. The text of `layout` may be newer than `in_force`.
@@ -289,6 +298,8 @@ pub struct State {
     pub layout: bloodpad.core.Layout,
     pub settings: bloodpad.config.Settings,
     pub learned: Vec<bloodpad.core.LearnedShape>,
+    /// See `State.find_mixed`.
+    priv mixed: Mixed = Mixed {},
     /// The first-run screen was closed once.
     pub welcomed: bool,
     pub problems: Vec<bloodpad.config.Note> = [],
@@ -390,7 +401,7 @@ pub struct State {
 pub fn State.open(move folder: bloodpad.config.Folder) -> State needs { std.sys.Clock, std.sys.Fs } {
     let l = folder.load()
     let layout = l.layout.clone()
-    State {
+    let s = State {
         layout_text: folder.read(bloodpad.config.LAYOUT_TOML) ?? "",
         settings_text: folder.read(bloodpad.config.SETTINGS_TOML) ?? "",
         welcomed: !is_first_run(folder.path),
@@ -403,6 +414,36 @@ pub fn State.open(move folder: bloodpad.config.Folder) -> State needs { std.sys.
         problems: l.problems,
         hints: l.hints,
     }
+    s.find_mixed()
+    s
+}
+
+/// Finds the shapes of the chosen pad that get mixed up. Call it after anything that may have changed the pad, the layout or the user's own
+/// shapes. Without a built-in letter, or when nothing changed, it does next to nothing.
+fn State.find_mixed(mut s: State) {
+    let used: Vec<str> = if s.this_layer() is .Some(l) { [x.shape.clone() for x in l.shapes] } else { [] }
+    if !used.any({ n => bloodpad.core.is_built_in_letter(n) }) {
+        s.mixed = Mixed {}
+        return
+    }
+    if used == s.mixed.used && s.learned == s.mixed.learned { return }
+    let set = bloodpad.core.ShapeSet.new(s.learned.view_of())
+    let pairs: Vec<(str, str)> = []
+    for name in used {
+        if set.mixed_up_with(name, used, bloodpad.core.ShapeLimits {}) is .Some(close) { pairs.push((name.clone(), close.name.clone())) }
+    }
+    // An own ring that is nearly closed looks like no C, but a C looks like the ring. Then it is said at both all the same.
+    for i in 0..pairs.len() {
+        let (name, other) = (pairs[i].0.clone(), pairs[i].1.clone())
+        if !pairs.any({ p => p.0 == other }) { pairs.push((other, name)) }
+    }
+    s.mixed = Mixed { used, learned: s.learned.clone(), pairs }
+}
+
+/// The shape of the chosen pad that `name` is mixed up with, or "".
+pub fn State.mixed_with(s: State, name: str) -> str {
+    for p in s.mixed.pairs { if p.0 == name { return p.1.clone() } }
+    ""
 }
 
 /// Takes in what `bloodpad.config` found in the files.
@@ -431,6 +472,7 @@ pub fn State.take(mut s: State, event: bloodpad.config.Event) needs { std.sys.Fs
         },
         .Building(on) => s.is_building = on,
     }
+    s.find_mixed()
 }
 
 /// Reads settings.toml again. False if it can't be read or makes no sense; then the settings stay.
