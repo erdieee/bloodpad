@@ -18,6 +18,8 @@ WIDE, TALL = 1500, 640
 PAD = (330, 60, 1170, 577)
 # As the app writes them, see `label` in app/words.blood.
 LABELS = {"play_pause": "Play / pause", "undo_redo": "Undo / redo", "screenshot_window": "Window shot"}
+# What a slider from left to right does.
+LYING = {"apps": "switch apps"}
 
 
 def mix(a, b, t):
@@ -99,10 +101,17 @@ def layout_picture(path):
         a, b = on_pad(x, y)
         c, d = on_pad(x + w, y + h)
         sort = z["kind"]
+        lies_down = sort == "slider" and w > h
         p.box((a + 3, b + 3, c - 3, d - 3), 12, mix(BODY, RED, 0.10 if sort == "draw" else 0.24), mix(BODY, RED, 0.67), 1.5)
         mx, my = (a + c) / 2, (b + d) / 2
         if sort == "button":
             p.words(mx, my, LABELS.get(name, name.replace("_", " ").capitalize()), 20, TEXT)
+        elif lies_down:
+            # Buttons lie over its middle, so its arrows are at the ends and its words below the trackpad.
+            for x, way in ((a + 42, -1), (c - 42, 1)):
+                p.stroke([(x + way * 4, my - 11), (x + way * 16, my), (x + way * 4, my + 11)], CREAM, 5)
+                p.stroke([(x - way * 14, my), (x + way * 14, my)], CREAM, 5)
+            p.words(mx, PAD[3] + 32, f"Slide left or right: {LYING[z['controls']]}", 21, MUTED, 400)
         elif sort == "slider":
             for way in (-1, 1):
                 p.stroke([(mx - 11, my + way * 78), (mx, my + way * 90), (mx + 11, my + way * 78)], CREAM, 5)

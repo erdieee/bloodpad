@@ -43,6 +43,11 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 | Actions for the Mac need no switch such as **Allow scripts**, and no further confirmation in a pad from a file | They run no code and type no text. The page before adding a pad names each of them |
 | Before a lock, display off or a screenshot the pad closes, and if that can't be confirmed, nothing is done | The pointer must not be held on a locked Mac, and Bloodpad's popups don't belong in a picture |
 | Locking and dark mode use private calls | The public ways are a keyboard shortcut, which depends on the keyboard layout, and an AppleScript, which needs the permission to control System Events |
+| Bloodpad switches apps itself, instead of pressing the Mac's Cmd+Tab | Cmd would have to stay down for the whole slide. After a crash in that time it could stay down for good |
+| The row of apps comes even with **Popups** off | Without it, nobody can see which app is chosen |
+| Nine letters work without training, and their names are `letter_c`, `letter_w` and so on | Measurements chose them. D, G, J and P are left out because circles, squares and curves were taken for them. With the longer names, a user's own shape called "w" stays what it is |
+| A built-in letter that a pad doesn't use holds back only other letters, and any other built-in shape only those that are no letters | An unused shape that fits better stops a wrong guess. But an unused zigzag would hold back M, N, W and Z in every pad |
+| A window half goes on to the next size only when a tap or a shape starts it directly, never in a macro | The steps of a macro have to give the same result each time |
 
 ## How macOS behaves
 

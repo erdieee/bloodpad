@@ -153,6 +153,7 @@ controls = "apps"
 
 - The apps are in the order in which you used them last, and the app in front comes first. One step up or right goes on to the app you used before, one
   step down or left goes back. It stops at both ends. Hidden apps and apps with minimised windows are there too, but only apps with an icon in the Dock.
+  If the app in front has no such icon, the row begins with the app you used last, and one step chooses it.
 - A row of icons shows which app is chosen. It also comes when `overlay` or `cards` is `false` in [settings.toml](#settingstoml), because you
   can't use the slider without it.
 - Lift the finger or let go of the key, and the chosen app comes to the front. Go back to the first icon, or press any other key, and nothing changes.

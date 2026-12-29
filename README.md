@@ -21,7 +21,7 @@
 
 - **Slide** along an edge to change the volume or the brightness, to scroll or zoom, to switch apps or tabs, or to undo and redo, with a small tap at every step
 - **Tap, double tap, or press and hold** a button: three things in one place
-- **Draw** a circle, a check mark or your own shape to open an app, a website or a file
+- **Draw** a circle, a check mark, a letter or your own shape to open an app, a website or a file
 - **Arrange windows**: 47 places and moves, or a place of your own
 - **Control the Mac itself**: lock the screen, turn the display off, dark mode, keep it awake, screenshots, desktops, microphone, sound output
 - **Press keyboard shortcuts**, type text, run Apple Shortcuts
@@ -108,6 +108,11 @@ Hold the **left ⌥ (Option) key**. The pointer stands still, and the trackpad d
 **To switch apps**, slide along the bottom row. A row of icons shows your open apps, the one you used last next to the one in front. Lift the finger, and
 the chosen app comes to the front. If you don't want to switch after all, slide back to the first icon, or press any other key. A tap in the same place
 still takes a screenshot. If you had Bloodpad before, your pad stays as it is: add a slider, and choose **Switch apps** for it.
+**Tabs** in the same list goes through the tabs of the app in front.
+
+<p align="center">
+  <img src="docs/images/switch.png" width="236" alt="The row of open apps: five icons, with a frame around the second one, and its name below, App Store.">
+</p>
 
 Hold the key for a moment without touching anything, and a small map shows the zones on your screen. If you don't want to see that, turn off **Popups** in
 the menu. Only the row of apps still comes, because you can't switch without it.
@@ -150,7 +155,9 @@ For **Open an app**, a second list has your apps. Type the first letters of the 
 
 A tap or a shape can put the window in front where you want it: halves, thirds, quarters and more, larger or smaller, to the next display, or back to
 where it was. The list shows a small picture of each place. **Own place…** takes four numbers, in percent of the screen.
-Tap a half again, and the window gets two thirds of the screen, then one third.
+
+Use a half again, and the window gets two thirds of the screen, then one third, then half again. If you don't want that, turn off
+**Tap again for the next size** under **General**.
 
 <p align="center">
   <picture>
@@ -197,7 +204,7 @@ previous desktop, turn the microphone off or on, and switch to the next speaker 
 - **To use a pad from somebody else**, choose **Add pad**, then **From a file…**. Bloodpad first shows all that the pad can do. If it types, opens files or runs scripts, you confirm that you have read that. Nothing is added before you click **Add pad**, and one undo takes it away again.
 
 The file has the zones, the shapes and the macros of that one pad. Your settings, your changes for single apps and the drawings of your own shapes stay with you.
-A pad with actions for [the Mac itself](#the-mac-itself) needs Bloodpad 0.3.0 or later, and one with [letters](#letters-and-your-own-shapes) needs 0.4.0 or later.
+A pad with actions for [the Mac itself](#the-mac-itself) needs Bloodpad 0.3.0 or later. One with [letters](#letters-and-your-own-shapes), or with a slider for apps or tabs, needs 0.4.0 or later.
 
 ### Macros: several steps with one tap
 

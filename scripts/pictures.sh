@@ -39,6 +39,9 @@ both = {scene + end: f"{name}-{look}" for scene, name in scenes.items() for end,
 for name, to in both.items():
     # 256 colours are enough for these windows, and make the files a third as large.
     Image.open(app / f"{name}.png").convert("RGB").quantize(256, dither=Image.Dither.NONE).save(images / f"{to}.png", optimize=True)
+# The popup is always dark. Only the card, without the empty part of its window.
+row = Image.open(app / "overlay-switch.png")
+row.crop(row.getbbox()).save(images / "switch.png", optimize=True)
 PY
 python3 "$source/layout.py" "$images/layout.png"
 
