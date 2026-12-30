@@ -48,6 +48,10 @@ The numbers come from one Mac: Apple M5, built-in trackpad, macOS 27.2.1.
 | Nine letters work without training, and their names are `letter_c`, `letter_w` and so on | Measurements chose them. D, G, J and P are left out because circles, squares and curves were taken for them. With the longer names, a user's own shape called "w" stays what it is |
 | A built-in letter that a pad doesn't use holds back only other letters, and any other built-in shape only those that are no letters | An unused shape that fits better stops a wrong guess. But an unused zigzag would hold back M, N, W and Z in every pad |
 | A window half goes on to the next size only when a tap or a shape starts it directly, never in a macro | The steps of a macro have to give the same result each time |
+| A slider starts only when the finger has gone at least as far along it as across it | A movement across a slider is no slide |
+| Right after switching apps with the slider, a button waits up to 1 s for the chosen app | `open` is done before the app is in front, so keys, text and window actions would still go to the old one |
+| In the video call pad, **Leave** needs a firm press | A light tap should never end a call |
+| For Google Meet in a browser, the microphone button stays the one of the Mac | Meet's key for the microphone is Cmd+D, which makes a bookmark on every other page |
 
 ## How macOS behaves
 

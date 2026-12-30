@@ -28,7 +28,7 @@
 - **Choose from one list with search** what a tap, a double tap, press and hold or a shape does
 - **Do several things with one tap**, one after the other, with [macros](#macros-several-steps-with-one-tap)
 - **Give each app its own controls**
-- **Start with a ready-made pad** for music, windows, the browser or video editing
+- **Start with a ready-made pad** for music, windows, the browser, video editing, video calls, coding or drawing
 - **Swap pads with others**: save one as a small file, or add one from a file after you have seen all that it does
 
 It lives in the menu bar, and you change everything in its settings window.
@@ -189,12 +189,21 @@ previous desktop, turn the microphone off or on, and switch to the next speaker 
 
 ### Ready-made pads
 
-**Add pad** offers pads that are finished: media, windows, browser, video editing and window thirds. Choose the key that opens it, and change it as you like.
+**Add pad** offers pads that are finished: media, windows, browser, video editing, window thirds, video calls, coding and drawing. Choose the key that opens
+it, and change it as you like.
+
+The pads for video calls and coding change with the app in front:
+
+- **Video calls:** Zoom and Teams get their own buttons for the microphone, the camera and leaving the call. Leaving needs a firm press. Safari and Chrome
+  get a camera button for Google Meet.
+- **Coding:** VS Code and Xcode also get **Run** and **Open file**.
+
+If you already have settings for one of these apps, they are kept. Under **Apps** you can also change or delete the buttons that only one app has.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/ready-dark.png">
-    <img src="docs/images/ready-light.png" width="760" alt="The five ready-made pads: Media, Windows, Browser, Video editing and Window thirds.">
+    <img src="docs/images/ready-light.png" width="760" alt="The eight ready-made pads: Media, Windows, Browser, Video editing, Window thirds, Video calls, Coding and Drawing.">
   </picture>
 </p>
 
@@ -330,7 +339,9 @@ shows you all of it first, but it can't know what is good for you.
   Bloodpad.
 - While you hold the key, the pointer stands still, but clicks and two-finger scrolling can still reach the window under it. Blocking them is an
   experimental switch under **General**, **Advanced**, off by default.
-- Not everything has been tried by hand yet, for example learning a new shape, and the ready-made pads for the browser and for video editing. Those two pads follow the shortcuts that the apps document. If something doesn't work for you, please [open an issue](../../issues).
+- Not everything has been tried by hand yet, for example learning a new shape, and the ready-made pads for the browser and for video editing. Those two pads
+  follow the shortcuts that the apps document. The pads for video calls, coding and drawing are new: their keys for Zoom, Teams, Google Meet, VS Code, Xcode
+  and drawing apps have not been tried by hand either. If something doesn't work for you, please [open an issue](../../issues).
 - The update to 0.3.0 asks for the two permissions once more. Later updates should keep them: since 0.3.0 every release is signed with the same certificate,
   and macOS ties the permissions to that. The install script removes old entries that no longer count. If you updated by hand, and Bloodpad is in the list
   but doesn't work, remove it there with the minus button and add it again with the plus button. Then click **Reopen Bloodpad** in the welcome window.

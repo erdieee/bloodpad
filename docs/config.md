@@ -278,8 +278,8 @@ An action is one of these. Several things at once need a [macro](#macros).
 **Files.** While scripts are off, `open_file` only opens folders, apps in an Applications folder, and common documents, pictures, music and videos. A
 file that could run something is refused.
 
-**Scripts.** `applescript` and `shell` do nothing until you turn on **Allow scripts** under General, Advanced. A layout can't turn that on by itself. A script
-or shortcut that runs longer than 60 seconds is stopped.
+**Scripts.** `applescript` and `shell` do nothing until you turn on **Allow scripts** under General, Advanced. A layout can't turn that on by itself.
+While `settings.toml` has a mistake, scripts are off. A script or shortcut that runs longer than 60 seconds is stopped.
 
 ### Apps
 
@@ -305,6 +305,10 @@ circle = { keys = "cmd+t" }
 | `layer.NAME.remove` | A list of zones that are off in this app |
 | `layer.NAME.zone.ZONE` | Any zone settings to change. A name that the layer doesn't have adds a new zone, which needs a `kind` and a `rect` |
 | `layer.NAME.shapes` | Shapes that do something else here, or only work here |
+
+The ready-made pads for video calls ([`calls.toml`](samples/pads/calls.toml)) and coding ([`coding.toml`](samples/pads/coding.toml)) have such parts for
+some apps, with zones that only one app has. Adding one of these pads adds these parts too. An app that your file has already keeps all it has and gets the
+new part. In the settings window, **Apps** shows the zones that only one app has, and you can change or delete them there.
 
 ### Macros
 
