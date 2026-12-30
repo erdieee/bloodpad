@@ -248,3 +248,28 @@ test "scripts are switched off when the settings can't be read any more, and not
         }
     }
 }
+
+test "scripts that were allowed and broken before anybody looked are switched off too, once, and come back with the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(dir.path())?
+        let path = std.path.join(f.path, SETTINGS_TOML)
+        let s = new_state(f)
+        let off = default_settings_text()
+        // Each time the file as it is, and what is told about scripts, or "" if the settings are no news.
+        for (text, told) in [
+            (off.clone(), "off"),
+            // Nobody saw the file that allowed them, but whoever wrote it may count on it.
+            ("scripts = = true", "off"), ("scripts = = true", ""), ("scripts = = true", ""),
+            // Mended as it was. Who read the broken file needs to know.
+            (off.clone(), "off"), (off.clone(), ""),
+            ("scripts = = true", "off"), (off.replace("scripts = false", "scripts = true"), "on"), ("", "off"), ("", ""),
+        ] {
+            std.sys.write_text(path, text)?
+            let events: Vec<Event> = []
+            let _ = look_at_files(mut s, mut events)
+            assert std.text.join([if e is .Settings(x) && x.scripts { "on" } else { "off" } for e in events if e is .Settings(_)], " ") == told
+        }
+    }
+}

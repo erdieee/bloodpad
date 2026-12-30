@@ -65,7 +65,11 @@ test "another hold key reaches the engine through the file, and quitting is quic
 
 test "a broken file is reported and mended again, and quitting is quick" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { Shared.release_mutex(move wire(.Files)) } }
 
-priv enum Wiring { Fingers, HoldKey, Files }
+test "scripts that were just allowed go off when the file breaks at once, and follow it when it is mended" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { Shared.release_mutex(move wire(.Scripts)) }
+}
+
+priv enum Wiring { Fingers, HoldKey, Files, Scripts }
 
 /// Runs one part of the check with a whole app, in a folder of its own. Gives the pretend Mac as it is at the end.
 priv fn wire(what: Wiring) -> Shared<Mutex<Pretend>> needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
@@ -109,6 +113,7 @@ priv fn check_wiring(w: Works, mut s: State, what: Wiring, mut quit_ns: u64) nee
             .Fingers => check_fingers(w, mut s, mut l),
             .HoldKey => check_hold_key(w, mut s, mut l),
             .Files => check_files(w, mut s, mut l),
+            .Scripts => check_scripts(w, mut s, mut l),
         }
         quit_at = std.sys.Clock.now()
     }
@@ -153,11 +158,29 @@ priv fn check_files(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sy
     let cmds = ui.Cmds.new<Msg>()
     update(mut s, .Flip(.Scripts), mut cmds)
     assert follow(w, mut s, mut l, 5000, { s => s.settings.scripts && s.errands.is_empty() })
-    std.sys.Clock.sleep(std.time.millis(500))
     assert (try std.sys.write_text(settings, "scripts = = true")).is_ok()
     assert follow(w, mut s, mut l, 5000, { s => !s.settings.scripts })
     assert (try std.sys.write_text(settings, old)).is_ok()
     assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() })
+}
+
+priv fn check_scripts(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert follow(w, mut s, mut l, 8000, { s => s.health == .Running && s.problems.is_empty() })
+    let path = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
+    let old = s.settings_text.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Flip(.Scripts), mut cmds)
+    let on = s.settings_text.clone()
+    // So soon that the file task never sees the text in between.
+    assert s.settings.scripts && (try std.sys.write_text(path, "scripts = = true")).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => !s.settings.scripts && s.problems.len() > 0 })
+    // As it was at the start, which is what the file task knows. The window has to know it too, or it could save nothing any more.
+    assert (try std.sys.write_text(path, old)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() && s.settings_text == old }) && !s.settings.scripts
+    assert (try std.sys.write_text(path, on)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.settings.scripts })
+    update(mut s, .Flip(.Scripts), mut cmds)
+    assert s.message == "" && !s.settings.scripts && !settings_on_disk(s).scripts
 }
 
 test "an action that macOS never answers can't keep the app from ending" {

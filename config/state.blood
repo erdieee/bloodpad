@@ -123,19 +123,19 @@ priv fn look_at_files(mut s: State, mut events: Vec<Event>) -> Changes needs { s
     if is_new(mut s, SEEN_SETTINGS) {
         match read_as_settings(s.seen[SEEN_SETTINGS]) {
             .Ok(settings) => {
-                s.settings_problems = []
-                if s.settings != settings {
+                // Mended also counts when it says the same as before: the app has read the broken text by now.
+                if s.settings != settings || !s.settings_problems.is_empty() {
                     s.settings = settings.clone()
                     changes.settings = true
                 }
+                s.settings_problems = []
             },
             .Err(e) => {
                 s.settings_problems = e.problems.clone()
                 // The user may have just taken this permission back, so it doesn't outlive what gave it. The rest stays.
-                if s.settings.scripts {
-                    s.settings.scripts = false
-                    changes.settings = true
-                }
+                // Always told: the app may have allowed scripts in a file that was broken before anybody looked here.
+                s.settings.scripts = false
+                changes.settings = true
             },
         }
     }
