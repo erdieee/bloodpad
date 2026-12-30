@@ -30,7 +30,7 @@ priv fn shapes_page(mut v: ui.View<Msg>, s: State, l: Look) {
                 }
                 action_note(mut v, s, l, "note-$name", .Shape(name.clone()))
                 let other = s.mixed_with(name)
-                if !other.is_empty() { alarm(mut v, l, "mixed-$name", mixed_words(other)) }
+                if !other.is_empty() { alarm_below(mut v, l, "mixed-$name", mixed_words(other)) }
             }
         }
     }
@@ -304,5 +304,5 @@ priv fn firm(mut v: ui.View<Msg>, s: State, l: Look) {
     let keys = if s.this_layer() is .Some(layer) { hold_text(layer.hold.clone()) } else { "the key" }
     let what = if p.light.len() < all { "tap lightly, ${p.light.len() + 1} of $all" } else { "press firmly, ${p.firm.len() + 1} of $all" }
     line(mut v, l, "firm", .Firm, "Hold $keys and $what", "", SOLID) { mut v => press(mut v, l, "stop", "Cancel", .Plain, .StopCalibrating) }
-    if !p.problem.is_empty() { alarm(mut v, l, "firm-problem", p.problem) }
+    if !p.problem.is_empty() { alarm_below(mut v, l, "firm-problem", p.problem) }
 }

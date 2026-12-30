@@ -220,7 +220,7 @@ priv fn action_note(mut v: ui.View<Msg>, s: State, l: Look, key: str, of: Target
     let is_typed = s.draft is .Some(d) && d.field == .ActionText(of.clone())
     let hint = if a is .OpenApp(name) { not_here(s, name) } else if is_typed { action_hint(a) } else { "" }
     if !hint.is_empty() { v.row(key, ui.Box { pad: ui.Insets { left: 28.0, right: 8.0, bottom: 8.0 } }) { mut v => v.text_box("hint", hint, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(l.muted) })) } }
-    if a is .Shell(_) | .Applescript(_) && !s.settings.scripts { alarm(mut v, l, "$key-scripts", "Scripts are off, so this does nothing yet. Turn them on under General, Advanced.") }
+    if a is .Shell(_) | .Applescript(_) && !s.settings.scripts { alarm_below(mut v, l, "$key-scripts", "Scripts are off, so this does nothing yet. Turn them on under General, Advanced.") }
 }
 
 /// A line for one action, such as the one of a double tap.
