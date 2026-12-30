@@ -115,21 +115,32 @@ priv fn apps_page(mut v: ui.View<Msg>, s: State, l: Look) {
     let note = not_here(s, app.bundle_id)
     if !note.is_empty() { quiet(mut v, l, "note", note) }
     group(mut v, l, "changes") { mut v =>
-        for i in 0..layer.zones.len() {
-            let z = layer.zones[i].clone()
+        let zones = layer.zones.clone()
+        for z in s.own_zones() { zones.push(z.clone()) }
+        for i in 0..zones.len() {
+            let z = zones[i].clone()
+            let is_own = i >= layer.zones.len()
+            let mode = s.app_mode(z.name)
             if i > 0 { rule(mut v, l, "r$i") }
-            line(mut v, l, "zone-${z.name}", zone_glyph(z), label(z.name), "", VALUE) { mut v => select(mut v, s, l, "mode", .Mode { zone: z.name.clone() }, "", 220.0) }
-            if s.app_mode(z.name) != 1 { continue }
+            if is_own {
+                line(mut v, l, "zone-${z.name}", zone_glyph(z), label(z.name), "Only in this app", SOLID) { mut v => risky(mut v, l, "delete", "Delete", "Delete ${label(z.name)}", .AppMode { zone: z.name.clone(), mode: 0 }) }
+            } else {
+                line(mut v, l, "zone-${z.name}", zone_glyph(z), label(z.name), if mode == 2 { "Not there in this app" } else { "" }, VALUE) { mut v => select(mut v, s, l, "mode", .Mode { zone: z.name.clone() }, "", 220.0) }
+            }
+            let now = s.app_zone(z.name).over(z)
+            if mode != 1 || now.kind is .Draw { continue }
             v.col("own-${z.name}", ui.Box { pad: ui.Insets { left: 28.0 } }) { mut v =>
-                let c = s.app_zone(z.name)
                 let of: Target = .AppZone(z.name.clone())
-                if z.kind is .Slider {
-                    let now = c.controls ?? z.controls ?? .Volume
-                    line(mut v, l, "controls", control_glyph(now), "Slide to change", "", VALUE) { mut v => select(mut v, s, l, "choice", .Control { of: of.clone() }, "", 200.0) }
-                    if now is .Keys { slide_keys(mut v, s, l, c.over(z), of) }
+                if now.kind is .Slider {
+                    line(mut v, l, "controls", control_glyph(now.controls ?? .Volume), "Slide to change", "", VALUE) { mut v => select(mut v, s, l, "choice", .Control { of: of.clone() }, "", 200.0) }
+                    if now.controls is .Some(.Keys) { slide_keys(mut v, s, l, now, of) }
                 } else {
-                    action_line(mut v, s, l, "single", .Tap, "Tap", of)
-                    if has_more_taps(z) { v.row("more", ui.Box { pad: ui.Insets { left: 28.0, bottom: 8.0 } }) { mut v => quiet(mut v, l, "words", "Double tap and press and hold stay as everywhere.") } }
+                    let is_firm = now.press is .Firm
+                    action_line(mut v, s, l, "single", if is_firm { .Firm } else { .Tap }, if is_firm { "Firm press" } else { "Tap" }, of)
+                    if has_more_taps(now) {
+                        let words = if is_own { "Double tap and press and hold can be changed in layout.toml." } else { "Double tap and press and hold stay as everywhere." }
+                        v.row("more", ui.Box { pad: ui.Insets { left: 28.0, bottom: 8.0 } }) { mut v => quiet(mut v, l, "words", words) }
+                    }
                 }
             }
         }

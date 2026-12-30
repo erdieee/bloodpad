@@ -61,6 +61,8 @@ priv const NUMBERS: [str; 14] = ["", "0", "-1", "1e300", "-1e300", "0.0000001", 
 
 priv fn any_target(mut d: Dice, s: State) -> Target {
     let zone: str = if s.this_layer() is .Some(l) && l.zones.len() > 0 { l.zones[d.below(l.zones.len())].name.clone() } else { "gone" }
+    let own = s.own_zones()
+    if own.len() > 0 && d.below(2) == 0 { zone = own[d.below(own.len())].name.clone() }
     match d.below(6) {
         0 => .Zone,
         4 => .Double,
@@ -129,6 +131,8 @@ priv fn any_action(mut d: Dice, s: State) -> bloodpad.core.Action {
 priv fn any_msg(mut d: Dice, s: State) -> Msg {
     let at = d.below(8)
     let zone: str = if s.this_layer() is .Some(l) && l.zones.len() > 0 { l.zones[d.below(l.zones.len())].name.clone() } else { "gone" }
+    let own = s.own_zones()
+    if own.len() > 0 && d.below(2) == 0 { zone = own[d.below(own.len())].name.clone() }
     match d.below(70) {
         // Within a list, if one is open.
         66 | 67 => .OwnPlace(any_target(mut d, s)),
@@ -189,7 +193,7 @@ priv fn any_msg(mut d: Dice, s: State) -> Msg {
         54 => .SetHaptics(STRENGTHS[d.below(4)]),
         55 | 56 => .ShowReady,
         57 => .PickHold(d.below(14)),
-        58 => .AddReady(d.below(5)),
+        58 => .AddReady(d.below(8)),
         _ => if d.below(8) == 0 { .ResetLayout } else { .SetSource(if d.below(6) == 0 { .Blood } else { .Toml }) },
     }
 }

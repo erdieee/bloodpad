@@ -3,7 +3,7 @@ namespace bloodpad.app
 
 priv struct Scene { name: str, window: Win, dark: bool }
 
-priv const SCENES: [Scene; 120] = [
+priv const SCENES: [Scene; 123] = [
     Scene { name: "zones", window: .Settings, dark: true },
     Scene { name: "zones-light", window: .Settings, dark: false },
     Scene { name: "zones-button", window: .Settings, dark: true },
@@ -87,6 +87,9 @@ priv const SCENES: [Scene; 120] = [
     Scene { name: "learn", window: .Settings, dark: true },
     Scene { name: "learn-light", window: .Settings, dark: false },
     Scene { name: "apps", window: .Settings, dark: true },
+    Scene { name: "apps-calls", window: .Settings, dark: true },
+    Scene { name: "apps-calls-light", window: .Settings, dark: false },
+    Scene { name: "apps-calls-small", window: .Settings, dark: true },
     Scene { name: "macros", window: .Settings, dark: true },
     Scene { name: "macros-light", window: .Settings, dark: false },
     Scene { name: "macro-side", window: .Settings, dark: true },
@@ -272,7 +275,7 @@ fn State.pose(mut s: State, name: str) {
         },
         "ready" | "ready-light" => {
             s.ready = bloodpad.config.ready_pads()
-            s.settings_h = 1240.0
+            s.settings_h = 1360.0
         },
         "ready-choose" => {
             s.ready = bloodpad.config.ready_pads()
@@ -430,6 +433,20 @@ fn State.pose(mut s: State, name: str) {
             s.lesson = .Some(Lesson { samples: [one.clone(), one.clone()] })
         },
         "apps" | "apps-light" => s.page = .Apps,
+        // Zoom moves one zone of this pad, takes one away and has two of its own.
+        "apps-calls" | "apps-calls-light" | "apps-calls-small" => {
+            s.page = .Apps
+            s.show_ready(5)
+            s.layout.apps = bloodpad.config.ready_apps("video_calls")
+            s.app = 0
+            s.apps.push(AppFile { name: "zoom.us", bundle_id: "us.zoom.xos", path: "" })
+            if name == "apps-calls-small" {
+                s.settings_width = 820.0
+                s.settings_h = 460.0
+            } else {
+                s.settings_h = 820.0
+            }
+        },
         "macros" | "macros-light" => s.page = .Macros,
         // The example of the README.
         "macro-side" | "macro-side-light" => {

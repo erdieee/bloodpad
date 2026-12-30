@@ -114,7 +114,8 @@ test "every ready-made pad and the default one come back as they were" {
         let l = layout_of(text)?
         let p = pad_of(pad_text(l, l.layers[0].name)?)?
         assert p.layer == l.layers[0] && p.macros.is_empty() && p.own_shapes().is_empty() && !p.needs_scripts()
-        assert pad_of(text)? == p
+        // In a file for others there are no app parts.
+        if l.apps.is_empty() { assert pad_of(text)? == p } else { assert refusal(text).contains("settings for single apps") }
         assert !p.contents().is_empty() && name.len() > 0
     }
     let l = layout_of(default_layout_text())?
@@ -432,8 +433,8 @@ test "what can start something that the item alone doesn't tell needs trust" {
         let p = pad_of(pad_text(layout_with([z], []), "p")?)?
         assert p.needs_trust() == typed && p.contents().any({ i => i.can_run }) == typed
     }
-    // Of the ready-made pads, only the one for video types: it plays and stops with the space bar.
-    assert [l.name.clone() for l in ready_pads() if Pad { layer: l.clone(), macros: [] }.needs_trust()] == ["video_editing"]
+    // Of the ready-made pads, only two type: the one for video plays and stops with the space bar, and the tools for drawing have letters.
+    assert [l.name.clone() for l in ready_pads() if Pad { layer: l.clone(), macros: [] }.needs_trust()] == ["video_editing", "drawing"]
 }
 
 test "a pad with actions for the Mac needs no switch, but each one is in the preview" {

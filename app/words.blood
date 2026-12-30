@@ -73,12 +73,15 @@ pub const STRENGTHS: [bloodpad.core.HapticStrength; 4] = [.Off, .Light, .Medium,
 pub const STRENGTH_NAMES: [str; 4] = ["Off", "Light", "Medium", "Strong"]
 
 /// What each of `bloodpad.config.ready_pads` is for, in their order, and the apps it was made for.
-pub const READY_LINES: [(str, str); 5] = [
+pub const READY_LINES: [(str, str); 8] = [
     ("Volume and brightness at the sides, music in the middle.", "Works with any app that plays music or video."),
     ("The trackpad is your screen: tap where the window should go.", "Works with the window in front, in nearly every app."),
     ("Slide along the top to change tabs. Below: go back, open and close tabs.", "Made for Safari, Chrome and Firefox. Back and Forward don't work while you type in a text field. Firefox may change tabs in the order you last used them."),
     ("Slide along the bottom to go through the video, frame by frame.", "Made for Final Cut Pro and DaVinci Resolve. In Premiere Pro, give Cut the keys cmd+k."),
     ("For wide screens: a third or two thirds for the window. Below: smaller, back to the old place, larger.", "Works with the window in front, in nearly every app."),
+    ("A large button for your microphone. Also sound, screenshots and volume.", "Changes with the app in front. Zoom and Teams: also Camera and Leave, which needs a firm press. Safari and Chrome: also Camera, for Google Meet."),
+    ("Slide to undo or to change tabs. Buttons to save, search, copy and paste.", "Works in nearly every editor. Changes with the app in front: VS Code and Xcode also get Run and Open file, and search all files."),
+    ("Brush size on the left, zoom on the right, undo and redo below.", "Made for Photoshop. Many other drawing apps have the same keys. Don't use it while you type text: most of the keys are letters."),
 ]
 
 pub fn control_name(c: bloodpad.core.Control) -> str { CONTROL_NAMES[CONTROLS.find_index({ x => x == c }) ?? 0].clone() }

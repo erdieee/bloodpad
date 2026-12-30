@@ -1,8 +1,11 @@
 /// The ready-made pads that the settings window offers.
 namespace bloodpad.config
 
-/// Name of the file in docs/samples/pads, and what is in it: a layout with one layer and nothing else.
-priv const READY: [(str, str); 5] = [("media", READY_MEDIA), ("windows", READY_WINDOWS), ("browser", READY_BROWSER), ("video", READY_VIDEO), ("thirds", READY_THIRDS)]
+/// Name of the file in docs/samples/pads, and what is in it: a layout with one layer, what apps change in that layer, and nothing else.
+priv const READY: [(str, str); 8] = [
+    ("media", READY_MEDIA), ("windows", READY_WINDOWS), ("browser", READY_BROWSER), ("video", READY_VIDEO), ("thirds", READY_THIRDS), ("calls", READY_CALLS),
+    ("coding", READY_CODING), ("drawing", READY_DRAWING),
+]
 
 /// The layers of all ready-made pads, read like any layout. Name and `hold` are only a suggestion. One that can't be read is left out; a test
 /// proves that there is none.
@@ -12,4 +15,49 @@ pub fn ready_pads() -> Vec<bloodpad.core.Layer> {
         if (try read_layout(text, LAYOUT_TOML)) is .Ok(r) { for l in r.layout.layers { out.push(l.clone()) } }
     }
     out
+}
+
+/// What apps change in the ready-made pad `name`, for `add_pad_with_apps`.
+pub fn ready_apps(name: str) -> Vec<bloodpad.core.App> {
+    for (_, text) in READY {
+        if (try read_layout(text, LAYOUT_TOML)) is .Ok(r) && r.layout.layers.any({ l => l.name == name }) { return r.layout.apps.clone() }
+    }
+    []
+}
+
+/// Adds a layer together with what apps change in it, as one change. `layer` can have another name than in `apps`. An app that the layout has already,
+/// under any name, keeps all it has and gets the new part. Whether an app is on this Mac makes no difference.
+pub fn add_pad_with_apps(text: str, layer: bloodpad.core.Layer, apps: Vec<bloodpad.core.App>) -> str fails { Refused } {
+    let after = add_layer(text, layer)?
+    for app in apps {
+        for change in app.layers { after = add_app_part(after, app, bloodpad.core.LayerChange { name: layer.name.clone(), ..change.clone() })? }
+    }
+    after
+}
+
+/// Adds what `app` changes in a layer that it doesn't change yet.
+priv fn add_app_part(text: str, app: bloodpad.core.App, change: bloodpad.core.LayerChange) -> str fails { Refused } {
+    let l = now(text)?
+    let there = l.apps.find_index({ a => a.bundle_id == app.bundle_id })
+    let name = if there is .Some(i) { l.apps[i].name.clone() } else { unused_name(app.name, app_names(l)) }
+    let before = if there is .Some(_) { text.clone() } else { add_app(text, name, app.bundle_id)? }
+    let want = now(before)?
+    let at = app_at(want, name)?
+    want.apps[at].layers.push(change.clone())
+    let keys = keys_of(Spot { layer: change.name.clone(), app: name })
+    agreed(insert(before, keys, change_block(keys, change))?, want)?
+}
+
+/// All that an app changes in a layer, the way layout.toml writes it.
+priv fn change_block(keys: [str], change: bloodpad.core.LayerChange) -> str {
+    let parts: Vec<str> = []
+    if !change.remove.is_empty() {
+        parts.push("[${dotted(keys)}]\nremove = [${std.text.join([toml.format_toml_string(n) for n in change.remove], ", ")}]\n")
+    }
+    for z in change.zones { parts.push(zone_block(with(keys, ["zone", z.name.clone()]), z, [])) }
+    if !change.shapes.is_empty() {
+        let lines = ["${dotted([s.shape.clone()])} = ${action_text(s.action)}\n" for s in change.shapes]
+        parts.push("[${dotted(with(keys, ["shapes"]))}]\n${std.text.join(lines, "")}")
+    }
+    std.text.join(parts, "\n")
 }

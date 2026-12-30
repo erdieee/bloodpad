@@ -4,10 +4,13 @@ test "every ready-made pad is a layout of one layer, without problems or hints" 
     for (name, text) in READY {
         let r = read_layout(text, "$name.toml")?
         assert r.hints.is_empty() && r.layout.problems().is_empty() && script_hints(r.layout, text, name).is_empty()
-        assert r.layout.layers.len() == 1 && r.layout.apps.is_empty() && r.layout.macros.is_empty()
+        assert r.layout.layers.len() == 1 && r.layout.macros.is_empty()
+        let layer = r.layout.layers[0].name.clone()
+        assert r.layout.apps.all({ a => a.layers.len() == 1 && a.layers[0].name == layer }) && ready_apps(layer) == r.layout.apps
         assert r.layout.unknown_shapes(bloodpad.core.ShapeSet.new([]).names().view_of()).is_empty()
     }
-    assert [l.name.clone() for l in ready_pads()] == ["media", "windows", "browser", "video_editing", "window_thirds"]
+    assert [l.name.clone() for l in ready_pads()] == ["media", "windows", "browser", "video_editing", "window_thirds", "video_calls", "coding", "drawing"]
+    assert [l.name.clone() for l in ready_pads() if !ready_apps(l.name).is_empty()] == ["video_calls", "coding"] && ready_apps("no such pad").is_empty()
 }
 
 test "a ready-made pad goes into any layout, and nothing else in it changes" {
@@ -21,5 +24,134 @@ test "a ready-made pad goes into any layout, and nothing else in it changes" {
             want.layers.push(new.clone())
             assert r.layout == want
         }
+    }
+}
+
+/// What the button `name` of the ready-made pad `pad` presses while `bundle_id` is in front, with "firm: " before it when a light tap does nothing.
+/// "" when there is no such button, or it presses no keys.
+priv fn keys_in(pad: str, bundle_id: str, name: str) -> str {
+    let l = bloodpad.core.Layout { version: 1, layers: [l.clone() for l in ready_pads() if l.name == pad], apps: ready_apps(pad), macros: [] }
+    for z in l.layers_for(bundle_id)[0].zones {
+        if z.name == name && z.action is .Some(.Keys(k)) { return if z.press is .Firm { "firm: $k" } else { k.clone() } }
+    }
+    ""
+}
+
+test "the pad for video calls has a camera and a way to leave only where they work" {
+    // A light tap must not end a call, and in a browser cmd+d would make a bookmark, so there the microphone stays the one of the Mac.
+    for (id, microphone, camera, leave) in [
+        ("us.zoom.xos", "cmd+shift+a", "cmd+shift+v", "firm: cmd+w"), ("com.microsoft.teams2", "cmd+shift+m", "cmd+shift+o", "firm: cmd+shift+h"),
+        ("com.apple.Safari", "", "cmd+e", ""), ("com.google.Chrome", "", "cmd+e", ""), ("com.apple.Notes", "", "", ""),
+    ] {
+        assert keys_in("video_calls", id, "microphone") == microphone && keys_in("video_calls", id, "camera") == camera
+        assert keys_in("video_calls", id, "leave") == leave
+    }
+}
+
+test "the pad for writing code has the keys of the editor in front" {
+    for (id, run, search, file) in [
+        ("com.microsoft.VSCode", "ctrl+f5", "cmd+shift+f", "cmd+p"), ("com.apple.dt.Xcode", "cmd+r", "cmd+shift+f", "cmd+shift+o"), ("com.apple.TextEdit", "", "cmd+f", ""),
+    ] {
+        assert keys_in("coding", id, "run") == run && keys_in("coding", id, "search") == search
+        assert keys_in("coding", id, "open_file") == file && keys_in("coding", id, "save") == "cmd+s"
+    }
+}
+
+/// `base` with the ready-made pad `pad` in it, called `name`. Checks that nothing but the new layer and its app parts is new.
+priv fn with_ready(base: str, pad: str, name: str) -> bloodpad.core.Layout fails { Refused } {
+    let before = read_layout(base, LAYOUT_TOML)?.layout.clone()
+    let from = [l.clone() for l in ready_pads() if l.name == pad][0].clone()
+    let new = bloodpad.core.Layer { name: name.clone(), hold: [.RightShift, .Fn], ..from }
+    let text = add_pad_with_apps(base, new, ready_apps(pad))?
+    let r = read_layout(text, LAYOUT_TOML)?
+    assert r.hints == read_layout(base, LAYOUT_TOML)?.hints
+    let old = before.clone()
+    old.layers.push(new)
+    assert r.layout.layers == old.layers && r.layout.macros == old.macros
+    for a in ready_apps(pad) {
+        let found = [x.clone() for x in r.layout.apps if x.bundle_id == a.bundle_id]
+        assert found.len() == 1
+        let part = [c.clone() for c in found[0].layers if c.name == name]
+        assert part == [bloodpad.core.LayerChange { name: name.clone(), ..a.layers[0].clone() }]
+    }
+    // Without the new parts, the apps are as they were. New ones come after them, and have nothing else.
+    let rest = [bloodpad.core.App { layers: [c.clone() for c in a.layers if c.name != name], ..a.clone() } for a in r.layout.apps]
+    assert rest[..before.apps.len()].to_vec() == before.apps && rest[before.apps.len()..].to_vec().all({ a => a.layers.is_empty() })
+    // Every line that was there is there still, in the same order.
+    let at: u64 = 0
+    let lines = [x.clone() for x in base.split("\n")]
+    for line in text.split("\n") { if at < lines.len() && line == lines[at] { at += 1 } }
+    assert at == lines.len()
+    r.layout.clone()
+}
+
+test "a ready-made pad brings its app parts into any layout, also under another name" {
+    for base in [default_layout_text(), "version = 1\n", default_layout_text().replace("\n", "\r\n")] {
+        for l in ready_pads() {
+            for name in ["ready", "${l.name}_2", "my \"pad\".é"] { let _ = with_ready(base, l.name, name)? }
+        }
+    }
+    // Twice the same pad: each has its own part in the same app.
+    let hold: Vec<bloodpad.core.Modifier> = [.RightCmd]
+    let calls = [l.clone() for l in ready_pads() if l.name == "video_calls"][0].clone()
+    let once = add_pad_with_apps(default_layout_text(), bloodpad.core.Layer { hold, ..calls.clone() }, ready_apps("video_calls"))?
+    let l = with_ready(once, "video_calls", "video_calls_2")?
+    assert [a.name.clone() for a in l.apps] == ["safari", "zoom", "teams", "chrome"]
+}
+
+test "an app that is in the layout already gets the new part, whatever it is called" {
+    let base = "${default_layout_text()}\n# My own.\n[app.\"video calls\"]\nbundle_id = \"us.zoom.xos\"   # work\n\n[app.\"video calls\".layer.media.zone.next]\naction = { keys = \"cmd+k\" }\n"
+    let l = with_ready(base, "video_calls", "video_calls")?
+    assert [a.name.clone() for a in l.apps] == ["safari", "video calls", "teams", "chrome"]
+    assert [c.name.clone() for c in l.apps[0].layers] == ["media", "video_calls"] && [c.name.clone() for c in l.apps[1].layers] == ["media", "video_calls"]
+    // Names that belong to other apps.
+    let taken = "version = 1\n[app.zoom]\nbundle_id = \"com.example.lens\"\n[app.zoom_2]\nbundle_id = \"com.example.lens2\"\n[app.chrome]\nbundle_id = \"us.zoom.xos\"\n"
+    let l = with_ready(taken, "video_calls", "video_calls")?
+    assert [(a.name.clone(), a.bundle_id.clone()) for a in l.apps] == [
+        ("zoom", "com.example.lens"), ("zoom_2", "com.example.lens2"), ("chrome", "us.zoom.xos"), ("teams", "com.microsoft.teams2"), ("safari", "com.apple.Safari"),
+        ("chrome_2", "com.google.Chrome"),
+    ]
+    let l = with_ready(taken.replace("us.zoom.xos", "com.example.other"), "video_calls", "video_calls")?
+    assert l.apps.any({ a => a.name == "zoom_3" && a.bundle_id == "us.zoom.xos" })
+}
+
+test "a ready-made pad goes into files that are written in an odd way" {
+    let m = "version = 1\n[layer.media]\nhold = \"fn\"\n[layer.media.zone.next]\nkind = \"button\"\nrect = [0.0, 0.0, 0.5, 0.5]\naction = { media = \"next\" }\n"
+    let zoom = "[app.zoom]\nbundle_id = \"us.zoom.xos\"\n"
+    for base in [
+        "$m${zoom}# last words", "$m${zoom}# note one\n# note two\n[app.other]\nbundle_id = \"x.y\"\n",
+        // The same names, written another way.
+        "$m[\"app\".'z.o.o m']\n\"bundle_id\" = 'us.zoom.xos'\n[ app . 'z.o.o m' . layer . \"media\" ]\nremove = [\n  'next', # why\n]\n",
+        // What an app changes stands before the app.
+        "$m[app.zoom.layer.media.zone.next]\naction = { keys = \"cmd+k\" }\n$zoom[macro.x]\nsteps = [{ wait_ms = 5 }]\n",
+        // Something that only looks like a heading.
+        "$m[macro.x]\nsteps = [{ shell = \"\"\"\n[app.zoom]\nbundle_id = 1\n\"\"\" }]\n$zoom",
+        "$m  [app.zoom]\n    bundle_id = \"us.zoom.xos\" # id\n\n  # next one\n  [app.zoom.layer.media.zone.next]\n    action = { keys = \"cmd+k\" }\n",
+        "$m${zoom.replace("\n", "\r\n")}",
+    ] { let _ = with_ready(base, "video_calls", "video_calls")? }
+}
+
+test "all that an app can change in a layer is written" {
+    let zones: Vec<bloodpad.core.ZoneChange> = [bloodpad.core.ZoneChange { name: "volume", reverse: .Some(true) }]
+    let change = bloodpad.core.LayerChange { name: "old", remove: ["a", "b c"], zones, shapes: [bloodpad.core.Shape { shape: "circle", action: .Media(.Mute) }] }
+    let some = [l.clone() for l in ready_pads() if l.name == "media"][0].clone()
+    let layer = bloodpad.core.Layer { name: "new", hold: [.Fn], ..some }
+    layer.zones[0].name = "a"
+    layer.zones[3].name = "b c"
+    let l = read_layout(add_pad_with_apps("version = 1\n", layer, [bloodpad.core.App { name: "x", bundle_id: "com.example.x", layers: [change.clone()] }])?, LAYOUT_TOML)?.layout.clone()
+    assert l.apps[0].layers == [bloodpad.core.LayerChange { name: "new", ..change }]
+}
+
+test "a pad whose app parts can't be written isn't added at all" {
+    let calls = [l.clone() for l in ready_pads() if l.name == "video_calls"][0].clone()
+    for (text, reason) in [
+        ("version = 1\n[app]\nzoom = { bundle_id = \"us.zoom.xos\" }\n", "because of the way the file is written"),
+        // Nothing here is about these apps or this layer, but there is no room for another one.
+        ("app = { other = { bundle_id = \"x.y\" } }\nversion = 1\n", "because of the way the file is written"),
+        ("version = 1\nlayer = { media = { hold = \"fn\" } }\n", "because of the way the file is written"),
+        ("version = 1\n[layer.video_calls]\nhold = \"fn\"\n", "already a layer called"), ("version = 2\n", "version"),
+    ] {
+        let added = try add_pad_with_apps(text, calls, ready_apps("video_calls"))
+        assert added is .Err(e) && e.problems[0].text().contains(reason)
     }
 }

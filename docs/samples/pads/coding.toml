@@ -1,0 +1,114 @@
+# Ready-made pad: writing code. The keys are the same in nearly every editor. While Visual Studio Code or Xcode is in front, there is a row more in
+# the middle: see the app parts below. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.coding]
+hold = "right_option"
+
+# Slide down to undo, up to redo.
+[layer.coding.zone.undo_redo]
+kind = "slider"
+rect = [0.0, 0.0, 0.22, 1.0]
+controls = "keys"
+up = "cmd+shift+z"
+down = "cmd+z"
+step = 0.1
+
+# Slide right for the next tab, left for the one before.
+[layer.coding.zone.tabs]
+kind = "slider"
+rect = [0.22, 0.0, 0.78, 0.2]
+controls = "tabs"
+step = 0.1
+
+[layer.coding.zone.save]
+kind = "button"
+rect = [0.22, 0.2, 0.39, 0.4]
+action = { keys = "cmd+s" }
+
+[layer.coding.zone.search]
+kind = "button"
+rect = [0.61, 0.2, 0.39, 0.4]
+action = { keys = "cmd+f" }
+
+[layer.coding.zone.copy]
+kind = "button"
+rect = [0.22, 0.6, 0.26, 0.4]
+action = { keys = "cmd+c" }
+
+[layer.coding.zone.paste]
+kind = "button"
+rect = [0.48, 0.6, 0.26, 0.4]
+action = { keys = "cmd+v" }
+
+[layer.coding.zone.terminal]
+kind = "button"
+rect = [0.74, 0.6, 0.26, 0.4]
+action = { open_app = "Terminal" }
+
+# In both apps, "search" looks through all files. The other buttons get lower but stay where they are, and "run" and "open_file" come between them.
+
+[app.vs_code]
+bundle_id = "com.microsoft.VSCode"
+
+# ctrl+tab only goes back and forth between the last two files there. These keys go through the tabs in their order.
+[app.vs_code.layer.coding.zone.tabs]
+controls = "keys"
+up = "alt+cmd+right"
+down = "alt+cmd+left"
+
+[app.vs_code.layer.coding.zone.save]
+rect = [0.22, 0.2, 0.39, 0.27]
+
+[app.vs_code.layer.coding.zone.search]
+rect = [0.61, 0.2, 0.39, 0.27]
+action = { keys = "cmd+shift+f" }
+
+[app.vs_code.layer.coding.zone.run]
+kind = "button"
+rect = [0.22, 0.47, 0.39, 0.27]
+action = { keys = "ctrl+f5" }
+
+[app.vs_code.layer.coding.zone.open_file]
+kind = "button"
+rect = [0.61, 0.47, 0.39, 0.27]
+action = { keys = "cmd+p" }
+
+[app.vs_code.layer.coding.zone.copy]
+rect = [0.22, 0.74, 0.26, 0.26]
+
+[app.vs_code.layer.coding.zone.paste]
+rect = [0.48, 0.74, 0.26, 0.26]
+
+[app.vs_code.layer.coding.zone.terminal]
+rect = [0.74, 0.74, 0.26, 0.26]
+
+[app.xcode]
+bundle_id = "com.apple.dt.Xcode"
+
+[app.xcode.layer.coding.zone.save]
+rect = [0.22, 0.2, 0.39, 0.27]
+
+[app.xcode.layer.coding.zone.search]
+rect = [0.61, 0.2, 0.39, 0.27]
+action = { keys = "cmd+shift+f" }
+
+[app.xcode.layer.coding.zone.run]
+kind = "button"
+rect = [0.22, 0.47, 0.39, 0.27]
+action = { keys = "cmd+r" }
+
+[app.xcode.layer.coding.zone.open_file]
+kind = "button"
+rect = [0.61, 0.47, 0.39, 0.27]
+action = { keys = "cmd+shift+o" }
+
+[app.xcode.layer.coding.zone.copy]
+rect = [0.22, 0.74, 0.26, 0.26]
+
+[app.xcode.layer.coding.zone.paste]
+rect = [0.48, 0.74, 0.26, 0.26]
+
+[app.xcode.layer.coding.zone.terminal]
+rect = [0.74, 0.74, 0.26, 0.26]

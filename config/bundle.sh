@@ -15,6 +15,9 @@ text() { printf 'priv const %s: str = r##"' "$1"; cat "$2"; printf '"##\n\n'; }
     text READY_BROWSER docs/samples/pads/browser.toml
     text READY_VIDEO docs/samples/pads/video.toml
     text READY_THIRDS docs/samples/pads/thirds.toml
+    text READY_CALLS docs/samples/pads/calls.toml
+    text READY_CODING docs/samples/pads/coding.toml
+    text READY_DRAWING docs/samples/pads/drawing.toml
     text CORE_PACKAGE core/package.blood
     text CORE_GEOMETRY core/geometry.blood
     text CORE_MODEL core/model.blood

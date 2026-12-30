@@ -1,0 +1,51 @@
+# Ready-made pad: drawing and painting, with the usual keys of Photoshop. Many other apps have the same ones. Most of them are single letters: use the
+# pad on the picture, because in a text field they are typed. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.drawing]
+hold = "right_option"
+
+# Slide up for a larger brush, down for a smaller one. On many keyboards, such as a German one, [ and ] need Option. There, Bloodpad presses the keys
+# that are in the same place as [ and ] on a US keyboard. If your app doesn't take them, choose other keys for up and down, here or in the settings.
+[layer.drawing.zone.brush_size]
+kind = "slider"
+rect = [0.0, 0.0, 0.22, 1.0]
+controls = "keys"
+up = "]"
+down = "["
+
+[layer.drawing.zone.brush]
+kind = "button"
+rect = [0.22, 0.0, 0.31, 0.42]
+action = { keys = "b" }
+
+[layer.drawing.zone.eraser]
+kind = "button"
+rect = [0.53, 0.0, 0.31, 0.42]
+action = { keys = "e" }
+
+# Takes a colour from the picture.
+[layer.drawing.zone.color_picker]
+kind = "button"
+rect = [0.22, 0.42, 0.31, 0.3]
+action = { keys = "i" }
+
+[layer.drawing.zone.save]
+kind = "button"
+rect = [0.53, 0.42, 0.31, 0.3]
+action = { keys = "cmd+s" }
+
+# Slide left to undo, right to redo.
+[layer.drawing.zone.undo_redo]
+kind = "slider"
+rect = [0.22, 0.72, 0.62, 0.28]
+controls = "keys"
+up = "cmd+shift+z"
+down = "cmd+z"
+step = 0.1
+
+[layer.drawing.zone.zoom]
+kind = "slider"
+rect = [0.84, 0.0, 0.16, 1.0]
+controls = "zoom"

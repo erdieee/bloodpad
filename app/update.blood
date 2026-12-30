@@ -221,9 +221,7 @@ fn State.act(mut s: State, msg: Msg, open: Option<OpenList>) needs { std.sys.Fs 
         },
         .AppMode { zone, mode } => s.set_mode(zone, mode),
         .AppControl { zone, control } => {
-            let c = s.app_zone(zone)
-            let base = if s.this_layer() is .Some(l) { [z.clone() for z in l.zones if z.name == zone] } else { [] }
-            if base.len() > 0 { let _ = s.change_app_zone(with_control(c, base[0], control), .None) }
+            if s.zone_in_app(zone) is .Some(base) { let _ = s.change_app_zone(with_control(s.app_zone(zone), base, control), .None) }
         },
         .PickMacro(at) => s.r#macro = at,
         .AddMacro => {
@@ -405,7 +403,7 @@ fn State.add_ready(mut s: State, at: u64) needs { std.sys.Fs } {
     }
     new.name = free_name(new.name, [l.name.clone() for l in s.layout.layers])
     new.hold = hold.clone()
-    let after = try bloodpad.config.add_layer(s.layout_text, new)
+    let after = try bloodpad.config.add_pad_with_apps(s.layout_text, new, bloodpad.config.ready_apps(from.name))
     if !s.put_layout("add pad ${pretty(new.name)}", .None, after) { return }
     s.layer = s.layout.layers.find_index({ l => l.name == new.name }) ?? 0
     s.zone = .Some(0)
@@ -577,7 +575,8 @@ pub fn State.action_of(s: State, t: Target) -> Option<bloodpad.core.Action> {
             let at = l.shapes.find_index({ x => x.shape == name })?
             .Some(l.shapes[at].action.clone())
         },
-        .AppZone(zone) => s.app_zone(zone).action,
+        // An app that only moves a button leaves what it does as everywhere.
+        .AppZone(zone) => if s.app_zone(zone).action is .Some(a) { .Some(a.clone()) } else { s.zone_in_app(zone)?.action },
         .Step(at) => {
             let m = s.this_macro()?
             if at >= m.steps.len() { return .None }
@@ -634,6 +633,22 @@ pub fn State.app_zone(s: State, zone: str) -> bloodpad.core.ZoneChange {
     bloodpad.core.ZoneChange { name: zone.clone() }
 }
 
+/// The zones of the chosen pad that only the chosen app has.
+pub fn State.own_zones(s: State) -> Vec<bloodpad.core.Zone> {
+    let out: Vec<bloodpad.core.Zone> = []
+    let .Some(l) = s.this_layer() else { return out }
+    let .Some(c) = s.this_change() else { return out }
+    for z in c.zones { if !l.zones.any({ x => x.name == z.name }) && z.full() is .Some(full) { out.push(full.clone()) } }
+    out
+}
+
+/// The zone of the chosen pad with this name, without what the chosen app changes in it, or the one that only the app has.
+pub fn State.zone_in_app(s: State, name: str) -> Option<bloodpad.core.Zone> {
+    if s.this_layer() is .Some(l) { for z in l.zones { if z.name == name { return .Some(z.clone()) } } }
+    for z in s.own_zones() { if z.name == name { return .Some(z.clone()) } }
+    .None
+}
+
 /// 0 is as everywhere, 1 is different, 2 is off.
 pub fn State.app_mode(s: State, zone: str) -> u64 {
     let .Some(c) = s.this_change() else { return 0 }
@@ -650,6 +665,11 @@ fn State.change_app_zone(mut s: State, c: bloodpad.core.ZoneChange, field: Optio
 fn State.set_mode(mut s: State, zone: str, mode: u64) needs { std.sys.Fs } {
     let now = s.app_mode(zone)
     if now == mode { return }
+    if s.own_zones().any({ z => z.name == zone }) {
+        // Nothing stands behind such a zone. It is there as a whole, or not at all.
+        if mode == 0 { let _ = s.change_app_zone(bloodpad.core.ZoneChange { name: zone.clone() }, .None) }
+        return
+    }
     let .Some(app) = s.this_app() else { return }
     let .Some(l) = s.this_layer() else { return }
     let .Some(i) = l.zones.find_index({ z => z.name == zone }) else { return }

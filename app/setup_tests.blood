@@ -216,7 +216,61 @@ test "the ready-made pads only press keys and move windows in ways that exist" {
             if z.action is .Some(.Keys(k)) { assert (try bloodpad.actions.parse_keys(k, map)).is_ok() }
             if z.action is .Some(.Window(w)) { assert place_at(w) is .Some(_) }
         }
+        for a in bloodpad.config.ready_apps(l.name) {
+            for z in a.layers[0].zones {
+                for keys in [z.up.clone(), z.down.clone()] { if keys is .Some(k) { assert (try bloodpad.actions.parse_keys(k, map)).is_ok() } }
+                if z.action is .Some(.Keys(k)) { assert (try bloodpad.actions.parse_keys(k, map)).is_ok() }
+            }
+        }
     }
+}
+
+test "the card of a ready-made pad says whether it changes with the app in front" {
+    let pads = bloodpad.config.ready_pads()
+    for at in 0..pads.len() {
+        let (apps, line) = (bloodpad.config.ready_apps(pads[at].name), READY_LINES[at].1)
+        assert line.contains("Changes with the app in front") == !apps.is_empty()
+        for a in apps {
+            let name = match a.name { "vs_code" => "VS Code", "xcode" => "Xcode", _ => pretty(a.name) }
+            assert line.contains(name)
+        }
+    }
+}
+
+priv fn check_app_parts(mut s: State) needs { std.sys.Fs } {
+    let at = bloodpad.config.ready_pads().find_index({ l => l.name == "video_calls" }) ?? 0
+    let start = s.layout_text.clone()
+    // None of the apps is on this Mac. That is no reason to say anything.
+    s.knows_apps = true
+    for name in ["video_calls", "video_calls_2"] {
+        let (text, apps) = (s.layout_text.clone(), s.layout.apps.clone())
+        for goes_back in [true, false] {
+            send(mut s, .ShowReady)
+            send(mut s, .AddReady(at))
+            assert s.message.starts_with("Added.") && s.layout.layers[s.layer].name == name && s.problems.is_empty()
+            let now = on_disk(s).apps.clone()
+            assert now.len() == 4
+            for a in now {
+                assert [c.name.clone() for c in a.layers if c.name == name].len() == 1
+                let old = [c.clone() for c in a.layers if c.name != name]
+                assert if apps.find_index({ x => x.name == a.name }) is .Some(i) { apps[i].layers == old } else { old.is_empty() }
+            }
+            if !goes_back { continue }
+            send(mut s, .Undo)
+            assert s.layout_text == text && on_disk(s).apps == apps
+        }
+    }
+    // Somebody else has just changed the file, so nothing is written: neither the pad nor a part of an app.
+    let theirs = "# mine\n$start"
+    assert (try std.sys.Fs.write(std.path.join(s.folder.path, bloodpad.config.LAYOUT_TOML), std.bytes.of_str(theirs))).is_ok()
+    send(mut s, .ShowReady)
+    send(mut s, .AddReady(at))
+    assert !s.message.is_empty() && !s.message.starts_with("Added.") && !s.ready.is_empty()
+    assert (s.folder.read(bloodpad.config.LAYOUT_TOML) ?? "") == theirs && s.layout_text == theirs && s.layout.layers.len() == 1 && s.layout.apps.len() == 1
+}
+
+test "a ready-made pad comes with its app parts, and one undo takes all of it away" {
+    provide { std.sys.Host } { on_example { mut s => check_app_parts(mut s) } }
 }
 
 test "pressed keys are written as in the layout file, and shown as in a menu" {
@@ -366,4 +420,108 @@ test "a slider can switch apps, for all apps and for one" {
             assert s.message == "" && there.controls == .Some(.Apps) && there.step == 0.1 && !there.fine
         }
     }
+}
+
+/// The video call pad is there, and Zoom is chosen on the Apps page.
+priv fn open_calls(mut s: State) needs { std.sys.Fs } {
+    send(mut s, .ShowReady)
+    send(mut s, .AddReady(s.ready.find_index({ l => l.name == "video_calls" }) ?? 0))
+    send(mut s, .Go(.Apps))
+    send(mut s, .PickApp(s.layout.apps.find_index({ a => a.name == "zoom" }) ?? 0))
+}
+
+/// The zone as Zoom has it, or nothing.
+priv fn in_zoom(s: State, name: str) -> Vec<bloodpad.core.Zone> needs { std.sys.Fs } {
+    [z.clone() for z in on_disk(s).layers_for("us.zoom.xos")[s.layer].zones if z.name == name]
+}
+
+/// The layout with this app part of the zone taken out, to compare all the rest.
+priv fn without_part(l: bloodpad.core.Layout, zone: str) -> bloodpad.core.Layout {
+    let out = l.clone()
+    for a in 0..l.apps.len() {
+        for c in 0..l.apps[a].layers.len() {
+            if l.apps[a].name == "zoom" { out.apps[a].layers[c].zones = [z.clone() for z in l.apps[a].layers[c].zones if z.name != zone] }
+        }
+    }
+    out
+}
+
+priv fn check_own_zones(mut s: State) needs { std.sys.Fs } {
+    assert s.own_zones().is_empty()
+    open_calls(mut s)
+    assert [z.name.clone() for z in s.own_zones()] == ["camera", "leave"]
+    let (text, before, camera) = (s.layout_text.clone(), on_disk(s), in_zoom(s, "camera")[0].clone())
+    // Another key: only that one line of the file is different.
+    type_in(mut s, .ActionText(.AppZone("camera")), "cmd+shift+k")
+    assert s.message == "" && in_zoom(s, "camera") == [bloodpad.core.Zone { action: .Some(.Keys("cmd+shift+k")), ..camera.clone() }]
+    assert without_part(on_disk(s), "camera") == without_part(before, "camera")
+    let (old, new) = ([x.clone() for x in text.split("\n")], [x.clone() for x in s.layout_text.split("\n")])
+    assert old.len() == new.len() && [i for i in 0..old.len() if old[i] != new[i]].len() == 1
+    send(mut s, .Undo)
+    assert s.layout_text == text && in_zoom(s, "camera") == [camera.clone()]
+    // Another action. "leave" still needs its firm press.
+    let leave = in_zoom(s, "leave")[0].clone()
+    send(mut s, .SetAction { of: .AppZone("leave"), to: .Media(.Mute) })
+    assert s.message == "" && in_zoom(s, "leave") == [bloodpad.core.Zone { action: .Some(.Media(.Mute)), ..leave }]
+    send(mut s, .Undo)
+    // There is no zone behind it that it could be like, or that could be off.
+    for mode in [1u64, 2] {
+        send(mut s, .AppMode { zone: "camera", mode })
+        assert s.layout_text == text
+    }
+    send(mut s, .AppMode { zone: "camera", mode: 0 })
+    assert s.message == "" && [z.name.clone() for z in s.own_zones()] == ["leave"] && in_zoom(s, "camera").is_empty()
+    assert on_disk(s) == without_part(before, "camera") && (try bloodpad.config.read_layout(s.layout_text, "layout.toml")).is_ok()
+    send(mut s, .Undo)
+    assert s.layout_text == text && s.own_zones().len() == 2
+    // Another app has its own ones, and another pad has none.
+    send(mut s, .PickApp(s.layout.apps.find_index({ a => a.name == "chrome" }) ?? 0))
+    assert [z.name.clone() for z in s.own_zones()] == ["camera"]
+    // The microphone is only smaller there. What it does is as everywhere, and is shown so.
+    assert s.app_mode("microphone") == 1 && s.action_of(.AppZone("microphone")) == .Some(.Mac(.Microphone))
+    send(mut s, .PickLayer(0))
+    assert s.own_zones().is_empty()
+}
+
+test "zones that only one app has can be changed and deleted" {
+    provide { std.sys.Host } { on_example { mut s => check_own_zones(mut s) } }
+}
+
+/// An app with a slider of its own that presses keys, and a drawing area.
+priv const OWN_SLIDER: str = """
+    [app.zoom]
+    bundle_id = "us.zoom.xos"
+
+    [app.zoom.layer.media.zone.people]
+    kind = "slider"
+    rect = [0.3, 0.3, 0.1, 0.4]
+    controls = "keys"
+    up = "up"
+    down = "down"
+
+    [app.zoom.layer.media.zone.sketch]
+    kind = "draw"
+    rect = [0.5, 0.3, 0.2, 0.4]
+    fingers = 2
+    """
+
+priv fn check_own_slider(mut s: State) needs { std.sys.Fs } {
+    assert s.put_layout("test", .None, .Ok("${s.layout_text}\n$OWN_SLIDER"))
+    send(mut s, .Go(.Apps))
+    send(mut s, .PickApp(s.layout.apps.len() - 1))
+    assert s.own_zones().len() == 2
+    let start = in_zoom(s, "people")[0].clone()
+    type_in(mut s, .SlideKey { of: .AppZone("people"), up: true }, "cmd+up")
+    assert s.message == "" && in_zoom(s, "people")[0].up == .Some("cmd+up") && in_zoom(s, "people")[0].down == .Some("down")
+    send(mut s, .AppControl { zone: "people", control: .Volume })
+    let z = in_zoom(s, "people")[0].clone()
+    assert s.message == "" && s.control_of(.AppZone("people")) == .Some(.Volume) && z.up is .None && z.step == 0.02 && z.rect == start.rect
+    send(mut s, .AppControl { zone: "people", control: .Keys })
+    assert s.message == "" && in_zoom(s, "people")[0] == start
+    for name in ["sketch", "people"] { send(mut s, .AppMode { zone: name.clone(), mode: 0 }) }
+    assert s.message == "" && s.own_zones().is_empty() && on_disk(s).layers_for("us.zoom.xos") == on_disk(s).layers
+}
+
+test "a slider that only one app has can change something else" {
+    provide { std.sys.Host } { on_example { mut s => check_own_slider(mut s) } }
 }

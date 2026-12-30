@@ -277,3 +277,35 @@ test "a zone that isn't chosen shows its colour behind its name" {
         for x in on_pad { assert x < on_window[0] - 1.0 }
     }
 }
+
+test "the Apps page says which zones only this app has, and which are not there in it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for (scene, off, same, own) in [("apps-calls", "keep_awake", "volume", "camera"), ("apps", "next", "previous", "")] {
+            let .Some(s) = a_state(dir.path()) else {
+                assert false
+                return
+            }
+            s.settings_open = true
+            s.pose(scene)
+            let w = ui.Scene.open<Msg>(1024, s.settings_width, 1240.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+            let changes = content().child("changes")
+            let gone = changes.child("zone-$off")
+            assert w.a11y.speak(gone.child("words").child("help")).contains("Not there in this app") && w.a11y.speak(gone.child("mode").child("action")).contains("Off")
+            // What it does elsewhere isn't offered.
+            assert w.rect_of(gone) is .Some(_) && w.rect_of(changes.child("own-$off")) is .None
+            let usual = changes.child("zone-$same")
+            assert w.rect_of(usual.child("words").child("help")) is .None && w.a11y.speak(usual.child("mode").child("action")).contains("As everywhere")
+            // Without zones of its own, an app has no more lines than the pad has zones.
+            assert s.own_zones().is_empty() == own.is_empty()
+            if own.is_empty() { continue }
+            let line = changes.child("zone-$own")
+            assert w.a11y.speak(line.child("words").child("help")).contains("Only in this app") && w.rect_of(line.child("mode")) is .None
+            assert w.a11y.speak(changes.child("own-leave").child("single").child("words").child("name")).contains("Firm press")
+            assert w.a11y.speak(line.child("delete")).contains("Delete Camera")
+        }
+    }
+}

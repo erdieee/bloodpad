@@ -201,9 +201,7 @@ priv fn State.hold_entries(s: State) -> Vec<Entry> {
 /// What a slider changes now, or what the chosen app makes of it.
 pub fn State.control_of(s: State, of: Target) -> Option<bloodpad.core.Control> {
     if of is .AppZone(zone) {
-        let layer = s.this_layer()?
-        let at = layer.zones.find_index({ z => z.name == zone })?
-        return if s.app_zone(zone).controls is .Some(c) { .Some(c) } else { layer.zones[at].controls }
+        return if s.app_zone(zone).controls is .Some(c) { .Some(c) } else { s.zone_in_app(zone)?.controls }
     }
     s.this_zone()?.controls
 }

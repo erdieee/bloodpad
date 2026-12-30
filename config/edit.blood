@@ -114,6 +114,8 @@ priv fn insert(text: str, keys: [str], block: str) -> str fails { Refused } {
     out.push(eol)
     out.push(if doc.crlf { block.replace("\n", "\r\n") } else { block.clone() })
     out.push(text[from..])
+    // What is written on one line, such as `app = { .. }`, has no room for a heading. The message of the parser would name a line of the new text.
+    let _ = toml.parse(out) catch { toml.Error { .. } => fail not_here() }
     out
 }
 

@@ -566,6 +566,287 @@ rect = [0.67, 0.7, 0.33, 0.3]
 action = { window = "larger" }
 "##
 
+priv const READY_CALLS: str = r##"# Ready-made pad: video calls. The microphone switch is the one of the Mac, so it works in every app. While Zoom, Teams, Safari or Chrome is in front,
+# the pad has more: see the app parts below. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.video_calls]
+hold = "right_option"
+
+[layer.video_calls.zone.microphone]
+kind = "button"
+rect = [0.0, 0.0, 0.86, 0.5]
+action = { mac = "microphone" }
+
+# What you hear, not what the others hear.
+[layer.video_calls.zone.mute_sound]
+kind = "button"
+rect = [0.0, 0.5, 0.43, 0.25]
+action = { media = "mute" }
+
+# From the speakers to the headphones, and on.
+[layer.video_calls.zone.sound_output]
+kind = "button"
+rect = [0.43, 0.5, 0.43, 0.25]
+action = { mac = "sound_output" }
+
+[layer.video_calls.zone.screenshot_area]
+kind = "button"
+rect = [0.0, 0.75, 0.43, 0.25]
+action = { mac = "screenshot_area" }
+
+[layer.video_calls.zone.keep_awake]
+kind = "button"
+rect = [0.43, 0.75, 0.43, 0.25]
+action = { mac = "keep_awake" }
+
+[layer.video_calls.zone.volume]
+kind = "slider"
+rect = [0.86, 0.0, 0.14, 1.0]
+controls = "volume"
+
+# Zoom and Teams have keys for their own microphone switch, so the others see that you are muted. "leave" is in the place of "keep_awake" and
+# needs a firm press, so that a light tap never ends a call.
+
+[app.zoom]
+bundle_id = "us.zoom.xos"
+
+[app.zoom.layer.video_calls]
+remove = ["keep_awake"]
+
+[app.zoom.layer.video_calls.zone.microphone]
+rect = [0.0, 0.0, 0.43, 0.5]
+action = { keys = "cmd+shift+a" }
+
+[app.zoom.layer.video_calls.zone.camera]
+kind = "button"
+rect = [0.43, 0.0, 0.43, 0.5]
+action = { keys = "cmd+shift+v" }
+
+# Zoom asks before it ends the call.
+[app.zoom.layer.video_calls.zone.leave]
+kind = "button"
+rect = [0.43, 0.75, 0.43, 0.25]
+press = "firm"
+action = { keys = "cmd+w" }
+
+[app.teams]
+bundle_id = "com.microsoft.teams2"
+
+[app.teams.layer.video_calls]
+remove = ["keep_awake"]
+
+[app.teams.layer.video_calls.zone.microphone]
+rect = [0.0, 0.0, 0.43, 0.5]
+action = { keys = "cmd+shift+m" }
+
+[app.teams.layer.video_calls.zone.camera]
+kind = "button"
+rect = [0.43, 0.0, 0.43, 0.5]
+action = { keys = "cmd+shift+o" }
+
+[app.teams.layer.video_calls.zone.leave]
+kind = "button"
+rect = [0.43, 0.75, 0.43, 0.25]
+press = "firm"
+action = { keys = "cmd+shift+h" }
+
+# Google Meet in a browser. Its key for the microphone is cmd+d, but on every other page that makes a bookmark. So the microphone stays the one of
+# the Mac.
+
+[app.safari]
+bundle_id = "com.apple.Safari"
+
+[app.safari.layer.video_calls.zone.microphone]
+rect = [0.0, 0.0, 0.43, 0.5]
+
+[app.safari.layer.video_calls.zone.camera]
+kind = "button"
+rect = [0.43, 0.0, 0.43, 0.5]
+action = { keys = "cmd+e" }
+
+[app.chrome]
+bundle_id = "com.google.Chrome"
+
+[app.chrome.layer.video_calls.zone.microphone]
+rect = [0.0, 0.0, 0.43, 0.5]
+
+[app.chrome.layer.video_calls.zone.camera]
+kind = "button"
+rect = [0.43, 0.0, 0.43, 0.5]
+action = { keys = "cmd+e" }
+"##
+
+priv const READY_CODING: str = r##"# Ready-made pad: writing code. The keys are the same in nearly every editor. While Visual Studio Code or Xcode is in front, there is a row more in
+# the middle: see the app parts below. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.coding]
+hold = "right_option"
+
+# Slide down to undo, up to redo.
+[layer.coding.zone.undo_redo]
+kind = "slider"
+rect = [0.0, 0.0, 0.22, 1.0]
+controls = "keys"
+up = "cmd+shift+z"
+down = "cmd+z"
+step = 0.1
+
+# Slide right for the next tab, left for the one before.
+[layer.coding.zone.tabs]
+kind = "slider"
+rect = [0.22, 0.0, 0.78, 0.2]
+controls = "tabs"
+step = 0.1
+
+[layer.coding.zone.save]
+kind = "button"
+rect = [0.22, 0.2, 0.39, 0.4]
+action = { keys = "cmd+s" }
+
+[layer.coding.zone.search]
+kind = "button"
+rect = [0.61, 0.2, 0.39, 0.4]
+action = { keys = "cmd+f" }
+
+[layer.coding.zone.copy]
+kind = "button"
+rect = [0.22, 0.6, 0.26, 0.4]
+action = { keys = "cmd+c" }
+
+[layer.coding.zone.paste]
+kind = "button"
+rect = [0.48, 0.6, 0.26, 0.4]
+action = { keys = "cmd+v" }
+
+[layer.coding.zone.terminal]
+kind = "button"
+rect = [0.74, 0.6, 0.26, 0.4]
+action = { open_app = "Terminal" }
+
+# In both apps, "search" looks through all files. The other buttons get lower but stay where they are, and "run" and "open_file" come between them.
+
+[app.vs_code]
+bundle_id = "com.microsoft.VSCode"
+
+# ctrl+tab only goes back and forth between the last two files there. These keys go through the tabs in their order.
+[app.vs_code.layer.coding.zone.tabs]
+controls = "keys"
+up = "alt+cmd+right"
+down = "alt+cmd+left"
+
+[app.vs_code.layer.coding.zone.save]
+rect = [0.22, 0.2, 0.39, 0.27]
+
+[app.vs_code.layer.coding.zone.search]
+rect = [0.61, 0.2, 0.39, 0.27]
+action = { keys = "cmd+shift+f" }
+
+[app.vs_code.layer.coding.zone.run]
+kind = "button"
+rect = [0.22, 0.47, 0.39, 0.27]
+action = { keys = "ctrl+f5" }
+
+[app.vs_code.layer.coding.zone.open_file]
+kind = "button"
+rect = [0.61, 0.47, 0.39, 0.27]
+action = { keys = "cmd+p" }
+
+[app.vs_code.layer.coding.zone.copy]
+rect = [0.22, 0.74, 0.26, 0.26]
+
+[app.vs_code.layer.coding.zone.paste]
+rect = [0.48, 0.74, 0.26, 0.26]
+
+[app.vs_code.layer.coding.zone.terminal]
+rect = [0.74, 0.74, 0.26, 0.26]
+
+[app.xcode]
+bundle_id = "com.apple.dt.Xcode"
+
+[app.xcode.layer.coding.zone.save]
+rect = [0.22, 0.2, 0.39, 0.27]
+
+[app.xcode.layer.coding.zone.search]
+rect = [0.61, 0.2, 0.39, 0.27]
+action = { keys = "cmd+shift+f" }
+
+[app.xcode.layer.coding.zone.run]
+kind = "button"
+rect = [0.22, 0.47, 0.39, 0.27]
+action = { keys = "cmd+r" }
+
+[app.xcode.layer.coding.zone.open_file]
+kind = "button"
+rect = [0.61, 0.47, 0.39, 0.27]
+action = { keys = "cmd+shift+o" }
+
+[app.xcode.layer.coding.zone.copy]
+rect = [0.22, 0.74, 0.26, 0.26]
+
+[app.xcode.layer.coding.zone.paste]
+rect = [0.48, 0.74, 0.26, 0.26]
+
+[app.xcode.layer.coding.zone.terminal]
+rect = [0.74, 0.74, 0.26, 0.26]
+"##
+
+priv const READY_DRAWING: str = r##"# Ready-made pad: drawing and painting, with the usual keys of Photoshop. Many other apps have the same ones. Most of them are single letters: use the
+# pad on the picture, because in a text field they are typed. Bloodpad opens it with a key that is still free.
+
+version = 1
+
+[layer.drawing]
+hold = "right_option"
+
+# Slide up for a larger brush, down for a smaller one. On many keyboards, such as a German one, [ and ] need Option. There, Bloodpad presses the keys
+# that are in the same place as [ and ] on a US keyboard. If your app doesn't take them, choose other keys for up and down, here or in the settings.
+[layer.drawing.zone.brush_size]
+kind = "slider"
+rect = [0.0, 0.0, 0.22, 1.0]
+controls = "keys"
+up = "]"
+down = "["
+
+[layer.drawing.zone.brush]
+kind = "button"
+rect = [0.22, 0.0, 0.31, 0.42]
+action = { keys = "b" }
+
+[layer.drawing.zone.eraser]
+kind = "button"
+rect = [0.53, 0.0, 0.31, 0.42]
+action = { keys = "e" }
+
+# Takes a colour from the picture.
+[layer.drawing.zone.color_picker]
+kind = "button"
+rect = [0.22, 0.42, 0.31, 0.3]
+action = { keys = "i" }
+
+[layer.drawing.zone.save]
+kind = "button"
+rect = [0.53, 0.42, 0.31, 0.3]
+action = { keys = "cmd+s" }
+
+# Slide left to undo, right to redo.
+[layer.drawing.zone.undo_redo]
+kind = "slider"
+rect = [0.22, 0.72, 0.62, 0.28]
+controls = "keys"
+up = "cmd+shift+z"
+down = "cmd+z"
+step = 0.1
+
+[layer.drawing.zone.zoom]
+kind = "slider"
+rect = [0.84, 0.0, 0.16, 1.0]
+controls = "zoom"
+"##
+
 priv const CORE_PACKAGE: str = r##"/// What the fingers mean: layers, zones, sliders, pressure and the pointer lease. No macOS calls: `caps` is empty and there is no `ffi`.
 Package {
     name: "bloodpad.core"
