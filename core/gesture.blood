@@ -5,6 +5,9 @@ namespace bloodpad.core
 priv const EARLY_POINTS: u64 = 32
 /// The most steps that come out of one frame.
 priv const MOST_STEPS: f64 = 1000.0
+/// How far along a slider a finger has to be before it starts. A finger that went across and came back is hardly anywhere, and then only its
+/// trembling would say which way it goes.
+priv const LEAST_ALONG_MM: f64 = 1.0
 
 /// `Landing`: more fingers may come. `Waiting`: they are counted, but it isn't clear yet what they do.
 @derive(Copy, Eq)
@@ -32,7 +35,7 @@ priv struct Gesture {
     has_fired: bool = false
     /// What it fired was a long press.
     has_long: bool = false
-    /// It slides or draws, or did. From then on no button counts.
+    /// It slides or draws, or did, or it went across a slider that still waits for it. From then on no button counts.
     has_moved: bool = false
     /// Every finger that lifted did so where it landed, inside the zone.
     is_tap: bool = true
@@ -95,6 +98,17 @@ priv fn takes_over(g: Gesture, pair: Pair, m: Measure, now: u64, s: Settings) ->
     m.has_moved && (pair.button is .None || m.travel_mm > s.share_mm || now.saturating_sub(g.born) >= s.share_ns)
 }
 
+/// Whether a slider in `r` goes left and right: along its longer side on the real trackpad.
+priv fn is_wide(r: Rect, s: Settings) -> bool { r.w * s.pad_width_mm > r.h * s.pad_height_mm }
+
+/// Whether a finger that is `shift` away from where it landed goes along a slider in `r`, and not across it.
+priv fn goes_along(r: Rect, shift: Point, s: Settings) -> bool {
+    let x = (shift.x * s.pad_width_mm).abs()
+    let y = (shift.y * s.pad_height_mm).abs()
+    let (along, across) = if is_wide(r, s) { (x, y) } else { (y, x) }
+    along >= LEAST_ALONG_MM && along >= across
+}
+
 /// Whether all fingers of a gesture began in `r`.
 priv fn holds_all(p: Pad, slot: u64, r: Rect) -> bool { !p.touches.any({ t => t.slot == .Some(slot) && !r.contains(t.start) }) }
 
@@ -113,7 +127,7 @@ priv fn slides_at_once(p: Pad, slot: u64, g: Gesture, m: Measure, now: u64, zone
     choose_zones(p, slot, mut probe, zones)
     probe.went_firm = m.was_firm
     let index = pair_of(probe).mover ?? zones.len()
-    index < zones.len() && zones[index].kind is .Slider && takes_over(g, pair_of(probe), m, now, s)
+    index < zones.len() && zones[index].kind is .Slider && takes_over(g, pair_of(probe), m, now, s) && goes_along(zones[index].rect, m.shift, s)
 }
 
 /// The zone that shows as touched. Fingers that rest show it before they are counted, but not at once: most of them go on to slide.
@@ -288,7 +302,7 @@ priv fn decide(mut p: Pad, slot: u64, mut g: Gesture, m: Measure, now: u64, zone
     g.is_firm = m.is_firm
     let pair = pair_of(g)
     // A long press was all that the finger does. A firm press may come again and again.
-    if is_press && !g.has_long && pair.button is .Some(b) && b < zones.len() && zones[b].press is .Firm && zones[b].rect.contains(moved(g.base, m.shift)) {
+    if is_press && !g.has_long && !g.has_moved && pair.button is .Some(b) && b < zones.len() && zones[b].press is .Firm && zones[b].rect.contains(moved(g.base, m.shift)) {
         fire(mut p, mut g, b, zones, mut out)
     }
     // Never both: after a press the finger can't slide or draw any more.
@@ -297,6 +311,8 @@ priv fn decide(mut p: Pad, slot: u64, mut g: Gesture, m: Measure, now: u64, zone
     if index >= zones.len() { return }
     g.has_moved = true
     if zones[index].kind is .Slider {
+        // Across it is no slide. It stays `Waiting`, and may still go along the slider later.
+        if !goes_along(zones[index].rect, m.shift, s) { return }
         // One slider follows one gesture; a second one would move it twice as far.
         if p.gestures.any({ o => o.stage is .Sliding && zone_of(o) == .Some(index) }) {
             g.stage = .Done
@@ -353,8 +369,7 @@ priv fn slide(mut p: Pad, mut g: Gesture, to: Point, zones: [Zone], s: Settings,
     if index >= zones.len() { return }
     let z = zones[index]
     let .Some(control) = z.controls else { return }
-    let is_wide = z.rect.w * s.pad_width_mm > z.rect.h * s.pad_height_mm
-    let part = if is_wide { (to.x - g.used.x) / z.rect.w } else { (g.used.y - to.y) / z.rect.h }
+    let part = if is_wide(z.rect, s) { (to.x - g.used.x) / z.rect.w } else { (g.used.y - to.y) / z.rect.h }
     g.used = to
     let pace = if z.fine { limited(g.speed / s.fine_mm_per_s, s.fine_least, 1.0) } else { 1.0 }
     let steps = part * z.sensitivity * pace / z.step

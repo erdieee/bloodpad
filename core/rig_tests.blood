@@ -89,6 +89,12 @@ priv fn start_slide(mut r: Rig, id: i32, at: Point) {
     frame(mut r, [finger(id, at.x, at.y)])
 }
 
+/// The same for a wide slider, which only starts with a movement to the side.
+priv fn start_wide_slide(mut r: Rig, id: i32, at: Point) {
+    frame(mut r, [finger(id, if at.x > 0.5 { at.x - 0.03 } else { at.x + 0.03 }, at.y)])
+    frame(mut r, [finger(id, at.x, at.y)])
+}
+
 /// The slider steps in a log, added up.
 priv fn total_steps(log: str) -> i64 {
     let sum: i64 = 0

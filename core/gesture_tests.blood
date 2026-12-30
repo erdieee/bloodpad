@@ -16,7 +16,7 @@ test "a slider gives all its steps for its full length" {
 
 test "a wide slider goes up to the right" {
     let r = open_rig([slider("s", rect(0.0, 0.0, 1.0, 0.2))])
-    start_slide(mut r, 1, point(0.0, 0.1))
+    start_wide_slide(mut r, 1, point(0.0, 0.1))
     slide_to(mut r, 1, point(0.0, 0.1), point(1.0, 0.1), 50)
     assert total_steps(said(mut r)) == 10
 }
@@ -24,7 +24,7 @@ test "a wide slider goes up to the right" {
 test "the longer side is the one that is longer on the real trackpad" {
     // Higher in fractions, but wider in millimetres.
     let r = open_rig([slider("s", rect(0.0, 0.0, 0.5, 0.6))])
-    start_slide(mut r, 1, point(0.0, 0.3))
+    start_wide_slide(mut r, 1, point(0.0, 0.3))
     slide_to(mut r, 1, point(0.0, 0.3), point(0.5, 0.3), 30)
     assert total_steps(said(mut r)) == 10
 }
@@ -738,6 +738,234 @@ test "a slider starts with the first real movement and without a jump" {
     // Fast: it goes on in the frame after the first movement, long before 60 ms.
     for i in 0..=2u64 { frame(mut r, [finger(2, 0.05, 0.9 - i.to_f64() * 0.1)]) }
     assert said(mut r) == "slide s volume 10 x 0.01"
+}
+
+/// A wide slider or a tall one, at the top left corner of the pad.
+priv fn slider_that(wide: bool) -> Zone { Zone { step: 0.01, ..slider("s", if wide { rect(0.0, 0.0, 1.0, 0.3) } else { rect(0.0, 0.0, 0.3, 1.0) }) } }
+
+/// The place that is `along` mm along that slider and `across` mm across it.
+priv fn place_on(wide: bool, along: f64, across: f64) -> Point {
+    if wide { point(along / 124.8, across / 76.8) } else { point(across / 124.8, along / 76.8) }
+}
+
+/// A finger moves on it in `count` frames between two places, each written as (along, across) in mm.
+priv fn go(mut r: Rig, wide: bool, from: (f64, f64), to: (f64, f64), count: u64) {
+    slide_to(mut r, 1, place_on(wide, from.0, from.1), place_on(wide, to.0, to.1), count)
+}
+
+test "a finger that goes across a slider doesn't start it" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        for count in [2u64, 5, 40] {
+            let r = open_rig([zone.clone()])
+            go(mut r, wide, (40.0, 2.0), (40.0, 20.0), count)
+            // A bit to the side is still across.
+            go(mut r, wide, (40.0, 20.0), (52.0, 20.0), 5)
+            frame(mut r, [])
+            assert said(mut r) == ""
+            // The next finger isn't bothered by it.
+            go(mut r, wide, (20.0, 10.0), (50.0, 10.0), 30)
+            frame(mut r, [])
+            let log = said(mut r)
+            assert total_steps(log).abs() >= 20 && log.ends_with("slide_end s chosen")
+        }
+    }
+}
+
+test "a finger that first goes across a slider and then along it starts it without a jump" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        let r = open_rig([zone.clone()])
+        go(mut r, wide, (10.0, 5.0), (10.0, 13.0), 10)
+        assert said(mut r) == ""
+        // It has gone 8 mm across, so it slides from 8 mm along on.
+        go(mut r, wide, (10.0, 13.0), (17.5, 13.0), 10)
+        assert said(mut r) == ""
+        go(mut r, wide, (17.5, 13.0), (60.0, 13.0), 100)
+        let log = said(mut r)
+        let length: f64 = if wide { 124.8 } else { 76.8 }
+        let want = ((60.0 - 18.1) / length * 100.0).to_i64()
+        assert (total_steps(log).abs() - want).abs() <= 1
+        // Never more than one step at once.
+        assert count_of(log, "slide s volume") == total_steps(log).unsigned_abs()
+    }
+}
+
+test "a slanted movement starts a slider when most of it is along" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        for (across, starts) in [(0.0f64, true), (8.0, true), (9.5, true), (10.5, false), (15.0, false)] {
+            let r = open_rig([zone.clone()])
+            go(mut r, wide, (20.0, 3.0), (30.0, 3.0 + across), 5)
+            frame(mut r, [])
+            assert said(mut r).contains("slide_end s chosen") == starts
+        }
+    }
+}
+
+test "a finger that went across and came back doesn't slide because it trembles" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        let r = open_rig([zone.clone()])
+        go(mut r, wide, (40.0, 5.0), (40.0, 15.0), 10)
+        go(mut r, wide, (40.0, 15.0), (40.0, 5.0), 10)
+        for i in 0..20u64 {
+            let p = place_on(wide, if i % 2 == 0 { 40.4 } else { 39.6 }, 5.0)
+            frame(mut r, [finger(1, p.x, p.y)])
+        }
+        frame(mut r, [])
+        assert said(mut r) == ""
+    }
+}
+
+test "a finger that goes across a slider presses no button there, as before" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        for press in [Press.Any, .Firm] {
+            let r = open_rig([zone.clone(), Zone { long: .Some(.Media(.Next)), ..button("b", zone.rect, press) }])
+            // 3.5 mm is still a tap where nothing can slide.
+            go(mut r, wide, (40.0, 5.0), (40.0, 8.5), 10)
+            assert r.box.live.touches[0].zone == .Some(0)
+            let p = place_on(wide, 40.0, 8.5)
+            rest(mut r, [finger(1, p.x, p.y)], 800)
+            rest(mut r, [firm_finger(1, p.x, p.y)], 40)
+            frame(mut r, [])
+            assert said(mut r) == ""
+        }
+    }
+}
+
+test "a finger that goes across a slider is counted together with one that lands right after it" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        // One finger too many: neither slides, wherever they go then.
+        let r = open_rig([zone.clone()])
+        go(mut r, wide, (30.0, 3.0), (30.0, 7.0), 2)
+        for i in 0..30u64 {
+            let (a, b) = (place_on(wide, 30.0 + i.to_f64(), 7.0), place_on(wide, 20.0 + i.to_f64(), 7.0))
+            frame(mut r, [finger(1, a.x, a.y), finger(2, b.x, b.y)])
+        }
+        frame(mut r, [])
+        assert said(mut r) == ""
+        // Along it, the first one slides at once, and the second one comes too late.
+        go(mut r, wide, (30.0, 7.0), (34.0, 7.0), 2)
+        for i in 0..30u64 {
+            let (a, b) = (place_on(wide, 34.0 + i.to_f64(), 7.0), place_on(wide, 20.0, 7.0))
+            frame(mut r, [finger(1, a.x, a.y), finger(2, b.x, b.y)])
+        }
+        frame(mut r, [])
+        let log = said(mut r)
+        assert total_steps(log).abs() >= 20 && count_of(log, "slide_end") == 1
+    }
+}
+
+test "a slider that waits for its direction doesn't keep a canvas from drawing" {
+    for wide in [true, false] {
+        let zone = slider_that(wide)
+        // Light it is a slider, and firm a canvas.
+        let r = open_rig([Zone { press: .Light, ..zone.clone() }, Zone { press: .Firm, ..canvas("draw", rect(0.0, 0.0, 1.0, 1.0)) }])
+        go(mut r, wide, (40.0, 5.0), (40.0, 15.0), 10)
+        assert said(mut r) == ""
+        for i in 0..=5u64 {
+            let p = place_on(wide, 40.0, 15.0 + i.to_f64())
+            frame(mut r, [firm_finger(1, p.x, p.y)])
+        }
+        frame(mut r, [])
+        let log = said(mut r)
+        assert log.starts_with("stroke draw ") && count_of(log, "point") == 5 && log.ends_with("stroke_end draw lifted")
+        // Another finger draws beside it.
+        let r = open_rig([zone.clone(), canvas("draw", rect(0.5, 0.5, 0.5, 0.5))])
+        for i in 0..=10u64 {
+            let p = place_on(wide, 20.0, 5.0 + i.to_f64())
+            frame(mut r, [finger(1, p.x, p.y), finger(2, 0.6 + i.to_f64() * 0.02, 0.8)])
+        }
+        frame(mut r, [])
+        let log = said(mut r)
+        assert log.starts_with("stroke draw ") && log.ends_with("stroke_end draw lifted") && !log.contains("slide")
+    }
+}
+
+/// The slider for apps of the default layout, in the bottom row.
+priv fn app_slider() -> Zone { Zone { step: 0.01, ..slider("apps", rect(0.1, 0.82, 0.8, 0.18)) } }
+
+/// Finger 1 moves in `count` frames between two places on the pad, in mm.
+priv fn go_mm(mut r: Rig, from: (f64, f64), to: (f64, f64), count: u64) {
+    slide_to(mut r, 1, point(from.0 / 124.8, from.1 / 76.8), point(to.0 / 124.8, to.1 / 76.8), count)
+}
+
+test "short and fast slides start the slider for apps, straight and slanted" {
+    for count in [2u64, 3, 4, 8, 20] {
+        for down in [0.0f64, 2.0, 4.0, -4.0, 7.0] {
+            let r = open_rig([app_slider()])
+            go_mm(mut r, (40.0, 70.0), (50.0, 70.0 + down), count)
+            frame(mut r, [])
+            let log = said(mut r)
+            assert log.contains("slide apps") && log.ends_with("slide_end apps chosen")
+        }
+    }
+}
+
+test "a slide starts at the edge of the slider for apps, and with a hook" {
+    let r = open_rig([app_slider()])
+    go_mm(mut r, (12.6, 63.1), (60.0, 63.1), 10)
+    frame(mut r, [])
+    assert total_steps(said(mut r)) > 30
+    // 2 mm down first, then 8 mm to the side.
+    go_mm(mut r, (40.0, 66.0), (40.0, 68.0), 3)
+    go_mm(mut r, (40.0, 68.0), (48.0, 68.0), 6)
+    frame(mut r, [])
+    let log = said(mut r)
+    assert total_steps(log) >= 4 && log.ends_with("slide_end apps chosen")
+}
+
+test "a drawing that goes over the slider for apps, and along it, stays a drawing" {
+    let r = open_rig([canvas("draw", rect(0.0, 0.0, 1.0, 1.0)), app_slider()])
+    go_mm(mut r, (40.0, 40.0), (45.0, 75.0), 20)
+    go_mm(mut r, (45.0, 75.0), (90.0, 75.0), 20)
+    frame(mut r, [])
+    let log = said(mut r)
+    assert log.starts_with("stroke draw") && log.ends_with("stroke_end draw lifted") && !log.contains("slide")
+}
+
+test "a tap that waits for a second one isn't lost when the next finger goes across a slider" {
+    let at = rect(0.0, 0.0, 1.0, 0.3)
+    let r = open_rig([Zone { step: 0.01, ..slider("s", at) }, Zone { double: .Some(.Media(.Previous)), ..button("b", at, .Any) }])
+    go_mm(mut r, (40.0, 5.0), (40.0, 5.0), 3)
+    rest(mut r, [], 72)
+    go_mm(mut r, (40.0, 5.0), (40.0, 18.0), 20)
+    rest(mut r, [], 800)
+    let log = said(mut r)
+    assert count_of(log, "press") == 1 && !log.contains("slide")
+}
+
+test "whatever way a finger goes, a slider starts exactly when it went more along than across, and from there on it counts" {
+    let seed: u64 = 12345
+    for _ in 0..1000 {
+        let r = open_rig([Zone { step: 0.01, ..slider("s", rect(0.0, 0.0, 1.0, 1.0)) }])
+        let (x, y) = (60.0f64, 38.0f64)
+        let starts = false
+        let from: f64 = 0.0
+        let furthest: f64 = 0.0
+        frame(mut r, [finger(1, x / 124.8, y / 76.8)])
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            x += ((seed >> 33) % 1000).to_f64() / 1000.0 * 6.0 - 3.0
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            // Not the same numbers as for `x`, so that both ways are never equally long.
+            y += ((seed >> 33) % 1000).to_f64() / 1000.0 * 6.0137 - 3.00317
+            frame(mut r, [finger(1, x / 124.8, y / 76.8)])
+            let (along, across) = ((x - 60.0).abs(), (y - 38.0).abs())
+            furthest = std.f64.max(furthest, std.f64.sqrt(along * along + across * across))
+            if !starts && furthest > 1.5 && along >= LEAST_ALONG_MM && along >= across {
+                starts = true
+                from = x
+            }
+        }
+        frame(mut r, [])
+        let log = said(mut r)
+        assert log.contains("slide_end s chosen") == starts
+        if starts { assert (total_steps(log).to_f64() - (x - from) / 1.248).abs() <= 1.01 }
+    }
 }
 
 test "a slider waits where a zone could want more fingers, without a jump after it" {
