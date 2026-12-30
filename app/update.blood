@@ -465,7 +465,12 @@ fn State.add_zone(mut s: State, kind: bloodpad.core.Kind) needs { std.sys.Fs } {
     let .Some(l) = s.this_layer() else { return }
     let layer = l.name.clone()
     let zones = l.zones.clone()
-    let name = free_name(if kind is .Slider { "slider" } else if kind is .Button { "button" } else { "drawing" }, [z.name.clone() for z in zones])
+    let taken = [z.name.clone() for z in zones]
+    // Also those that only an app has.
+    for a in s.layout.apps {
+        for c in a.layers { if c.name == layer { for z in c.zones { taken.push(z.name.clone()) } } }
+    }
+    let name = free_name(if kind is .Slider { "slider" } else if kind is .Button { "button" } else { "drawing" }, taken)
     // Somewhere free, if there is such a place among the usual ones.
     let order: [u64; 9] = if kind is .Draw { [6, 8, 4, 5, 0, 1, 2, 3, 7] } else if kind is .Slider { [0, 1, 3, 2, 4, 5, 6, 7, 8] } else { [7, 2, 3, 6, 0, 1, 4, 5, 8] }
     let rect = SPOTS[order[0]]

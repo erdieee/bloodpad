@@ -333,3 +333,20 @@ test "a slider can begin and stop switching apps, and the file has nothing left 
     assert layout_of(more)?.layers[0].zones.contains(zone) && more.contains("[layer.media.zone.others]\nkind = \"slider\"\nrect = [0.1, 0.2, 0.1, 0.6]\ncontrols = \"apps\"\n")
     assert more.split("step = ").len() == before.split("step = ").len()
 }
+
+test "a zone can't get the name of one that only an app has" {
+    let own = "\n[app.zoom]\nbundle_id = \"us.zoom.xos\"\n\n[app.zoom.layer.media.zone.camera]\nkind = \"button\"\nrect = [0.3, 0.3, 0.1, 0.1]\naction = { keys = \"cmd+k\" }\n"
+    let text = "${default_layout_text()}$own"
+    let mute = layout_of(text)?.layers[0].zones[4].clone()
+    for result in [
+        try rename_zone(text, at("next"), "camera"), try add_zone(text, "media", some_zone("camera")),
+        try change_zone(text, at("next"), bloodpad.core.Zone { name: "camera", ..mute }),
+    ] { assert result is .Err(e) && e.problems[0].reason == "the app \"zoom\" already has a zone of its own called \"camera\"." }
+    // A zone that an app only changes is no zone of its own, and goes along. Another layer may have the name.
+    assert layout_of(rename_zone(text, at("play_pause"), "pause")?)?.apps[0].layers[0].zones[0].name == "pause"
+    let other = add_layer(text, bloodpad.core.Layer { name: "other", hold: [.Fn], zones: [some_zone("x")], shapes: [] })?
+    let both = add_zone(rename_zone(other, ZoneAt { layer: "other", zone: "x" }, "camera")?, "other", some_zone("y"))?
+    assert [z.name.clone() for z in layout_of(both)?.layers[1].zones] == ["camera", "y"]
+    // Without the app's zone the name is free.
+    assert layout_of(rename_zone(default_layout_text(), at("next"), "camera")?)?.layers[0].zones[4].name == "camera"
+}

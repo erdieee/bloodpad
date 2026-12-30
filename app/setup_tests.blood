@@ -525,3 +525,28 @@ priv fn check_own_slider(mut s: State) needs { std.sys.Fs } {
 test "a slider that only one app has can change something else" {
     provide { std.sys.Host } { on_example { mut s => check_own_slider(mut s) } }
 }
+
+priv fn check_names(mut s: State) needs { std.sys.Fs } {
+    open_calls(mut s)
+    let text = s.layout_text.clone()
+    let zoom = on_disk(s).layers_for("us.zoom.xos")[s.layer].zones.clone()
+    send(mut s, .Go(.Layers))
+    send(mut s, .PickZone(s.layout.layers[s.layer].zones.find_index({ z => z.name == "mute_sound" }) ?? 0))
+    type_in(mut s, .ZoneName, "Camera")
+    let said = if s.draft is .Some(d) { d.problem.clone() } else { s.message.clone() }
+    assert said.contains("already has a zone of its own called \"camera\"") && s.layout_text == text
+    // Drops what was typed, and nothing else.
+    send(mut s, .Undo)
+    assert s.draft is .None && s.layout_text == text
+    // A new button gets a name that no app has, so that Zoom loses nothing.
+    let own = "\n[app.zoom.layer.video_calls.zone.button]\nkind = \"button\"\nrect = [0.0, 0.5, 0.1, 0.1]\naction = { keys = \"cmd+k\" }\n"
+    assert s.put_layout("test", .None, .Ok("${s.layout_text}$own"))
+    send(mut s, .AddZone(.Button))
+    assert s.message == "" && s.this_zone() is .Some(z) && z.name == "button_2"
+    let names = [z.name.clone() for z in on_disk(s).layers_for("us.zoom.xos")[s.layer].zones]
+    assert names.contains("button") && names.contains("button_2") && zoom.all({ z => names.contains(z.name) })
+}
+
+test "no zone takes the name of one that only an app has" {
+    provide { std.sys.Host } { on_example { mut s => check_names(mut s) } }
+}

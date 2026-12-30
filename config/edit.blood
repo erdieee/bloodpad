@@ -401,10 +401,20 @@ priv fn change_at(mut l: bloodpad.core.Layout, a: u64, layer: str) -> u64 {
     l.apps[a].layers.len() - 1
 }
 
+/// Fails if a zone of the layer `at` can't be called `name`. With the name of a zone that only an app has, the two would become one there.
+priv fn fresh_zone(l: bloodpad.core.Layout, at: u64, name: str) fails { Refused } {
+    fresh("zone", name, zone_names_of(l.layers[at]))?
+    for app in l.apps {
+        if app.layers.any({ c => c.name == l.layers[at].name && c.zones.any({ z => z.name == name }) }) {
+            fail no("the app \"${shown(app.name)}\" already has a zone of its own called \"${shown(name)}\".")
+        }
+    }
+}
+
 pub fn add_zone(text: str, layer: str, z: bloodpad.core.Zone) -> str fails { Refused } {
     let want = now(text)?
     let i = layer_at(want, layer)?
-    fresh("zone", z.name, zone_names_of(want.layers[i]))?
+    fresh_zone(want, i, z.name)?
     want.layers[i].zones.push(z.clone())
     let keys = ["layer", layer.clone(), "zone", z.name.clone()]
     agreed(insert(text, keys[..2], zone_block(keys, as_change(z), plain_fields(z)))?, want)?
@@ -433,7 +443,7 @@ pub fn rename_zone(text: str, at: ZoneAt, to: str) -> str fails { Refused } {
     let l = now(text)?
     let (i, k) = zone_at(l, at)?
     if name == to { return text.clone() }
-    fresh("zone", to, zone_names_of(l.layers[i]))?
+    fresh_zone(l, i, to)?
     let want = l.clone()
     want.layers[i].zones[k].name = to.clone()
     let after = rename(text, ["layer", layer.clone(), "zone", name.clone()], to)?
