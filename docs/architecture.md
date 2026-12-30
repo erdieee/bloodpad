@@ -42,6 +42,8 @@ watchdog task: looks at the lease every 20 ms and needs none of the others
 - A touch belongs to the zones in which it started. Where a button lies over a slider or drawing area, a tap or a firm press is for the button and a
   movement of more than 3 mm, or of more than 1.5 mm once 200 ms have passed, for the other one, never both. Of two zones of
   the same kind the one written last wins, and the settings window gives a hint.
+- A slider starts only when the finger has gone at least as far along it as across it, counted from where it landed. Until then the finger waits, and
+  nothing else happens. The way up to the start is never a step.
 - A button with a double tap keeps a single tap back until no second one can come. A slider that presses keys gives out steps, and `actions` presses the
   keys one after the other: only a few are ever waiting, and none is left when the layer closes.
 - Each slide that began ends with exactly one event. It says that the user chose where to stop when the finger lifts or the hold key goes up, and that
@@ -49,6 +51,9 @@ watchdog task: looks at the lease every 20 ms and needs none of the others
 - A slider for apps only gives out steps too. The main thread keeps the list of open apps, because only it may ask AppKit. The task that takes the orders
   works on a copy of it for each slide, and the main thread shows where that slide is. The app comes to the front only after an end that the user chose.
   If the order with the end is lost, nothing is switched (`app/switching.blood`).
+- `open` is done before the new app is in front. Keys, text and window actions that come right after a switch wait on their worker until the chosen app is
+  in front, at most 1 s. Any other app that comes up doesn't count. If the chosen one doesn't come, they are left out, with a reason. Sliders that press
+  keys drop their steps in that time (`actions/switching.blood`).
 - Pressing any other key closes the layer until the hold key is up, so left Option still works for shortcuts and for characters such as @ or [. No key
   press is held back. Only macOS's count of key presses is read, never which key it was.
 - The callbacks in `shim.c` only copy a touch frame or a key event into a ring and wake the task that waits for it. All decisions are in Blood.

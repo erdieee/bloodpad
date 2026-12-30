@@ -102,10 +102,12 @@ priv struct Job {
     running: Option<RunningApp> = .None,
     /// A half of the screen never goes on to the next size.
     exact: bool = false,
+    /// The switch to another app that has to be over before this may start.
+    after: Option<u64> = .None,
 }
 
-/// An app that runs, and where it is.
-priv struct RunningApp { path: str, pid: i32 }
+/// An app that runs, and where it is. `switch` is the number of the switch to it.
+priv struct RunningApp { path: str, pid: i32, switch: u64 = 0 }
 
 /// What a worker or a slider does now.
 priv struct Work {
@@ -163,6 +165,9 @@ priv struct Board {
     /// First the workers, then the sliders.
     now: Vec<Option<Work>>,
     pending: Vec<Pending>,
+    /// The last switch to another app, and how many there were.
+    switch: Option<Switch> = .None,
+    switches: u64 = 0,
     /// One for each slider with steps that wait. The first is next, then it goes to the end.
     key_steps: Vec<KeySteps> = [],
     /// When the clock looks again.
@@ -280,7 +285,11 @@ priv fn add_job(r: Runner, move action: bloodpad.core.Action, move running: Opti
         } else if action is .Macro(m) && is_running(b, m) {
             "this macro is still running, so it was not started again"
         } else {
-            b.waiting.push(Job { action: action.clone(), at, running: running.clone(), exact })
+            let after: Option<u64> = if acts_on_front(action, b.macros) { switch_under_way(b, at) } else { .None }
+            let target: Option<RunningApp> = if running is .Some(app) {
+                .Some(RunningApp { path: app.path.clone(), pid: app.pid, switch: begin_switch(mut b, app, at) })
+            } else { .None }
+            b.waiting.push(Job { action: action.clone(), at, running: move target, exact, after })
             ""
         }
         (problem, problem.is_empty() && at.saturating_add(LONGEST_WAIT_NS) < b.clock_at)
@@ -423,6 +432,7 @@ pub fn Runner.cancel_all(r: Runner) {
         let out: Vec<Outcome> = []
         for j in b.waiting { out.push(Outcome { action: name_of(j.action), how: .Failed, reason: "cancelled before it started" }) }
         b.waiting.clear()
+        b.switch = .None
         for i in 0..SLIDERS { b.pending[i] = Pending { ended: true } }
         b.key_steps.clear()
         for i in 0..SLOTS {

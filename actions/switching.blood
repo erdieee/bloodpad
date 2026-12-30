@@ -1,0 +1,164 @@
+/// Switching to another app, and what has to wait for it.
+///
+/// `open` is done before the app is in front. A key or a window action that comes right after it would still go to the old app. So it waits on its
+/// own worker until the chosen app is in front, for a short time only. Any other app that comes up meanwhile doesn't count: nobody chose it. Nothing
+/// waits when no switch is under way.
+namespace bloodpad.actions
+
+/// How long after `Runner.switch_to` an app may take to come to the front. Then nothing waits for it any more.
+priv const SWITCH_NS: u64 = SECOND
+
+@derive(Copy, Eq)
+priv enum Way {
+    /// It waits for its turn.
+    Asked
+    /// macOS is about to be told, or hears it now.
+    Opening
+    /// macOS was told.
+    Opened
+    /// The chosen app was seen in front.
+    Arrived
+    Failed
+}
+
+priv struct Switch {
+    id: u64,
+    /// The process that has to come to the front, and where its app is: that may also come up as another process. Without links from `Opening` on.
+    to: i32,
+    path: str,
+    /// It was in front already when macOS was told.
+    was_there: bool = false,
+    until: u64,
+    way: Way = .Asked,
+}
+
+priv fn Switch.is_under_way(s: Switch, now: u64) -> bool { now < s.until && s.way != .Arrived && s.way != .Failed }
+
+/// Whether `front` is the chosen app.
+priv fn Switch.is_to(s: Switch, front: FrontProcess) -> bool { front.pid == s.to || (!front.path.is_empty() && front.path == s.path) }
+
+/// Whether the switch is done with `front` in front. If it was there already, an app from an earlier switch may still come up, so that only counts
+/// once macOS was told.
+priv fn Switch.is_done_with(s: Switch, front: FrontProcess) -> bool { s.is_to(front) && (s.way == .Opened || (s.way == .Opening && !s.was_there)) }
+
+/// The app in front, with a path that can be compared. For a moment there may be none.
+priv fn app_in_front() -> Option<FrontProcess> needs { System } {
+    let .Some(p) = (try System.front_process()).ok() else { return .None }
+    .Some(FrontProcess { pid: p.pid, path: plain_path(p.path) })
+}
+
+/// Without links, and without a slash at the end.
+priv fn plain_path(path: str) -> str needs { System } {
+    if path.is_empty() { return "" }
+    let real = System.real_path(path)
+    while real.len() > 1 && real.ends_with("/") { real = real[0..real.len() - 1].clone() }
+    real
+}
+
+/// Whether an action does something to the app in front. Of a macro, only the first step counts.
+priv fn acts_on_front(action: bloodpad.core.Action, macros: Vec<bloodpad.core.Macro>) -> bool {
+    let .Macro(name) = action else { return is_for_front(action) }
+    for m in macros {
+        if m.name != name || m.steps.is_empty() { continue }
+        return match m.steps[0] {
+            .Run(first) => is_for_front(first)
+            .IfApp { .. } => true
+            .Wait(_) => false
+        }
+    }
+    false
+}
+
+priv fn is_for_front(action: bloodpad.core.Action) -> bool {
+    match action {
+        .Keys(_) | .Text(_) | .WindowAt { .. } | .Mac(.ScreenshotWindow) => true
+        // These two are for all apps.
+        .Window(name) => !(Place.parse(name) is .Some(.MissionControl | .ShowDesktop))
+        _ => false
+    }
+}
+
+/// The switch that isn't over yet, as far as anyone has seen.
+priv fn switch_under_way(b: Board, now: u64) -> Option<u64> { if b.switch is .Some(s) && s.is_under_way(now) { .Some(s.id) } else { .None } }
+
+/// A new switch takes the place of the last one.
+priv fn begin_switch(mut b: Board, app: RunningApp, now: u64) -> u64 {
+    b.switches += 1
+    b.switch = .Some(Switch { id: b.switches, to: app.pid, path: app.path.clone(), until: now.saturating_add(SWITCH_NS) })
+    b.switches
+}
+
+/// Changes switch `id`, unless a newer one took its place.
+priv fn change_switch(r: Runner, id: u64, change: (mut Switch) -> ()) {
+    r.board.with { mut b =>
+        let taken = std.mem.replace(mut b.switch, .None)
+        if move taken is .Some(s) {
+            if s.id == id { change(mut s) }
+            b.switch = .Some(move s)
+        }
+    }
+}
+
+/// Brings the app to the front, and notes how that went for those that wait.
+fn Runner.switch_now(r: Runner, me: u64, app: RunningApp) needs { System } fails { Trouble } {
+    let done = try r.bring_to_front(me, app)
+    let way: Way = if done is .Ok(true) { .Opened } else { .Failed }
+    change_switch(r, app.switch, { mut s => if s.way != .Arrived { s.way = way } })
+    if move done is .Err(Trouble { how, reason }) { fail Trouble { how, reason } }
+}
+
+/// False if the app has quit. Asks right before: it may have done so while this waited, and then `open` would start it again.
+priv fn Runner.bring_to_front(r: Runner, me: u64, app: RunningApp) -> bool needs { System } fails { Trouble } {
+    check_stop(r.stops[me])?
+    if !System.is_running(app.pid) { return false }
+    // Only now, and not in `switch_to`: that never waits for macOS, and an action before this one may have opened yet another app.
+    let front = app_in_front()
+    let path = plain_path(app.path)
+    change_switch(r, app.switch, { mut s =>
+        s.path = path.clone()
+        s.was_there = front is .Some(p) && s.is_to(p)
+        s.way = .Opening
+    })
+    if !run_well(open_with(["-a", app.path.clone()]), r.stops[me])? { fail Trouble.failed("macOS could not bring this app to the front") }
+    true
+}
+
+/// Whether switch `id` is over with `front` in front. Fails when that will not happen any more.
+priv fn Runner.has_arrived(r: Runner, id: u64, front: Option<FrontProcess>, now: u64) -> bool fails { Trouble } {
+    let (arrived, problem) = r.board.with { mut b =>
+        let arrived = false
+        let problem: Option<Trouble> = .None
+        if b.switch is .Some(s) {
+            if s.id != id {
+                problem = .Some(Trouble.failed("you went on to another app, so this was left out"))
+            } else if s.way == .Failed {
+                problem = .Some(Trouble.failed("the other app didn't come to the front, so this was left out"))
+            } else if s.way == .Arrived || (front is .Some(p) && s.is_done_with(p)) {
+                arrived = true
+            } else if now >= s.until {
+                problem = .Some(Trouble { how: .TimedOut, reason: "the other app took too long to come to the front, so this was left out" })
+            }
+        } else { problem = .Some(Trouble.failed("stopped")) }
+        (arrived, problem)
+    }
+    if move problem is .Some(t) { fail t }
+    if arrived { change_switch(r, id, { mut s => s.way = .Arrived }) }
+    arrived
+}
+
+/// Waits on the worker in slot `me` until switch `id` is over. What waits must not be done if this fails: it would be for the wrong app.
+fn Runner.wait_for_app(r: Runner, me: u64, id: u64) needs { System, std.sys.Clock } fails { Trouble } {
+    loop {
+        check_stop(r.stops[me])?
+        let front = app_in_front()
+        if r.has_arrived(id, front, std.sys.Clock.now())? { return }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}
+
+/// Whether the chosen app still isn't in front. For sliders that press keys: they don't wait but drop their steps, or all of them would come at once later.
+fn Runner.is_switching(r: Runner, now: u64) -> bool needs { System } {
+    let .Some(id) = r.board.with({ mut b => switch_under_way(b, now) }) else { return false }
+    let front = app_in_front()
+    !((try r.has_arrived(id, front, now)) is .Ok(true))
+}

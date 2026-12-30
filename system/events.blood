@@ -72,6 +72,8 @@ pub shareable extern service AppKit {
     @objc("frontmostApplication") fn front_app(workspace: Obj) -> Option<Obj>
     @objc("processIdentifier") fn pid(app: Obj) -> i32
     @objc("bundleIdentifier") fn bundle_id(app: Obj) -> Option<Obj>
+    @objc("bundleURL") fn bundle_url(app: Obj) -> Option<Obj>
+    @objc("path") fn path(url: Obj) -> Option<Obj>
     @objc("UTF8String") fn utf8(text: Obj) -> Option<str>
     @objc("screens") fn screens(class: Obj) -> Obj
     @objc("count") fn count(array: Obj) -> u64

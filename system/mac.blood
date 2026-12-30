@@ -42,6 +42,8 @@ pub layer Mac: bloodpad.actions.System needs { AppKit, Audio, Ax, Cf, Displays, 
     fn can_press() -> bool { Events.can_post() }
     fn level_key(dial: bloodpad.actions.Dial, up: bool, quarter: bool) fails { bloodpad.actions.Trouble } { press_level_key(dial, up, quarter)? }
     fn front_app() -> str fails { bloodpad.actions.Trouble } { front_bundle_id()? }
+    fn front_process() -> bloodpad.actions.FrontProcess fails { bloodpad.actions.Trouble } { process_in_front()? }
+    fn real_path(path: str) -> str { (try std.sys.Fs.resolve(path)).ok() ?? path.clone() }
     fn is_running(pid: i32) -> bool { is_there(pid) }
     fn key_downs() -> u32 { Events.counter(HID_SOURCE, KEY_DOWN) }
     fn find_file(path: str) -> bloodpad.actions.File fails { bloodpad.actions.Trouble } { look_up(path)? }

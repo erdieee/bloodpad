@@ -206,6 +206,8 @@ test "the runner ends a real command that is late" {
                     work.join_ok()
                     (ok, bad, hidden, late)
                 }
+                let real = [bloodpad.actions.System.real_path(path) for path in ["/tmp", "/tmp/", "/no/such/App.app"]]
+                assert real[0] == "/private/tmp" && real[1] == "/private/tmp" && real[2] == "/no/such/App.app"
                 assert ok is .Some(a) && a.how == .Ok
                 assert bad is .Some(c) && c.how == .Failed
                 assert late is .Some(b) && b.how == .TimedOut
@@ -229,6 +231,15 @@ priv fn verdict(path: str) -> str needs { Cf, FileFacts, std.sys.Fs } {
 priv fn tool(path: str, args: [str]) needs { std.sys.Process } fails { bloodpad.actions.Trouble } {
     let ended = run_program(bloodpad.actions.Program { path: path.clone(), args: args.to_vec() }, bloodpad.actions.Stop.new())?
     if ended != .Exited(0) { fail bloodpad.actions.Trouble.failed("$path did not work") }
+}
+
+test "the app in front has a process id, and a path if it has one at all" {
+    provide { AppKit } {
+        match try process_in_front() {
+            .Ok(p) => { assert p.pid > 0 && (p.path.is_empty() || p.path.starts_with("/")) },
+            .Err(bloodpad.actions.Trouble { reason, .. }) => { assert reason == "no app is in front" },
+        }
+    }
 }
 
 test "real files, links and folders" {

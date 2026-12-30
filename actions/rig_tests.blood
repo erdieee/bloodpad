@@ -22,6 +22,12 @@ priv struct World {
     keys: bool = false,
     muted: bool = false,
     front: str = "com.apple.finder",
+    /// The process of the app in front, where its app is ("" for the usual place), and how often anyone asked for it.
+    front_pid: i32 = 1,
+    front_path: str = "",
+    looks: u64 = 0,
+    /// Paths with a link in them, and where they lead.
+    links: Vec<(str, str)> = [],
     /// The processes that there are.
     running: Vec<i32> = [],
     /// Whether `log` has what the app is asked about the pad, and what comes of it.
@@ -148,6 +154,17 @@ priv layer FakeSystem(move f: Shared<Mutex<World>>): System needs { std.sys.Cloc
     fn front_app() -> str fails { Trouble } {
         note_call(f, "front")?
         front_of(f)
+    }
+    fn front_process() -> FrontProcess {
+        set_world(f, { mut w => w.looks += 1 })
+        while f.with_mutex({ mut w => w.stuck == "front_process" }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        f.with_mutex { mut w => FrontProcess { pid: w.front_pid, path: if w.front_path.is_empty() { "/Applications/App${w.front_pid}.app" } else { w.front_path.clone() } } }
+    }
+    fn real_path(path: str) -> str {
+        f.with_mutex { mut w =>
+            for (from, to) in w.links { if from == path { return to.clone() } }
+            path.clone()
+        }
     }
     fn is_running(pid: i32) -> bool { f.with_mutex { mut w => w.running.contains(pid) } }
     fn find_file(path: str) -> File fails { Trouble } {

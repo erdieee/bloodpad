@@ -1,0 +1,336 @@
+/// What comes right after a switch to another app, on a pretend Mac. App 1 is in front at first.
+namespace bloodpad.actions
+
+priv const LEFT_HALF: str = "window \"left_half\""
+
+priv fn go_to(r: Runner, pid: i32) -> bool needs { std.sys.Clock } { r.switch_to("App$pid", "/Applications/App${pid}.app", pid) }
+
+/// Process `pid` of an app comes to the front: of "/Applications/App7.app" for 7, or of the one at `path`.
+priv fn put_front(f: Shared<Mutex<World>>, pid: i32, path: str = "") {
+    set_world(f, { mut w =>
+        w.front_pid = pid
+        w.front_path = path.clone()
+    })
+}
+
+priv fn with_apps() -> Shared<Mutex<World>> { Shared.new_mutex(World { running: [1, 7, 8] }) }
+
+priv fn looks(f: Shared<Mutex<World>>) -> u64 { f.with_mutex { mut w => w.looks } }
+
+test "what is for the app in front waits until the chosen app is there, and then acts" {
+    let f = with_apps()
+    let actions: [bloodpad.core.Action; 8] = [
+        .Window("left_half"), .WindowAt { x: 0.0, y: 0.0, width: 60.0, height: 100.0 }, .Window("next_tab"), .Keys("a"), .Text("x"), .Mac(.ScreenshotWindow), .Macro("keys"), .Macro("app"),
+    ]
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("keys", 5000, [.Run(.Keys("a"))]), new_macro("app", 5000, [.IfApp { app: "com.apple.finder", action: .Media(.Next) }])])
+            for action in actions {
+                put_front(f, 1)
+                assert go_to(r, 7) && r.submit(action.clone())
+                assert ended(r) == "open_app \"App7\": ok" && is_quiet(r) && asked(f) == "run /usr/bin/open -a|/Applications/App7.app"
+                put_front(f, 7)
+                assert ended(r) == "${name_of(action)}: ok" && !asked(f).is_empty()
+            }
+        })
+    }
+    f.release_mutex()
+}
+
+test "without a switch nothing waits, and nobody asks which app is in front" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert r.submit(.Window("left_half")) && ended(r) == "$LEFT_HALF: ok"
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+            seek(r, 1)
+            assert saw(f, RIGHT) && looks(f) == 0
+            // Once the new app was seen, the switch is over.
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok"
+            put_front(f, 7)
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+            let before = looks(f)
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok" && looks(f) == before
+        })
+    }
+    f.release_mutex()
+}
+
+test "what has nothing to do with the app in front doesn't wait for it" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("m", 5000, [.Wait(1), .Run(.Keys("a"))])])
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok"
+            let before = looks(f)
+            for action in [bloodpad.core.Action.Media(.Next), .Mac(.DarkMode), .Window("mission_control"), .OpenUrl("https://example.com"), .Macro("m"), .Macro("none")] {
+                assert r.submit(action.clone()) && ended(r).starts_with(name_of(action))
+            }
+            assert looks(f) == before
+        })
+    }
+    f.release_mutex()
+}
+
+test "an app that doesn't come in time: the action is left out, and the next one acts as usual" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            let from = std.sys.Clock.now()
+            assert go_to(r, 7) && r.submit(.Window("left_half")) && r.submit(.Keys("a")) && ended(r) == "open_app \"App7\": ok"
+            assert ended(r) == "$LEFT_HALF: timed_out, the other app took too long to come to the front, so this was left out"
+            assert std.sys.Clock.now() - from >= SWITCH_NS
+            // The time counts from the switch, not for each of them.
+            assert ended(r) == "keys: timed_out, the other app took too long to come to the front, so this was left out"
+            assert std.sys.Clock.now() - from < 2 * SWITCH_NS
+            assert asked(f) == "run /usr/bin/open -a|/Applications/App7.app"
+            assert r.submit(.Window("left_half")) && ended(r) == "$LEFT_HALF: ok" && asked(f).starts_with("place ")
+        })
+    }
+    f.release_mutex()
+}
+
+test "a switch that fails, or an app that has quit: what waits is left out soon" {
+    for has_quit in [false, true] {
+        let f = with_apps()
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options {}, { r =>
+                // The switch waits for its turn until the window has been asked for.
+                set_world(f, { mut w => w.stuck = "run" })
+                assert r.submit(.OpenUrl("https://example.com")) && saw(f, "run") && go_to(r, 7) && r.submit(.Window("left_half")) && is_quiet(r)
+                set_world(f, { mut w =>
+                    if has_quit { w.running = [1] } else { w.status = 1 }
+                    w.stuck = ""
+                })
+                assert ended(r).starts_with("open_url: ")
+                let ends = "${ended(r)}; ${ended(r)}"
+                assert ends.contains(if has_quit { "open_app \"App7\": ok" } else { "open_app \"App7\": failed, macOS could not bring this app to the front" })
+                assert ends.contains("$LEFT_HALF: failed, the other app didn't come to the front, so this was left out")
+                assert !asked(f).contains("place")
+                assert r.submit(.Window("left_half")) && ended(r) == "$LEFT_HALF: ok"
+            })
+        }
+        f.release_mutex()
+    }
+}
+
+test "stop and cancel end the wait at once" {
+    for stops in [true, false] {
+        let f = with_apps()
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            let from: u64 = 0
+            assert with_runner(f, Options {}, { r =>
+                from = std.sys.Clock.now()
+                assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Window("left_half")) && is_quiet(r)
+                if stops { return }
+                r.cancel_all()
+                assert ended(r) == "$LEFT_HALF: failed, cancelled"
+                // The switch is forgotten too.
+                assert r.submit(.Keys("a")) && ended(r) == "keys: ok"
+            })
+            assert std.sys.Clock.now() - from < SWITCH_NS
+        }
+        assert !asked(f).contains("place")
+        f.release_mutex()
+    }
+}
+
+test "an app that nobody chose gets no key, whoever comes to the front in between" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Keys("a")) && is_quiet(r)
+            let _ = asked(f)
+            put_front(f, 8)
+            assert is_quiet(r) && asked(f) == ""
+            // A program without a bundle.
+            put_front(f, 9, "/")
+            assert is_quiet(r) && asked(f) == ""
+            put_front(f, 7)
+            assert ended(r) == "keys: ok" && asked(f) == "press 0 0"
+        })
+    }
+    f.release_mutex()
+}
+
+test "the old app quits and another one takes over: what waits is left out, and after that all works in the app that is there" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            let from = std.sys.Clock.now()
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Keys("cmd+w"))
+            set_world(f, { mut w => w.running = [7, 8] })
+            put_front(f, 8)
+            seek(r, 3)
+            assert ended(r) == "keys: timed_out, the other app took too long to come to the front, so this was left out"
+            assert std.sys.Clock.now() - from >= SWITCH_NS && asked(f) == "run /usr/bin/open -a|/Applications/App7.app"
+            // The chosen app never came. Nothing waits for it any more, and nobody asks who is in front.
+            let before = looks(f)
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok" && asked(f) == "press 0 0"
+            seek(r, 2)
+            assert asks(f, "$RIGHT; $RIGHT") && looks(f) == before
+        })
+    }
+    f.release_mutex()
+}
+
+test "the chosen app counts under another process id too, also with a link in its path" {
+    // Where the app is for the slider, and where macOS says that it is.
+    for (chosen, front) in [
+        ("/Applications/App7.app", "/Applications/App7.app"), ("/Applications/App7.app/", "/Applications/App7.app"), ("/Applications/App7.app", "/Applications/App7.app/"),
+        ("/Link/App7.app", "/Applications/App7.app"), ("/Applications/App7.app", "/Link/App7.app"),
+    ] {
+        let f = with_apps()
+        set_world(f, { mut w => w.links = [("/Link/App7.app", "/Applications/App7.app")] })
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options {}, { r =>
+                assert r.switch_to("App7", chosen, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Keys("a")) && is_quiet(r)
+                put_front(f, 77, front)
+                assert ended(r) == "keys: ok"
+            })
+        }
+        f.release_mutex()
+    }
+}
+
+test "a switch to the app that is in front already doesn't wait for another one" {
+    // Also when it is there as another process.
+    for pid in [1i32, 11] {
+        let f = with_apps()
+        put_front(f, pid, "/Applications/App1.app")
+        provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+            assert with_runner(f, Options {}, { r =>
+                assert go_to(r, 1) && r.submit(.Keys("a"))
+                let ends = "${ended(r)}; ${ended(r)}"
+                assert ends.contains("open_app \"App1\": ok") && ends.contains("keys: ok")
+            })
+        }
+        f.release_mutex()
+    }
+}
+
+test "the wait is not taken from the time that a macro has" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            r.set_macros([new_macro("keys", 100, [.Run(.Keys("a"))])])
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Macro("keys"))
+            // Longer than its 100 ms.
+            for _ in 0..6 { assert is_quiet(r) }
+            put_front(f, 7)
+            assert ended(r) == "macro \"keys\": ok"
+        })
+    }
+    f.release_mutex()
+}
+
+test "what comes after an action that waits goes on when that is left out, or stuck" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Keys("a")) && r.submit(.Media(.Next))
+            assert ended(r) == "keys: timed_out, the other app took too long to come to the front, so this was left out" && ended(r) == "media next: ok"
+            // macOS doesn't even say who is in front.
+            stick(f, "front_process")
+            assert go_to(r, 7) && r.submit(.Keys("a")) && r.submit(.Media(.Next))
+            assert ended(r, 9000) == "keys: timed_out, it took too long, so it was stopped" && ended(r) == "media next: ok"
+            stick(f, "")
+        })
+    }
+    assert !asked(f).contains("press")
+    f.release_mutex()
+}
+
+test "many switches and keys in a row: each one ends once, and then nothing waits any more" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            let seed: u64 = 7
+            let n: u64 = 0
+            for _ in 0..60 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let to: i32 = if (seed >> 40) % 2 == 0 { 7 } else { 8 }
+                assert go_to(r, to) && r.submit(.Keys("a"))
+                while r.next_outcome((seed >> 35) % 20 * MS) is .Some(_) { n += 1 }
+                if (seed >> 45) % 3 != 0 { put_front(f, to) }
+                while r.next_outcome((seed >> 30) % 20 * MS) is .Some(_) { n += 1 }
+            }
+            while r.next_outcome(1500 * MS) is .Some(_) { n += 1 }
+            assert n == 120
+            let before = looks(f)
+            assert r.submit(.Keys("a")) && ended(r) == "keys: ok" && looks(f) == before
+        })
+    }
+    f.release_mutex()
+}
+
+test "a second switch takes the place of the first, and the first app may pass by" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok" && r.submit(.Window("left_half")) && is_quiet(r)
+            assert go_to(r, 8)
+            let ends = "${ended(r)}; ${ended(r)}"
+            assert ends.contains("open_app \"App8\": ok") && ends.contains("$LEFT_HALF: failed, you went on to another app, so this was left out")
+            assert r.submit(.Keys("a")) && is_quiet(r)
+            put_front(f, 7)
+            assert is_quiet(r) && !asked(f).contains("press")
+            put_front(f, 8)
+            assert ended(r) == "keys: ok" && asked(f) == "press 0 0"
+        })
+    }
+    f.release_mutex()
+}
+
+test "a switch back to the app that is still in front is over once macOS was told" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok"
+            stick(f, "run")
+            assert go_to(r, 1) && r.submit(.Keys("a")) && is_quiet(r) && !asked(f).contains("press")
+            stick(f, "")
+            let ends = "${ended(r)}; ${ended(r)}"
+            assert ends.contains("open_app \"App1\": ok") && ends.contains("keys: ok")
+        })
+    }
+    f.release_mutex()
+}
+
+test "sliders that press keys drop their steps until the new app is in front" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            assert go_to(r, 7) && ended(r) == "open_app \"App7\": ok"
+            let _ = asked(f)
+            for _ in 0..5 { seek(r, 3) }
+            r.slide(.Zoom, 1, 0.3)
+            assert asks(f, "")
+            put_front(f, 7)
+            assert asks(f, "")
+            seek(r, 1)
+            assert asks(f, RIGHT)
+            r.slide(.Zoom, 1, 0.11)
+            assert saw(f, "press ") && is_quiet(r)
+        })
+    }
+    f.release_mutex()
+}
+
+test "asking for something never waits, also when macOS doesn't answer" {
+    let f = with_apps()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert with_runner(f, Options {}, { r =>
+            stick(f, "front_process")
+            // It returns although every worker would be stuck.
+            assert go_to(r, 7) && r.submit(.Keys("a"))
+            seek(r, 1)
+            assert is_quiet(r) && asked(f) == ""
+            r.cancel_all()
+            stick(f, "")
+            let _ = [ended(r), ended(r)]
+            assert !asked(f).contains("press")
+        })
+    }
+    f.release_mutex()
+}

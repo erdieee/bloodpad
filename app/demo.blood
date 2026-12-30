@@ -60,6 +60,12 @@ priv layer DemoSystem(move from: Shared<Mutex<Pretend>>): bloodpad.actions.Syste
         }
     }
     fn front_app() -> str { p.with_mutex { mut x => x.front.clone() } }
+    fn front_process() -> bloodpad.actions.FrontProcess {
+        p.with_mutex { mut x =>
+            let pid = if x.apps.find_index({ a => a.path == x.front_path }) is .Some(i) { x.apps[i].pid } else { 0 }
+            bloodpad.actions.FrontProcess { pid, path: x.front_path.clone() }
+        }
+    }
     fn is_running(pid: i32) -> bool { p.with_mutex { mut x => x.apps.any({ a => a.pid == pid }) } }
     fn key_downs() -> u32 { p.with_mutex { mut x => x.key_downs } }
     fn find_file(path: str) -> bloodpad.actions.File { bloodpad.actions.File { path: path.clone(), is_folder: false, can_run: false } }

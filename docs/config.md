@@ -118,7 +118,8 @@ Only for sliders:
 | `reverse` | Turns the direction around | `false` |
 | `ticks` | A small tap at every step, unless `haptics` is `"off"` in `settings.toml` | `true` |
 
-A slider follows the longer side of its zone: up and down in a tall one, left and right in a wide one. Zoom presses ⌘+ and ⌘−.
+A slider follows the longer side of its zone: up and down in a tall one, left and right in a wide one. A finger that goes across it doesn't
+start it. Zoom presses ⌘+ and ⌘−.
 
 A slider for keys works with every app that has shortcuts. This one undoes and redoes:
 

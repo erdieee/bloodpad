@@ -110,6 +110,21 @@ priv fn front_pid() -> i32 needs { AppKit } fails { bloodpad.actions.Trouble } {
     AppKit.pid(app)
 }
 
+/// The same with the path of its bundle.
+priv fn process_in_front() -> bloodpad.actions.FrontProcess needs { AppKit } fails { bloodpad.actions.Trouble } {
+    let pool = AppKit.pool_push()
+    defer AppKit.pool_pop(pool)
+    let .Some(app) = AppKit.front_app(AppKit.workspace(AppKit.ns_workspace())) else { fail bloodpad.actions.Trouble.failed("no app is in front") }
+    bloodpad.actions.FrontProcess { pid: AppKit.pid(app), path: bundle_path(app) }
+}
+
+/// Where a running app is, or "" for a program without a bundle.
+priv fn bundle_path(app: Obj) -> str needs { AppKit } {
+    let .Some(url) = AppKit.bundle_url(app) else { return "" }
+    let .Some(path) = AppKit.path(url) else { return "" }
+    AppKit.utf8(path) ?? ""
+}
+
 priv fn front_bundle_id() -> str needs { AppKit } fails { bloodpad.actions.Trouble } {
     let pool = AppKit.pool_push()
     defer AppKit.pool_pop(pool)

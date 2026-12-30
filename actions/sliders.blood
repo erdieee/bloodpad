@@ -83,7 +83,8 @@ priv fn run_key_slider(r: Runner) needs { System, std.sys.Clock } {
     while !r.stopping.load(.SeqCst) {
         if r.take_key() is .Some(key) {
             let problem = try {
-                r.press_key(key.keys)?
+                // Its steps are not for the app that is about to go.
+                if r.is_switching(std.sys.Clock.now()) { r.board.with { mut b => b.key_steps.clear() } } else { r.press_key(key.keys)? }
                 Option<Trouble>.None
             } catch {
                 t => Option<Trouble>.Some(t)
@@ -181,6 +182,7 @@ priv fn Runner.turn(r: Runner, mut s: Slide, control: bloodpad.core.Control, p: 
         }
         .Zoom => {
             let presses = take_whole(mut s, change / ZOOM_PART, recent, now)
+            if presses != 0 && r.is_switching(now) { return .None }
             let stroke = r.board.with({ mut b => try parse_keys(if presses > 0 { "cmd+plus" } else { "cmd+minus" }, b.desk.keys) })?
             for _ in 0..presses.abs() {
                 check_stop(r.stops[WORKERS + slider_index(control)])?

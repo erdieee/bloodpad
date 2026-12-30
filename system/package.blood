@@ -13,7 +13,7 @@ Package {
             "CGPreflightPostEventAccess", "CFRelease", "CFRetain",
             // media keys, front app, displays
             "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "NSEvent", "NSNumber", "NSScreen", "NSWorkspace", "CGEvent", "UTF8String",
-            "bundleIdentifier", "count", "frame", "frontmostApplication", "numberWithBool:", "objectAtIndex:", "processIdentifier",
+            "bundleIdentifier", "bundleURL", "count", "frame", "frontmostApplication", "numberWithBool:", "objectAtIndex:", "path", "processIdentifier",
             "screens", "sharedWorkspace", "visibleFrame",
             "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
             // only the tests: what a finished event says
