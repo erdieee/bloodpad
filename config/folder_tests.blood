@@ -249,6 +249,13 @@ test "scripts are switched off when the settings can't be read any more, and not
     }
 }
 
+/// Looks at the files, and gives "on" or "off" for each time the settings are told.
+priv fn scripts_told(mut s: State) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let events: Vec<Event> = []
+    let _ = look_at_files(mut s, mut events)
+    std.text.join([if e is .Settings(x) && x.scripts { "on" } else { "off" } for e in events if e is .Settings(_)], " ")
+}
+
 test "scripts that were allowed and broken before anybody looked are switched off too, once, and come back with the file" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bloodpad")?
@@ -257,19 +264,29 @@ test "scripts that were allowed and broken before anybody looked are switched of
         let path = std.path.join(f.path, SETTINGS_TOML)
         let s = new_state(f)
         let off = default_settings_text()
-        // Each time the file as it is, and what is told about scripts, or "" if the settings are no news.
+        let on = off.replace("scripts = false", "scripts = true")
+        // What is written before a look, and what that look tells about scripts. The window may have read or saved another text in between, so
+        // every write is told once, even one that says the same.
         for (text, told) in [
             (off.clone(), "off"),
             // Nobody saw the file that allowed them, but whoever wrote it may count on it.
-            ("scripts = = true", "off"), ("scripts = = true", ""), ("scripts = = true", ""),
+            ("scripts = = true", "off"), ("scripts = = true", "off"),
             // Mended as it was. Who read the broken file needs to know.
-            (off.clone(), "off"), (off.clone(), ""),
-            ("scripts = = true", "off"), (off.replace("scripts = false", "scripts = true"), "on"), ("", "off"), ("", ""),
+            (off.clone(), "off"), (off.clone(), "off"),
+            ("scripts = = true", "off"), (on.clone(), "on"), ("", "off"), ("", "off"),
+            (off.clone(), "off"), (on.clone(), "on"), (on.clone(), "on"),
         ] {
             std.sys.write_text(path, text)?
-            let events: Vec<Event> = []
-            let _ = look_at_files(mut s, mut events)
-            assert std.text.join([if e is .Settings(x) && x.scripts { "on" } else { "off" } for e in events if e is .Settings(_)], " ") == told
+            assert scripts_told(mut s) == told
+            // Nobody touched it since.
+            assert scripts_told(mut s) == "" && scripts_told(mut s) == ""
         }
+        // Changed and changed back between two looks, and broken and mended.
+        std.sys.write_text(path, off)?
+        std.sys.write_text(path, on)?
+        assert scripts_told(mut s) == "on" && scripts_told(mut s) == ""
+        std.sys.write_text(path, "scripts = = true")?
+        std.sys.write_text(path, on)?
+        assert scripts_told(mut s) == "on" && scripts_told(mut s) == ""
     }
 }

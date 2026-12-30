@@ -69,7 +69,11 @@ test "scripts that were just allowed go off when the file breaks at once, and fo
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { Shared.release_mutex(move wire(.Scripts)) }
 }
 
-priv enum Wiring { Fingers, HoldKey, Files, Scripts }
+test "a settings file that is put back between two looks is still followed, and the window can save again" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { Shared.release_mutex(move wire(.PutBack)) }
+}
+
+priv enum Wiring { Fingers, HoldKey, Files, Scripts, PutBack }
 
 /// Runs one part of the check with a whole app, in a folder of its own. Gives the pretend Mac as it is at the end.
 priv fn wire(what: Wiring) -> Shared<Mutex<Pretend>> needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
@@ -90,7 +94,7 @@ priv fn wire(what: Wiring) -> Shared<Mutex<Pretend>> needs { std.sys.Host, std.o
     let calls = Shared.new_mutex(Calls {})
     defer Shared.release_mutex(move calls)
     // An open pad has an icon of its own, which would come before the one that this part waits for.
-    let idle = what is .Files
+    let idle = what is .Files | .Scripts | .PutBack
     let quit_ns: u64 = 0
     provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
         check_wiring(w, mut s, what, mut quit_ns)
@@ -115,6 +119,7 @@ priv fn check_wiring(w: Works, mut s: State, what: Wiring, mut quit_ns: u64) nee
             .HoldKey => check_hold_key(w, mut s, mut l),
             .Files => check_files(w, mut s, mut l),
             .Scripts => check_scripts(w, mut s, mut l),
+            .PutBack => check_put_back(w, mut s, mut l),
         }
         quit_at = std.sys.Clock.now()
     }
@@ -182,6 +187,40 @@ priv fn check_scripts(w: Works, mut s: State, mut l: Link) needs { Desktop, std.
     assert follow(w, mut s, mut l, 5000, { s => s.settings.scripts })
     update(mut s, .Flip(.Scripts), mut cmds)
     assert s.message == "" && !s.settings.scripts && !settings_on_disk(s).scripts
+}
+
+/// Each time the file ends as the file task knows it, so only the write itself can tell it that the window has something else.
+priv fn check_put_back(w: Works, mut s: State, mut l: Link) needs { Desktop, std.sys.Clock, std.sys.Fs } {
+    assert follow(w, mut s, mut l, 8000, { s => s.health == .Running && s.problems.is_empty() })
+    let path = std.path.join(s.folder.path, bloodpad.config.SETTINGS_TOML)
+    let old = s.settings_text.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    // What the start of the app still had to say is taken in by then.
+    let _ = follow(w, mut s, mut l, 1000, { _ => false })
+    update(mut s, .Flip(.Scripts), mut cmds)
+    assert s.settings.scripts && settings_on_disk(s).scripts && (try std.sys.write_text(path, old)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => !s.settings.scripts && s.settings_text == old })
+    // The window reads the broken text, the file task only the mended one.
+    let _ = follow(w, mut s, mut l, 1000, { _ => false })
+    assert (try std.sys.write_text(path, "scripts = = true")).is_ok()
+    s.take(.Settings(s.settings.clone()))
+    assert s.settings_text != old && (try std.sys.write_text(path, old)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.settings_text == old })
+    let overlay = s.settings.overlay
+    update(mut s, .Flip(.Overlay), mut cmds)
+    assert s.message == "" && s.settings.overlay != overlay && settings_on_disk(s).overlay != overlay
+    update(mut s, .Flip(.Overlay), mut cmds)
+    assert s.message == "" && s.settings_text == old
+    // An editor may empty the file before it writes the mended text.
+    let _ = follow(w, mut s, mut l, 1000, { _ => false })
+    assert (try std.sys.write_text(path, "scripts = = true")).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.problems.len() > 0 })
+    assert (try std.sys.write_text(path, "")).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.problems.is_empty() })
+    assert (try std.sys.write_text(path, old)).is_ok()
+    assert follow(w, mut s, mut l, 5000, { s => s.settings_text == old })
+    update(mut s, .Flip(.Overlay), mut cmds)
+    assert s.message == "" && settings_on_disk(s).overlay != overlay
 }
 
 test "an action that macOS never answers can't keep the app from ending" {

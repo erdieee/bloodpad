@@ -120,26 +120,28 @@ priv fn has_links(f: Folder) -> bool needs { std.sys.Fs } {
 priv fn look_at_files(mut s: State, mut events: Vec<Event>) -> Changes needs { std.sys.Clock, std.sys.Fs } {
     let is_first = s.told is .None
     let changes = Changes { settings: false, blood: false }
+    let settings_stamp = s.seen[SEEN_SETTINGS].stamp
     if is_new(mut s, SEEN_SETTINGS) {
         match read_as_settings(s.seen[SEEN_SETTINGS]) {
             .Ok(settings) => {
-                // Mended also counts when it says the same as before: the app has read the broken text by now.
-                if s.settings != settings || !s.settings_problems.is_empty() {
+                s.settings_problems = []
+                if s.settings != settings {
                     s.settings = settings.clone()
                     changes.settings = true
                 }
-                s.settings_problems = []
             },
             .Err(e) => {
                 s.settings_problems = e.problems.clone()
                 // The user may have just taken this permission back, so it doesn't outlive what gave it. The rest stays.
-                // Always told: the app may have allowed scripts in a file that was broken before anybody looked here.
-                s.settings.scripts = false
-                changes.settings = true
+                if s.settings.scripts {
+                    s.settings.scripts = false
+                    changes.settings = true
+                }
             },
         }
     }
-    if changes.settings || is_first { events.push(.Settings(s.settings.clone())) }
+    // Every write is told, even one that says the same: the window may have saved or read another text in between.
+    if is_first || s.seen[SEEN_SETTINGS].stamp != settings_stamp { events.push(.Settings(s.settings.clone())) }
     let new_shapes = is_new(mut s, SEEN_SHAPES)
     if new_shapes { s.learned = s.folder.shapes() }
     if new_shapes || is_first { events.push(.Shapes(s.learned.shapes.clone())) }
