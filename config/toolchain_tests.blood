@@ -18,7 +18,17 @@ priv fn running(part: str) -> u64 needs { std.sys.Process } {
     n
 }
 
-test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
+/// The example, with everything a zone can have.
+priv fn rich_blood_text() -> str {
+    let area = "        media.draw_area("
+    default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.tab_slider(\"tabs\", rect(0.2, 0.0, 0.6, 0.1), .{ reverse: true })\n        media.app_slider(\"others\", rect(0.2, 0.1, 0.6, 0.05))\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n        media.shape(\"line_down\") { ctx => ctx.mac(\"dark_mode\") }\n$area")
+        .replace("it.wait(400)", "it.run(window(\"center_third\"))\n        it.run(mac(\"screenshot\"))\n        it.if_app(\"com.apple.Notes\", mac(\"lock_screen\"))")
+        .replace("        safari.remove(\"next\")", "        safari.long_press(\"play_pause\") { ctx => ctx.text(\"hi\") }\n        safari.remove(\"next\")")
+}
+
+// Three tests for config.blood while the app runs, as every change here is a real build. In one they came too close to the time limit of a test.
+
+test "config.blood: the layout, callbacks, and everything a zone can have" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bloodpad")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -50,11 +60,8 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
             assert live.call(line, "com.apple.mail")? == [bloodpad.core.Action.OpenApp("Safari")]
             assert (try live.call("nope", "")) is .Err(_)
 
-            // Everything a zone can have, and a mistake with it.
-            let area = "        media.draw_area("
-            let rich = default_blood_text().replace(area, "        media.key_slider(\"seek\", rect(0.1, 0.2, 0.1, 0.8), \"right\", \"left\", .{ step: 0.1 })\n        media.tab_slider(\"tabs\", rect(0.2, 0.0, 0.6, 0.1), .{ reverse: true })\n        media.app_slider(\"others\", rect(0.2, 0.1, 0.6, 0.05))\n        media.double_tap(\"next\") { ctx => ctx.keys(ctx.front_app()) }\n        media.long_press(\"next\") { ctx => ctx.media(\"mute\") }\n        media.shape(\"caret\") { ctx => ctx.window_at(0.0, 0.0, 60.0, 100.0) }\n        media.shape(\"line_down\") { ctx => ctx.mac(\"dark_mode\") }\n$area")
-                .replace("it.wait(400)", "it.run(window(\"center_third\"))\n        it.run(mac(\"screenshot\"))\n        it.if_app(\"com.apple.Notes\", mac(\"lock_screen\"))")
-                .replace("        safari.remove(\"next\")", "        safari.long_press(\"play_pause\") { ctx => ctx.text(\"hi\") }\n        safari.remove(\"next\")")
+            // Everything a zone can have.
+            let rich = rich_blood_text()
             write(f, CONFIG_BLOOD, rich)
             let .Some(.Layout { layout: got, .. }) = event_where(live, { e => e is .Layout { .. } }) else {
                 assert false
@@ -72,7 +79,26 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
             assert live.call("left_option/double/next", "f5")? == [bloodpad.core.Action.Keys("f5")]
             let in_app = got.apps[0].layers[0].zones.clone()
             assert in_app.len() == 1 && in_app[0].action == .Some(.Keys("cmd+shift+t")) && in_app[0].long == .Some(.Text("hi"))
-            write(f, CONFIG_BLOOD, rich.replace("media.double_tap(\"next\")", "media.double_tap(\"nxt\")"))
+        }
+    }
+}
+
+test "config.blood: a mistake is told in plain words with its name" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "files"))?
+        let cache = std.path.join(dir.path(), "cache")
+        write(f, SETTINGS_TOML, blood_settings())
+        // There before anybody looks, so the example isn't built first.
+        let rich = rich_blood_text()
+        write(f, CONFIG_BLOOD, rich.replace("media.double_tap(\"next\")", "media.double_tap(\"nxt\")"))
+        let live = Live.new(f, cache, Surroundings.read())
+        defer Live.close(move live)
+        scope {
+            let task = fork { live.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer live.stop()
             assert notes_say(live, "double_tap(\"nxt\") needs a button with that name above it")
 
             write(f, CONFIG_BLOOD, rich.replace("ctx.mac(\"dark_mode\")", "ctx.mac(\"dark\")"))
@@ -85,9 +111,28 @@ test "config.blood: the layout, callbacks, mistakes, and back to layout.toml" {
                 write(f, CONFIG_BLOOD, rich.replace(from, to))
                 assert notes_say(live, "new_note: ${part_of(to, "(", ")")} is not a mac action.")
             }
+        }
+    }
+}
 
+test "config.blood: the old layout answers after a mistake, a callback that never ends is stopped, and back to layout.toml" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = Folder.open(std.path.join(dir.path(), "files"))?
+        let cache = std.path.join(dir.path(), "cache")
+        write(f, SETTINGS_TOML, blood_settings())
+        let live = Live.new(f, cache, Surroundings.read())
+        defer Live.close(move live)
+        scope {
+            let task = fork { live.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer live.stop()
+            assert event_where(live, { e => e is .Building(on) && on }) is .Some(_)
+            assert event_where(live, { e => e is .Layout { source, .. } && source is .Blood }) is .Some(_)
             // A mistake: its place, and the old layout still answers.
             let good = default_blood_text()
+            let line = "left_option/shape/line_up"
             let typo = good.replace("ctx.media(\"next\")", "ctx.medai(\"next\")")
             write(f, CONFIG_BLOOD, typo)
             assert notes_say(live, "config.blood:${line_of(typo, "ctx.medai")}:")
