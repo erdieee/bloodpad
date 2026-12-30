@@ -89,7 +89,8 @@ priv fn wire(what: Wiring) -> Shared<Mutex<Pretend>> needs { std.sys.Host, std.o
     defer w.close()
     let calls = Shared.new_mutex(Calls {})
     defer Shared.release_mutex(move calls)
-    let idle = false
+    // An open pad has an icon of its own, which would come before the one that this part waits for.
+    let idle = what is .Files
     let quit_ns: u64 = 0
     provide { CountingAlarm(calls.share()), DemoSystem(mac.share()), DemoDesktop(mac.share()), DemoEngine(idle), bloodpad.actions.Callbacks.None } {
         check_wiring(w, mut s, what, mut quit_ns)
