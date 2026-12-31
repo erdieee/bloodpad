@@ -340,8 +340,8 @@ shows you all of it first, but it can't know what is good for you.
 - While you hold the key, the pointer stands still, but clicks and two-finger scrolling can still reach the window under it. Blocking them is an
   experimental switch under **General**, **Advanced**, off by default.
 - Not everything has been tried by hand yet, for example learning a new shape, and the ready-made pads for the browser and for video editing. Those two pads
-  follow the shortcuts that the apps document. The pads for video calls, coding and drawing are new: their keys for Zoom, Teams, Google Meet, VS Code, Xcode
-  and drawing apps have not been tried by hand either. If something doesn't work for you, please [open an issue](../../issues).
+  follow the shortcuts that the apps document. The pads for video calls, coding and drawing are new: they have been tried by hand in Zoom and VS Code, but not
+  yet in Teams, Google Meet, Xcode and drawing apps. If something doesn't work for you, please [open an issue](../../issues).
 - The update to 0.3.0 asks for the two permissions once more. Later updates should keep them: since 0.3.0 every release is signed with the same certificate,
   and macOS ties the permissions to that. The install script removes old entries that no longer count. If you updated by hand, and Bloodpad is in the list
   but doesn't work, remove it there with the minus button and add it again with the plus button. Then click **Reopen Bloodpad** in the welcome window.
